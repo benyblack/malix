@@ -1,5 +1,6 @@
 #include "arch.h"
 #include "ext2.h"
+#include "fdt.h"
 #include "fs.h"
 #include "gic.h"
 #include "kmalloc.h"
@@ -9,6 +10,7 @@
 #include "net.h"
 #include "proc.h"
 #include "procfs.h"
+#include "smp.h"
 #include "timer.h"
 #include "uart.h"
 #include "virtio.h"
@@ -21,9 +23,30 @@ extern const uint8_t __initrd_start[];
 extern const uint8_t __initrd_end[];
 
 void kmain(uint64_t dtb_pa) {
+    smp_init_boot_cpu();
     uart_init();
     kprintf("[boot] Malix 0.1.0 (aarch64) starting at EL%lu (dtb=0x%lx)\n",
             read_current_el(), dtb_pa);
+
+    uint32_t num_cpus = 1U;
+    uint64_t fdt_pa = 0;
+    if (dtb_pa >= RAM_BASE && dtb_pa < RAM_END &&
+        fdt_valid((const void *)PHYS_TO_VIRT(dtb_pa))) {
+        fdt_pa = dtb_pa;
+    } else if (fdt_valid((const void *)PHYS_TO_VIRT(RAM_BASE))) {
+        /* QEMU virt places the generated DTB at RAM_BASE (0x40000000) for ELF kernels */
+        fdt_pa = RAM_BASE;
+    }
+    if (fdt_pa != 0) {
+        struct fdt_board_info bi;
+        if (fdt_parse_board((const void *)PHYS_TO_VIRT(fdt_pa), &bi) == 0 &&
+            bi.num_cpus > 0) {
+            num_cpus = bi.num_cpus;
+        }
+    }
+    if (num_cpus > MAX_CPUS) {
+        num_cpus = MAX_CPUS;
+    }
 
     mm_init();
     kprintf("[mm]   %lu MiB available (%lu pages of 4 KiB)\n",
@@ -55,6 +78,9 @@ void kmain(uint64_t dtb_pa) {
     net_init();
     virtio_gpu_init();
     virtio_input_init();
+
+    smp_init(num_cpus);
+
     proc_spawn_init("/bin/init");
     kprintf("[proc] launching PID 1 (/bin/init) in EL0...\n");
 

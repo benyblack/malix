@@ -5,11 +5,13 @@
 #include "kstring.h"
 #include "mm.h"
 #include "proc.h"
+#include "spinlock.h"
 #include "virtio.h"
 
 #define INPUT_RING_CAP   128U
 #define INPUT_DMA_SLOTS  32U
 
+static struct spinlock            inp_lock = SPINLOCK_INIT;
 static struct virtio_dev         *inp_dev;
 static struct virtqueue           inp_eventq;
 static struct virtio_input_event *inp_dma_bufs;
@@ -54,7 +56,9 @@ static void inp_drain_used(void) {
 
 static void inp_irq_handler(void *ctx) {
     (void)ctx;
+    uint64_t daif = spin_lock_irqsave(&inp_lock);
     inp_drain_used();
+    spin_unlock_irqrestore(&inp_lock, daif);
 }
 
 static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
@@ -64,10 +68,12 @@ static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
         return -EINVAL;
     }
 
-    inp_drain_used();
     size_t max_ev = len / sizeof(struct virtio_input_event);
     size_t count = 0;
     struct virtio_input_event *out = (struct virtio_input_event *)dst;
+
+    spin_lock(&inp_lock);
+    inp_drain_used();
 
     while (count == 0) {
         while (count < max_ev && inp_tail != inp_head) {
@@ -79,16 +85,19 @@ static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
         }
         struct proc *p = proc_current();
         if (p && p->sig_pending != 0) {
+            spin_unlock(&inp_lock);
             return -EINTR;
         }
-        proc_sleep(&inp_wait_chan);
+        proc_sleep_unlock(&inp_wait_chan, &inp_lock);
         inp_drain_used();
     }
+    spin_unlock(&inp_lock);
 
     return (ssize_t)(count * sizeof(struct virtio_input_event));
 }
 
 int virtio_input_init(void) {
+    spin_init(&inp_lock);
     inp_ready = false;
     inp_dev = virtio_find_device(VIRTIO_DEV_INPUT);
     if (!inp_dev) {

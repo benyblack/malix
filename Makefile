@@ -64,6 +64,9 @@ KERNEL_C_SRCS := \
 	kernel/kmain.c \
 	kernel/kprintf.c \
 	kernel/kstring.c \
+	kernel/fdt.c \
+	kernel/spinlock.c \
+	kernel/smp.c \
 	kernel/mm.c \
 	kernel/kmalloc.c \
 	kernel/trap.c \
@@ -84,10 +87,10 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test kill sleep vi gfx ping httpd wget mcc
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test smptest kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
-.PHONY: all build run test test-ext2 clean docker-image docker-shell
+.PHONY: all build run test test-ext2 test-smp clean docker-image docker-shell
 .SECONDARY:
 
 all: build
@@ -115,6 +118,9 @@ test: build
 test-ext2: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-ext2
 
+test-smp: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-smp
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -131,6 +137,9 @@ test: $(KERNEL_ELF)
 
 test-ext2: $(KERNEL_ELF) $(DISK_IMG)
 	python3 scripts/test_ext2.py $(KERNEL_ELF)
+
+test-smp: $(KERNEL_ELF)
+	python3 scripts/test_smp.py $(KERNEL_ELF)
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)

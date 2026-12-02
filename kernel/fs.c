@@ -6,7 +6,11 @@
 #include "mm.h"
 #include "net.h"
 #include "proc.h"
+#include "spinlock.h"
 #include "uart.h"
+
+static struct spinlock  fs_lock   = SPINLOCK_INIT;
+static struct spinlock  pipe_lock = SPINLOCK_INIT;
 
 static struct file      files[MAX_FILES];
 static struct pipe      pipes[MAX_PIPES];
@@ -58,14 +62,14 @@ static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *
     return in;
 }
 
-struct inode *fs_inode_get(struct inode *in) {
+static struct inode *inode_get_locked(struct inode *in) {
     if (in) {
         in->refcnt++;
     }
     return in;
 }
 
-void fs_inode_put(struct inode *in) {
+static void inode_put_locked(struct inode *in) {
     if (!in || in->refcnt == 0) {
         return;
     }
@@ -87,6 +91,19 @@ void fs_inode_put(struct inode *in) {
     }
     free_inode_pages(in);
     kfree(in);
+}
+
+struct inode *fs_inode_get(struct inode *in) {
+    spin_lock(&fs_lock);
+    struct inode *res = inode_get_locked(in);
+    spin_unlock(&fs_lock);
+    return res;
+}
+
+void fs_inode_put(struct inode *in) {
+    spin_lock(&fs_lock);
+    inode_put_locked(in);
+    spin_unlock(&fs_lock);
 }
 
 static struct inode *find_child(struct inode *dir, const char *name) {
@@ -145,7 +162,7 @@ struct inode *fs_root(void) {
     return root_inode;
 }
 
-int fs_get_path(struct inode *dir, char *buf, size_t size) {
+static int get_path_locked(struct inode *dir, char *buf, size_t size) {
     if (!dir || !buf || size < 2) {
         return -EINVAL;
     }
@@ -207,8 +224,15 @@ int fs_get_path(struct inode *dir, char *buf, size_t size) {
     return 0;
 }
 
+int fs_get_path(struct inode *dir, char *buf, size_t size) {
+    spin_lock(&fs_lock);
+    int rc = get_path_locked(dir, buf, size);
+    spin_unlock(&fs_lock);
+    return rc;
+}
+
 /* Normalize (cwd, path) into canonical absolute path without trailing slash (except "/") */
-static int vfs_normalize_path(struct inode *cwd, const char *path, char *out, size_t out_sz) {
+static int vfs_normalize_path_locked(struct inode *cwd, const char *path, char *out, size_t out_sz) {
     if (!path || !*path || !out || out_sz < 2) {
         return -EINVAL;
     }
@@ -218,7 +242,7 @@ static int vfs_normalize_path(struct inode *cwd, const char *path, char *out, si
 
     if (path[0] != '/') {
         char cwdbuf[PATH_MAX];
-        int rc = fs_get_path(cwd ? cwd : root_inode, cwdbuf, sizeof(cwdbuf));
+        int rc = get_path_locked(cwd ? cwd : root_inode, cwdbuf, sizeof(cwdbuf));
         if (rc < 0) {
             return rc;
         }
@@ -311,7 +335,7 @@ static struct vfs_mount *vfs_find_mount(const char *canon, const char **rel_out)
     return best;
 }
 
-static struct inode *attach_mount_inode(struct vfs_mount *mnt, const char *rel, struct inode *in) {
+static struct inode *attach_mount_inode_locked(struct vfs_mount *mnt, const char *rel, struct inode *in) {
     if (!in) {
         return NULL;
     }
@@ -322,7 +346,7 @@ static struct inode *attach_mount_inode(struct vfs_mount *mnt, const char *rel, 
     if (!in->relpath) {
         in->relpath = kstrdup(rel);
         if (!in->relpath) {
-            fs_inode_put(in);
+            inode_put_locked(in);
             return NULL;
         }
     }
@@ -382,9 +406,9 @@ static struct inode *ramfs_resolve_parent_canon(const char *canon, char *leaf_ou
     return parent;
 }
 
-struct inode *fs_resolve(struct inode *cwd, const char *path) {
+static struct inode *resolve_locked(struct inode *cwd, const char *path) {
     char canon[PATH_MAX];
-    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+    if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
         return NULL;
     }
 
@@ -398,11 +422,18 @@ struct inode *fs_resolve(struct inode *cwd, const char *path) {
         if (mnt->ops->lookup(mnt, rel, &in) < 0 || !in) {
             return NULL;
         }
-        return attach_mount_inode(mnt, rel, in);
+        return attach_mount_inode_locked(mnt, rel, in);
     }
 
     struct inode *in = ramfs_resolve_canon(canon);
-    return fs_inode_get(in);
+    return inode_get_locked(in);
+}
+
+struct inode *fs_resolve(struct inode *cwd, const char *path) {
+    spin_lock(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path);
+    spin_unlock(&fs_lock);
+    return in;
 }
 
 static int inode_ensure_pages_cap(struct inode *in, uint32_t needed) {
@@ -463,7 +494,7 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
     return (ssize_t)written;
 }
 
-ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
+static ssize_t read_inode_locked(struct inode *in, uint32_t off, void *dst, size_t len) {
     if (!in || in->type != FT_FILE) {
         return -EINVAL;
     }
@@ -500,6 +531,13 @@ ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
     return (ssize_t)done;
 }
 
+ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
+    spin_lock(&fs_lock);
+    ssize_t n = read_inode_locked(in, off, dst, len);
+    spin_unlock(&fs_lock);
+    return n;
+}
+
 /* Ensure directory path exists (like mkdir -p) in ramfs */
 static struct inode *mkdir_p(const char *path) {
     struct inode *cur = root_inode;
@@ -527,13 +565,16 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
     if (!mountpoint || !ops || mountpoint[0] != '/') {
         return -EINVAL;
     }
+    spin_lock(&fs_lock);
     char norm[PATH_MAX];
-    if (vfs_normalize_path(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
+    if (vfs_normalize_path_locked(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
+        spin_unlock(&fs_lock);
         return -EINVAL;
     }
 
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (mounts[i].active && strcmp(mounts[i].mountpoint, norm) == 0) {
+            spin_unlock(&fs_lock);
             return -EEXIST;
         }
     }
@@ -546,6 +587,7 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
         }
     }
     if (slot < 0) {
+        spin_unlock(&fs_lock);
         return -ENOSPC;
     }
 
@@ -559,6 +601,8 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
     mounts[slot].ops = ops;
     mounts[slot].fs_data = fs_data;
     mounts[slot].active = true;
+    spin_unlock(&fs_lock);
+
     kprintf("[vfs]  mounted %s at %s\n", ops->name ? ops->name : "fs", norm);
     return 0;
 }
@@ -568,15 +612,18 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     if (!name || !*name || strchr(name, '/') != NULL) {
         return -EINVAL;
     }
+    spin_lock(&fs_lock);
     struct inode *dev_dir = mkdir_p("dev");
     struct inode *in = find_child(dev_dir, name);
     if (in) {
         if (in->type != FT_DEV) {
+            spin_unlock(&fs_lock);
             return -EEXIST;
         }
     } else {
         in = alloc_inode(FT_DEV, name, dev_dir);
         if (!in) {
+            spin_unlock(&fs_lock);
             return -ENOMEM;
         }
     }
@@ -585,6 +632,7 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     if (!dev) {
         dev = (struct vfs_dev *)kzalloc(sizeof(*dev));
         if (!dev) {
+            spin_unlock(&fs_lock);
             return -ENOMEM;
         }
         in->dev = dev;
@@ -593,6 +641,7 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     dev->write = write_fn;
     dev->ioctl = ioctl_fn;
     dev->priv  = priv;
+    spin_unlock(&fs_lock);
     return 0;
 }
 
@@ -624,10 +673,7 @@ static ssize_t console_dev_read(void *priv, uint32_t off, void *dst, size_t len)
 static ssize_t console_dev_write(void *priv, uint32_t off, const void *src, size_t len) {
     (void)priv;
     (void)off;
-    const char *s = (const char *)src;
-    for (size_t i = 0; i < len; i++) {
-        uart_putc(s[i]);
-    }
+    uart_write_buf((const char *)src, len);
     return (ssize_t)len;
 }
 
@@ -770,6 +816,9 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
 }
 
 void fs_init(const void *initrd_start, size_t initrd_size) {
+    spin_init(&fs_lock);
+    spin_init(&pipe_lock);
+
     memset(files, 0, sizeof(files));
     memset(pipes, 0, sizeof(pipes));
     memset(mounts, 0, sizeof(mounts));
@@ -794,24 +843,30 @@ void fs_init(const void *initrd_start, size_t initrd_size) {
 }
 
 struct file *fs_open_console(uint32_t flags) {
-    struct inode *in = fs_resolve(root_inode, "/dev/console");
+    spin_lock(&fs_lock);
+    struct inode *in = resolve_locked(root_inode, "/dev/console");
     if (!in) {
+        spin_unlock(&fs_lock);
         return NULL;
     }
     struct file *f = alloc_file();
     if (!f) {
-        fs_inode_put(in);
+        inode_put_locked(in);
+        spin_unlock(&fs_lock);
         return NULL;
     }
     f->type = FT_DEV;
     f->flags = flags;
     f->inode = in;
+    spin_unlock(&fs_lock);
     return f;
 }
 
 struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out) {
+    spin_lock(&fs_lock);
     char canon[PATH_MAX];
-    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+    if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
+        spin_unlock(&fs_lock);
         if (err_out) *err_out = -EINVAL;
         return NULL;
     }
@@ -828,38 +883,45 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
         }
         if (rc < 0 || !in) {
             if (!(flags & O_CREAT)) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
             if (!mnt->ops || !mnt->ops->create) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -EPERM;
                 return NULL;
             }
             rc = mnt->ops->create(mnt, rel, FT_FILE, &in);
             if (rc < 0 || !in) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = rc < 0 ? rc : -EIO;
                 return NULL;
             }
         }
-        in = attach_mount_inode(mnt, rel, in);
+        in = attach_mount_inode_locked(mnt, rel, in);
         if (!in) {
+            spin_unlock(&fs_lock);
             if (err_out) *err_out = -ENOMEM;
             return NULL;
         }
         if (in->type == FT_DIR && acc != O_RDONLY) {
-            fs_inode_put(in);
+            inode_put_locked(in);
+            spin_unlock(&fs_lock);
             if (err_out) *err_out = -EISDIR;
             return NULL;
         }
         if (in->type == FT_FILE && (flags & O_TRUNC) && (acc == O_WRONLY || acc == O_RDWR)) {
             if (!mnt->ops || !mnt->ops->truncate) {
-                fs_inode_put(in);
+                inode_put_locked(in);
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -EPERM;
                 return NULL;
             }
             int trc = mnt->ops->truncate(in, 0);
             if (trc < 0) {
-                fs_inode_put(in);
+                inode_put_locked(in);
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = trc;
                 return NULL;
             }
@@ -868,29 +930,34 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
         in = ramfs_resolve_canon(canon);
         if (!in) {
             if (!(flags & O_CREAT)) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
             char leaf[NAME_MAX];
             struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
             if (!parent || parent->type != FT_DIR) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
             if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -EINVAL;
                 return NULL;
             }
             in = alloc_inode(FT_FILE, leaf, parent);
             if (!in) {
+                spin_unlock(&fs_lock);
                 if (err_out) *err_out = -ENOMEM;
                 return NULL;
             }
         }
-        fs_inode_get(in);
+        inode_get_locked(in);
 
         if (in->type == FT_DIR && acc != O_RDONLY) {
-            fs_inode_put(in);
+            inode_put_locked(in);
+            spin_unlock(&fs_lock);
             if (err_out) *err_out = -EISDIR;
             return NULL;
         }
@@ -901,7 +968,8 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
 
     struct file *f = alloc_file();
     if (!f) {
-        fs_inode_put(in);
+        inode_put_locked(in);
+        spin_unlock(&fs_lock);
         if (err_out) *err_out = -EMFILE;
         return NULL;
     }
@@ -909,6 +977,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
     f->flags = flags;
     f->inode = in;
     f->offset = (in->type == FT_FILE && (flags & O_APPEND)) ? in->size : 0;
+    spin_unlock(&fs_lock);
     return f;
 }
 
@@ -916,50 +985,70 @@ struct file *fs_file_dup(struct file *f) {
     if (!f) {
         return NULL;
     }
+    spin_lock(&fs_lock);
     f->refcnt++;
+    spin_unlock(&fs_lock);
     return f;
 }
 
 void fs_close(struct file *f) {
-    if (!f || f->refcnt == 0) {
+    if (!f) {
+        return;
+    }
+    spin_lock(&fs_lock);
+    if (f->refcnt == 0) {
+        spin_unlock(&fs_lock);
         return;
     }
     f->refcnt--;
     if (f->refcnt > 0) {
+        spin_unlock(&fs_lock);
         return;
     }
-    if (f->type == FT_PIPE && f->pipe) {
-        struct pipe *p = f->pipe;
-        if (f->pipe_write) {
-            if (p->writers > 0) p->writers--;
-        } else {
-            if (p->readers > 0) p->readers--;
-        }
-        proc_wakeup(p);
-        if (p->readers == 0 && p->writers == 0) {
-            p->used = false;
-        }
-    }
-    if (f->type == FT_SOCK && f->sock) {
-        sock_close(f->sock);
-    }
-    if (f->inode) {
-        fs_inode_put(f->inode);
-    }
+
+    uint32_t       type       = f->type;
+    struct pipe   *pipe       = f->pipe;
+    bool           pipe_write = f->pipe_write;
+    struct socket *sock       = f->sock;
+    struct inode  *inode      = f->inode;
     memset(f, 0, sizeof(*f));
+    spin_unlock(&fs_lock);
+
+    if (type == FT_PIPE && pipe) {
+        spin_lock(&pipe_lock);
+        if (pipe_write) {
+            if (pipe->writers > 0) pipe->writers--;
+        } else {
+            if (pipe->readers > 0) pipe->readers--;
+        }
+        proc_wakeup(pipe);
+        if (pipe->readers == 0 && pipe->writers == 0) {
+            pipe->used = false;
+        }
+        spin_unlock(&pipe_lock);
+    }
+    if (type == FT_SOCK && sock) {
+        sock_close(sock);
+    }
+    if (inode) {
+        fs_inode_put(inode);
+    }
 }
 
 struct file *fs_file_from_socket(struct socket *sock) {
     if (!sock) {
         return NULL;
     }
+    spin_lock(&fs_lock);
     struct file *f = alloc_file();
     if (!f) {
+        spin_unlock(&fs_lock);
         return NULL;
     }
     f->type  = FT_SOCK;
     f->flags = O_RDWR;
     f->sock  = sock;
+    spin_unlock(&fs_lock);
     return f;
 }
 
@@ -968,14 +1057,17 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
     if (count == 0) {
         return 0;
     }
+    spin_lock(&pipe_lock);
     while (p->rpos == p->wpos) {
         if (p->writers == 0) {
+            spin_unlock(&pipe_lock);
             return 0; /* EOF */
         }
         if (proc_current() && proc_current()->sig_pending != 0) {
+            spin_unlock(&pipe_lock);
             return -EINTR;
         }
-        proc_sleep(p);
+        proc_sleep_unlock(p, &pipe_lock);
     }
     size_t n = 0;
     while (n < count && p->rpos < p->wpos) {
@@ -983,28 +1075,33 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
         p->rpos++;
     }
     proc_wakeup(p);
+    spin_unlock(&pipe_lock);
     return (ssize_t)n;
 }
 
 static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count) {
     const uint8_t *s = (const uint8_t *)buf;
     size_t n = 0;
+    spin_lock(&pipe_lock);
     while (n < count) {
         if (p->readers == 0) {
+            spin_unlock(&pipe_lock);
             return n > 0 ? (ssize_t)n : -EPIPE;
         }
         if (p->wpos - p->rpos == PIPE_BUF_SIZE) {
             if (proc_current() && proc_current()->sig_pending != 0) {
+                spin_unlock(&pipe_lock);
                 return n > 0 ? (ssize_t)n : -EINTR;
             }
             proc_wakeup(p);
-            proc_sleep(p);
+            proc_sleep_unlock(p, &pipe_lock);
             continue;
         }
         p->buf[p->wpos % PIPE_BUF_SIZE] = s[n++];
         p->wpos++;
     }
     proc_wakeup(p);
+    spin_unlock(&pipe_lock);
     return (ssize_t)n;
 }
 
@@ -1033,10 +1130,12 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         return sock_recv(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
-        ssize_t n = fs_read_inode(f->inode, f->offset, buf, count);
+        spin_lock(&fs_lock);
+        ssize_t n = read_inode_locked(f->inode, f->offset, buf, count);
         if (n > 0) {
             f->offset += (uint32_t)n;
         }
+        spin_unlock(&fs_lock);
         return n;
     }
     return -EISDIR;
@@ -1067,11 +1166,14 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         return sock_send(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
+        spin_lock(&fs_lock);
         if (!f->inode) {
+            spin_unlock(&fs_lock);
             return -EBADF;
         }
         if (f->inode->mount) {
             if (!f->inode->mount->ops || !f->inode->mount->ops->write) {
+                spin_unlock(&fs_lock);
                 return -EPERM;
             }
             if (f->flags & O_APPEND) {
@@ -1081,6 +1183,7 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
             if (n > 0) {
                 f->offset += (uint32_t)n;
             }
+            spin_unlock(&fs_lock);
             return n;
         }
         if (f->flags & O_APPEND) {
@@ -1090,6 +1193,7 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         if (n > 0) {
             f->offset += (uint32_t)n;
         }
+        spin_unlock(&fs_lock);
         return n;
     }
     return -EISDIR;
@@ -1106,8 +1210,10 @@ int fs_ioctl(struct file *f, uint32_t req, uint64_t arg) {
 }
 
 int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
-    struct inode *in = fs_resolve(cwd, path);
+    spin_lock(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path);
     if (!in) {
+        spin_unlock(&fs_lock);
         return -ENOENT;
     }
     int rc = 0;
@@ -1118,7 +1224,8 @@ int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
         st->size = in->size;
         st->ino  = in->ino;
     }
-    fs_inode_put(in);
+    inode_put_locked(in);
+    spin_unlock(&fs_lock);
     return rc;
 }
 
@@ -1126,11 +1233,15 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
     if (!f || f->type != FT_DIR || !f->inode) {
         return -ENOTDIR;
     }
+    spin_lock(&fs_lock);
     if (f->inode->mount) {
         if (!f->inode->mount->ops || !f->inode->mount->ops->readdir) {
+            spin_unlock(&fs_lock);
             return -ENOSYS;
         }
-        return f->inode->mount->ops->readdir(f->inode, index, de);
+        int rc = f->inode->mount->ops->readdir(f->inode, index, de);
+        spin_unlock(&fs_lock);
+        return rc;
     }
     uint32_t cur = 0;
     for (struct inode *c = f->inode->first_child; c; c = c->next_sibling) {
@@ -1140,16 +1251,20 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
             de->size = c->size;
             strncpy(de->name, c->name, NAME_MAX - 1);
             de->name[NAME_MAX - 1] = '\0';
+            spin_unlock(&fs_lock);
             return 1;
         }
         cur++;
     }
+    spin_unlock(&fs_lock);
     return 0; /* End of directory */
 }
 
 int fs_mkdir(struct inode *cwd, const char *path) {
+    spin_lock(&fs_lock);
     char canon[PATH_MAX];
-    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+    if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
+        spin_unlock(&fs_lock);
         return -EINVAL;
     }
 
@@ -1157,9 +1272,11 @@ int fs_mkdir(struct inode *cwd, const char *path) {
     struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
     if (mnt) {
         if (rel[0] == '\0') {
+            spin_unlock(&fs_lock);
             return -EEXIST;
         }
         if (!mnt->ops || !mnt->ops->create) {
+            spin_unlock(&fs_lock);
             return -EPERM;
         }
         struct inode *in = NULL;
@@ -1167,31 +1284,39 @@ int fs_mkdir(struct inode *cwd, const char *path) {
         if (rc == 0 && in) {
             in->mount = mnt;
             if (in->refcnt == 0) in->refcnt = 1;
-            fs_inode_put(in);
+            inode_put_locked(in);
         }
+        spin_unlock(&fs_lock);
         return rc;
     }
 
     char leaf[NAME_MAX];
     struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
+        spin_unlock(&fs_lock);
         return -ENOENT;
     }
     if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        spin_unlock(&fs_lock);
         return -EEXIST;
     }
     if (find_child(parent, leaf) != NULL) {
+        spin_unlock(&fs_lock);
         return -EEXIST;
     }
     if (!alloc_inode(FT_DIR, leaf, parent)) {
+        spin_unlock(&fs_lock);
         return -ENOMEM;
     }
+    spin_unlock(&fs_lock);
     return 0;
 }
 
 int fs_unlink(struct inode *cwd, const char *path) {
+    spin_lock(&fs_lock);
     char canon[PATH_MAX];
-    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+    if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
+        spin_unlock(&fs_lock);
         return -EINVAL;
     }
 
@@ -1199,17 +1324,22 @@ int fs_unlink(struct inode *cwd, const char *path) {
     struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
     if (mnt) {
         if (rel[0] == '\0' || !mnt->ops || !mnt->ops->unlink) {
+            spin_unlock(&fs_lock);
             return -EPERM;
         }
-        return mnt->ops->unlink(mnt, rel);
+        int rc = mnt->ops->unlink(mnt, rel);
+        spin_unlock(&fs_lock);
+        return rc;
     }
 
     char leaf[NAME_MAX];
     struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
+        spin_unlock(&fs_lock);
         return -ENOENT;
     }
     if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        spin_unlock(&fs_lock);
         return -EINVAL;
     }
 
@@ -1218,49 +1348,63 @@ int fs_unlink(struct inode *cwd, const char *path) {
         struct inode *in = *pp;
         if (strcmp(in->name, leaf) == 0) {
             if (in->type == FT_DEV) {
+                spin_unlock(&fs_lock);
                 return -EPERM;
             }
             if (in->type == FT_DIR && in->first_child != NULL) {
+                spin_unlock(&fs_lock);
                 return -ENOTEMPTY;
             }
             *pp = in->next_sibling;
             in->unlinked = true;
             in->parent = NULL;
             in->next_sibling = NULL;
-            fs_inode_put(in);
+            inode_put_locked(in);
+            spin_unlock(&fs_lock);
             return 0;
         }
         pp = &in->next_sibling;
     }
+    spin_unlock(&fs_lock);
     return -ENOENT;
 }
 
 int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
-    struct pipe *p = NULL;
-    for (int i = 0; i < MAX_PIPES; i++) {
-        if (!pipes[i].used) {
-            p = &pipes[i];
-            break;
-        }
-    }
-    if (!p) {
-        return -ENOSPC;
-    }
-
+    spin_lock(&fs_lock);
     struct file *rf = alloc_file();
     if (!rf) {
+        spin_unlock(&fs_lock);
         return -EMFILE;
     }
     struct file *wf = alloc_file();
     if (!wf) {
         rf->refcnt = 0;
+        spin_unlock(&fs_lock);
         return -EMFILE;
     }
+    spin_unlock(&fs_lock);
 
-    memset(p, 0, sizeof(*p));
-    p->used = true;
-    p->readers = 1;
-    p->writers = 1;
+    spin_lock(&pipe_lock);
+    struct pipe *p = NULL;
+    for (int i = 0; i < MAX_PIPES; i++) {
+        if (!pipes[i].used) {
+            p = &pipes[i];
+            memset(p, 0, sizeof(*p));
+            p->used = true;
+            p->readers = 1;
+            p->writers = 1;
+            break;
+        }
+    }
+    spin_unlock(&pipe_lock);
+
+    if (!p) {
+        spin_lock(&fs_lock);
+        rf->refcnt = 0;
+        wf->refcnt = 0;
+        spin_unlock(&fs_lock);
+        return -ENOSPC;
+    }
 
     rf->type = FT_PIPE;
     rf->flags = O_RDONLY;

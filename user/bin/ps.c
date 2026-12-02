@@ -18,11 +18,12 @@ int main(void) {
         return 1;
     }
 
-    printf("%-5s %-5s %-9s %-7s %s\n", "PID", "PPID", "STATE", "TICKS", "NAME");
+    printf("%-5s %-5s %-4s %-9s %-7s %s\n", "PID", "PPID", "CPU", "STATE", "TICKS", "NAME");
     for (int i = 0; i < n; i++) {
-        printf("%-5d %-5d %-9s %-7lu %s\n",
+        printf("%-5d %-5d %-4u %-9s %-7lu %s\n",
                list[i].pid,
                list[i].ppid,
+               list[i].cpu_id,
                state_name(list[i].state),
                list[i].ticks,
                list[i].name);

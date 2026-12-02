@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "kprintf.h"
 #include "kstring.h"
+#include "spinlock.h"
 
 extern char __kernel_end[];
 
@@ -12,6 +13,7 @@ struct free_page {
     struct free_page *next;
 };
 
+static struct spinlock   mm_lock = SPINLOCK_INIT;
 static struct free_page *free_list;
 static uint16_t          page_ref[MAX_RAM_PAGES];
 static size_t            alloc_start_idx;
@@ -36,6 +38,7 @@ void mm_init(void) {
         kpanic("mm_init: invalid memory range 0x%lx..0x%lx", start_pa, end_pa);
     }
 
+    spin_init(&mm_lock);
     free_list = NULL;
     total_pages = 0;
     free_pages = 0;
@@ -56,9 +59,9 @@ void mm_init(void) {
 }
 
 void *palloc(void) {
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
     if (!free_list) {
-        irq_restore(daif);
+        spin_unlock_irqrestore(&mm_lock, daif);
         return NULL;
     }
     struct free_page *fp = free_list;
@@ -67,10 +70,11 @@ void *palloc(void) {
 
     size_t idx = page_to_idx(fp);
     if (page_ref[idx] != 0) {
+        spin_unlock_irqrestore(&mm_lock, daif);
         kpanic("palloc: page 0x%lx already has ref %u", (uintptr_t)fp, page_ref[idx]);
     }
     page_ref[idx] = 1;
-    irq_restore(daif);
+    spin_unlock_irqrestore(&mm_lock, daif);
     return (void *)fp;
 }
 
@@ -90,9 +94,9 @@ void *palloc_contiguous(size_t npages) {
         return palloc();
     }
 
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
     if (free_pages < npages) {
-        irq_restore(daif);
+        spin_unlock_irqrestore(&mm_lock, daif);
         return NULL;
     }
 
@@ -113,7 +117,7 @@ void *palloc_contiguous(size_t npages) {
     }
 
     if (run < npages) {
-        irq_restore(daif);
+        spin_unlock_irqrestore(&mm_lock, daif);
         return NULL;
     }
 
@@ -133,6 +137,7 @@ void *palloc_contiguous(size_t npages) {
     }
 
     if (removed != npages) {
+        spin_unlock_irqrestore(&mm_lock, daif);
         kpanic("palloc_contiguous: free_list mismatch (removed %lu != %lu)",
                (uint64_t)removed, (uint64_t)npages);
     }
@@ -142,34 +147,41 @@ void *palloc_contiguous(size_t npages) {
     }
     free_pages -= npages;
 
-    irq_restore(daif);
+    spin_unlock_irqrestore(&mm_lock, daif);
     return (void *)first_va;
 }
 
 void page_ref_inc(void *va) {
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
     size_t idx = page_to_idx(va);
     if (page_ref[idx] == 0 || page_ref[idx] >= PAGE_REF_RESERVED - 1U) {
-        kpanic("page_ref_inc: invalid ref %u for 0x%lx", page_ref[idx], (uintptr_t)va);
+        uint16_t ref = page_ref[idx];
+        spin_unlock_irqrestore(&mm_lock, daif);
+        kpanic("page_ref_inc: invalid ref %u for 0x%lx", ref, (uintptr_t)va);
     }
     page_ref[idx]++;
-    irq_restore(daif);
+    spin_unlock_irqrestore(&mm_lock, daif);
 }
 
 uint16_t page_ref_get(void *va) {
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
     size_t idx = page_to_idx(va);
-    return page_ref[idx];
+    uint16_t ref = page_ref[idx];
+    spin_unlock_irqrestore(&mm_lock, daif);
+    return ref;
 }
 
 void pfree(void *page) {
     if (!page) {
         return;
     }
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
     size_t idx = page_to_idx(page);
     if (page_ref[idx] == 0 || page_ref[idx] == PAGE_REF_RESERVED) {
+        uint16_t ref = page_ref[idx];
+        spin_unlock_irqrestore(&mm_lock, daif);
         kpanic("pfree: invalid free of page 0x%lx (ref=%u)",
-               (uintptr_t)page, page_ref[idx]);
+               (uintptr_t)page, ref);
     }
     page_ref[idx]--;
     if (page_ref[idx] == 0) {
@@ -178,7 +190,7 @@ void pfree(void *page) {
         free_list = fp;
         free_pages++;
     }
-    irq_restore(daif);
+    spin_unlock_irqrestore(&mm_lock, daif);
 }
 
 uint64_t mm_total_pages(void) {
@@ -186,5 +198,8 @@ uint64_t mm_total_pages(void) {
 }
 
 uint64_t mm_free_pages(void) {
-    return free_pages;
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
+    uint64_t f = free_pages;
+    spin_unlock_irqrestore(&mm_lock, daif);
+    return f;
 }

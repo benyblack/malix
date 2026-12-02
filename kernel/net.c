@@ -4,8 +4,11 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "proc.h"
+#include "spinlock.h"
 #include "timer.h"
 #include "virtio_net.h"
+
+static struct spinlock net_lock = SPINLOCK_INIT;
 
 /* Default QEMU user-mode SLIRP IPv4 config */
 #define NET_LOCAL_IP   IPV4_ADDR(10, 0, 2, 15)
@@ -544,6 +547,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     if (len < sizeof(struct eth_hdr)) {
         return;
     }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
     const struct eth_hdr *eth = (const struct eth_hdr *)frame;
     uint16_t etype = ntohs(eth->ethertype);
     const uint8_t *payload = frame + sizeof(struct eth_hdr);
@@ -551,19 +555,23 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
 
     if (etype == ETH_TYPE_ARP) {
         handle_arp(payload, plen);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     if (etype != ETH_TYPE_IPV4 || plen < sizeof(struct ipv4_hdr)) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
     const struct ipv4_hdr *ip = (const struct ipv4_hdr *)payload;
     uint32_t ihl = (uint32_t)(ip->ver_ihl & 0x0FU) * 4U;
     if ((ip->ver_ihl >> 4) != 4 || ihl < sizeof(struct ipv4_hdr) || ihl > plen) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     uint16_t ip_len = ntohs(ip->total_len);
     if (ip_len < ihl || ip_len > plen) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
@@ -572,6 +580,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     arp_learn(src_ip, eth->src);
 
     if (dst_ip != my_ip && dst_ip != 0xFFFFFFFFU) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
@@ -585,9 +594,11 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     } else if (ip->proto == IP_PROTO_UDP) {
         handle_udp(src_ip, l4, l4_len);
     }
+    spin_unlock_irqrestore(&net_lock, daif);
 }
 
 void net_init(void) {
+    spin_init(&net_lock);
     memset(arp_cache, 0, sizeof(arp_cache));
     memset(sockets, 0, sizeof(sockets));
     if (!virtio_net_present()) {
@@ -655,29 +666,56 @@ struct socket *sock_create(int domain, int type, int proto) {
     if (domain != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM)) {
         return NULL;
     }
-    return alloc_sock(type);
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    struct socket *s = alloc_sock(type);
+    spin_unlock_irqrestore(&net_lock, daif);
+    return s;
 }
 
 void sock_close(struct socket *s) {
-    if (!s || !s->used) {
+    if (!s) {
+        return;
+    }
+    bool send_fin = false;
+    uint32_t rip = 0, snd_nxt = 0, rcv_nxt = 0;
+    uint16_t lport = 0, rport = 0;
+
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (!s->used) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     if (s->type == SOCK_STREAM &&
         (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT)) {
-        tcp_send_seg(s->remote_ip, s->local_port, s->remote_port,
-                     s->snd_nxt, s->rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
+        send_fin = true;
+        rip = s->remote_ip;
+        lport = s->local_port;
+        rport = s->remote_port;
+        snd_nxt = s->snd_nxt;
+        rcv_nxt = s->rcv_nxt;
         s->snd_nxt += 1U;
     }
-    if (s->rx_buf) {
-        kfree(s->rx_buf);
-        s->rx_buf = NULL;
-    }
+    uint8_t *rx_buf = s->rx_buf;
+    s->rx_buf = NULL;
     s->used = false;
     s->state = TCP_CLOSED;
+    spin_unlock_irqrestore(&net_lock, daif);
+
+    if (send_fin) {
+        tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
+    }
+    if (rx_buf) {
+        kfree(rx_buf);
+    }
 }
 
 int sock_bind(struct socket *s, uint32_t ip, uint16_t port) {
-    if (!s || !s->used || port == 0) {
+    if (!s || port == 0) {
+        return -EINVAL;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (!s->used) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return -EINVAL;
     }
     for (int i = 0; i < MAX_SOCKETS; i++) {
@@ -685,45 +723,61 @@ int sock_bind(struct socket *s, uint32_t ip, uint16_t port) {
             sockets[i].type == s->type &&
             sockets[i].state == TCP_LISTEN &&
             sockets[i].local_port == port) {
+            spin_unlock_irqrestore(&net_lock, daif);
             return -EEXIST;
         }
     }
     s->local_ip = (ip == 0) ? my_ip : ip;
     s->local_port = port;
+    spin_unlock_irqrestore(&net_lock, daif);
     return 0;
 }
 
 int sock_listen(struct socket *s, int backlog) {
     (void)backlog;
-    if (!s || !s->used || s->type != SOCK_STREAM || s->local_port == 0) {
+    if (!s) {
+        return -EINVAL;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (!s->used || s->type != SOCK_STREAM || s->local_port == 0) {
+        spin_unlock_irqrestore(&net_lock, daif);
         return -EINVAL;
     }
     s->state = TCP_LISTEN;
+    spin_unlock_irqrestore(&net_lock, daif);
     return 0;
 }
 
 struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_port, int *err_out) {
-    if (!s || !s->used || s->state != TCP_LISTEN) {
+    if (!s) {
         if (err_out) *err_out = -EINVAL;
         return NULL;
     }
-    while (s->accept_head == s->accept_tail) {
+    for (;;) {
         virtio_net_poll();
+        spin_lock(&net_lock);
+        if (!s->used || s->state != TCP_LISTEN) {
+            spin_unlock(&net_lock);
+            if (err_out) *err_out = -EINVAL;
+            return NULL;
+        }
         if (s->accept_head != s->accept_tail) {
-            break;
+            struct socket *child = s->accept_q[s->accept_head % ACCEPT_Q_CAP];
+            s->accept_head++;
+            if (peer_ip) *peer_ip = child->remote_ip;
+            if (peer_port) *peer_port = child->remote_port;
+            spin_unlock(&net_lock);
+            return child;
         }
         struct proc *p = proc_current();
         if (p && p->sig_pending != 0) {
+            spin_unlock(&net_lock);
             if (err_out) *err_out = -EINTR;
             return NULL;
         }
-        proc_sleep(s);
+        proc_sleep_unlock(s, &net_lock);
+        spin_unlock(&net_lock);
     }
-    struct socket *child = s->accept_q[s->accept_head % ACCEPT_Q_CAP];
-    s->accept_head++;
-    if (peer_ip) *peer_ip = child->remote_ip;
-    if (peer_port) *peer_port = child->remote_port;
-    return child;
 }
 
 int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
@@ -814,33 +868,40 @@ ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
 }
 
 ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
-    if (!s || !s->used) {
+    if (!s) {
         return -EBADF;
     }
     if (len == 0) {
         return 0;
     }
 
-    while (s->rx_rpos == s->rx_wpos) {
+    for (;;) {
         virtio_net_poll();
+        spin_lock(&net_lock);
+        if (!s->used) {
+            spin_unlock(&net_lock);
+            return -EBADF;
+        }
         if (s->rx_rpos != s->rx_wpos) {
-            break;
+            uint8_t *out = (uint8_t *)buf;
+            size_t n = 0;
+            while (n < len && s->rx_rpos < s->rx_wpos) {
+                out[n++] = s->rx_buf[s->rx_rpos % SOCK_RX_CAP];
+                s->rx_rpos++;
+            }
+            spin_unlock(&net_lock);
+            return (ssize_t)n;
         }
         if (s->peer_closed || s->state == TCP_CLOSED) {
+            spin_unlock(&net_lock);
             return 0; /* EOF */
         }
         struct proc *p = proc_current();
         if (p && p->sig_pending != 0) {
+            spin_unlock(&net_lock);
             return -EINTR;
         }
-        proc_sleep(s);
+        proc_sleep_unlock(s, &net_lock);
+        spin_unlock(&net_lock);
     }
-
-    uint8_t *out = (uint8_t *)buf;
-    size_t n = 0;
-    while (n < len && s->rx_rpos < s->rx_wpos) {
-        out[n++] = s->rx_buf[s->rx_rpos % SOCK_RX_CAP];
-        s->rx_rpos++;
-    }
-    return (ssize_t)n;
 }

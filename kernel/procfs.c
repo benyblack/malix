@@ -5,6 +5,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "proc.h"
+#include "smp.h"
 #include "timer.h"
 
 enum procfs_kind {
@@ -12,6 +13,7 @@ enum procfs_kind {
     PROC_VERSION,
     PROC_UPTIME,
     PROC_MEMINFO,
+    PROC_CPUINFO,
     PROC_PID_DIR,
     PROC_PID_STATUS,
     PROC_PID_CMDLINE,
@@ -158,6 +160,25 @@ static size_t procfs_generate(const struct procfs_node *pn, char *buf, size_t ca
         break;
     }
 
+    case PROC_CPUINFO: {
+        uint32_t online = smp_online_cpus();
+        for (uint32_t i = 0; i < MAX_CPUS; i++) {
+            struct cpu *c = smp_cpu_by_id(i);
+            if (!c || !c->online) {
+                continue;
+            }
+            sb_puts(&sb, "processor\t: ");
+            sb_uint(&sb, c->id, 0, ' ');
+            sb_puts(&sb, "\narch\t\t: AArch64\nticks\t\t: ");
+            sb_uint(&sb, c->ticks, 0, ' ');
+            sb_puts(&sb, "\n\n");
+        }
+        sb_puts(&sb, "online_cpus\t: ");
+        sb_uint(&sb, online, 0, ' ');
+        sb_putc(&sb, '\n');
+        break;
+    }
+
     case PROC_PID_STATUS: {
         struct malix_procinfo info;
         if (!find_proc_info(pn->pid, &info)) {
@@ -171,6 +192,8 @@ static size_t procfs_generate(const struct procfs_node *pn, char *buf, size_t ca
         sb_int(&sb, info.ppid);
         sb_puts(&sb, "\nState:\t");
         sb_puts(&sb, proc_state_name(info.state));
+        sb_puts(&sb, "\nCpu:\t");
+        sb_uint(&sb, info.cpu_id, 0, ' ');
         sb_puts(&sb, "\nTicks:\t");
         sb_uint(&sb, info.ticks, 0, ' ');
         sb_putc(&sb, '\n');
@@ -242,6 +265,12 @@ static int procfs_lookup(struct vfs_mount *mnt, const char *relpath, struct inod
     }
     if (strcmp(relpath, "meminfo") == 0) {
         struct inode *in = procfs_alloc_inode(mnt, PROC_MEMINFO, 0, FT_FILE, 4U, "meminfo");
+        if (!in) return -ENOMEM;
+        *out = in;
+        return 0;
+    }
+    if (strcmp(relpath, "cpuinfo") == 0) {
+        struct inode *in = procfs_alloc_inode(mnt, PROC_CPUINFO, 0, FT_FILE, 5U, "cpuinfo");
         if (!in) return -ENOMEM;
         *out = in;
         return 0;
@@ -331,9 +360,16 @@ static int procfs_readdir(struct inode *dir, uint32_t index, struct malix_dirent
             strcpy(de->name, "version");
             return 1;
         }
+        if (index == 3) {
+            de->ino = 5U;
+            de->type = FT_FILE;
+            de->size = 0;
+            strcpy(de->name, "cpuinfo");
+            return 1;
+        }
         struct malix_procinfo list[NPROC];
         int n = proc_list(list, NPROC);
-        uint32_t pidx = index - 3U;
+        uint32_t pidx = index - 4U;
         if ((int)pidx < n) {
             struct sbuf sb;
             sb_init(&sb, de->name, NAME_MAX);

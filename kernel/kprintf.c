@@ -1,5 +1,6 @@
 #include "kprintf.h"
 #include "arch.h"
+#include "spinlock.h"
 #include "uart.h"
 #include <stdarg.h>
 
@@ -20,18 +21,18 @@ static void print_uint(uint64_t val, int base, bool upper, int width, char pad) 
     }
 
     while (i < width) {
-        uart_putc(pad);
+        uart_putc_raw(pad);
         width--;
     }
     while (i > 0) {
-        uart_putc(buf[--i]);
+        uart_putc_raw(buf[--i]);
     }
 }
 
 static void kvprintf(const char *fmt, va_list ap) {
     for (; *fmt; fmt++) {
         if (*fmt != '%') {
-            uart_putc(*fmt);
+            uart_putc_raw(*fmt);
             continue;
         }
         fmt++;
@@ -55,7 +56,7 @@ static void kvprintf(const char *fmt, va_list ap) {
         }
         switch (*fmt) {
         case 'c':
-            uart_putc((char)va_arg(ap, int));
+            uart_putc_raw((char)va_arg(ap, int));
             break;
         case 's': {
             const char *s = va_arg(ap, const char *);
@@ -66,9 +67,9 @@ static void kvprintf(const char *fmt, va_list ap) {
             while (s[len]) {
                 len++;
             }
-            uart_puts(s);
+            uart_puts_raw(s);
             while (len < width) {
-                uart_putc(' ');
+                uart_putc_raw(' ');
                 len++;
             }
             break;
@@ -78,7 +79,7 @@ static void kvprintf(const char *fmt, va_list ap) {
             int64_t v = is_long ? va_arg(ap, int64_t) : (int64_t)va_arg(ap, int);
             uint64_t uv;
             if (v < 0) {
-                uart_putc('-');
+                uart_putc_raw('-');
                 uv = (uint64_t)(-(v + 1)) + 1UL;
                 if (width > 0) {
                     width--;
@@ -106,17 +107,17 @@ static void kvprintf(const char *fmt, va_list ap) {
         }
         case 'p': {
             uint64_t v = (uint64_t)va_arg(ap, void *);
-            uart_puts("0x");
+            uart_puts_raw("0x");
             print_uint(v, 16, false, 16, '0');
             break;
         }
         case '%':
-            uart_putc('%');
+            uart_putc_raw('%');
             break;
         default:
-            uart_putc('%');
+            uart_putc_raw('%');
             if (*fmt) {
-                uart_putc(*fmt);
+                uart_putc_raw(*fmt);
             }
             break;
         }
@@ -124,25 +125,29 @@ static void kvprintf(const char *fmt, va_list ap) {
 }
 
 void kprintf(const char *fmt, ...) {
+    uint64_t daif = spin_lock_irqsave(&uart_tx_lock);
     va_list ap;
     va_start(ap, fmt);
     kvprintf(fmt, ap);
     va_end(ap);
+    spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
 
 void kputs(const char *s) {
-    uart_puts(s);
-    uart_putc('\n');
+    uint64_t daif = spin_lock_irqsave(&uart_tx_lock);
+    uart_puts_raw(s);
+    uart_putc_raw('\n');
+    spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
 
 void kpanic(const char *fmt, ...) {
     irq_disable();
-    uart_puts("\n[KERNEL PANIC] ");
+    uart_puts_raw("\n[KERNEL PANIC] ");
     va_list ap;
     va_start(ap, fmt);
     kvprintf(fmt, ap);
     va_end(ap);
-    uart_puts("\nSystem halted.\n");
+    uart_puts_raw("\nSystem halted.\n");
     for (;;) {
         cpu_wfi();
     }

@@ -8,6 +8,7 @@
 #include "net.h"
 #include "proc.h"
 #include "psci.h"
+#include "smp.h"
 #include "timer.h"
 
 #include <malix/syscall.h>
@@ -674,7 +675,19 @@ void syscall_dispatch(struct trap_frame *tf) {
         strcpy(u.sysname,  "Malix");
         strcpy(u.nodename, "malix");
         strcpy(u.release,  "0.1.0");
-        strcpy(u.version,  "#1 SMP-NO AArch64");
+        {
+            uint32_t ncpus = smp_online_cpus();
+            char *vp = u.version;
+            const char *prefix = "#1 SMP (";
+            while (*prefix) *vp++ = *prefix++;
+            if (ncpus >= 10U) {
+                *vp++ = (char)('0' + (ncpus / 10U));
+            }
+            *vp++ = (char)('0' + (ncpus % 10U));
+            const char *suffix = (ncpus == 1U) ? " CPU) AArch64" : " CPUs) AArch64";
+            while (*suffix) *vp++ = *suffix++;
+            *vp = '\0';
+        }
         strcpy(u.machine,  "aarch64");
         /* Read /etc/hostname if present */
         struct inode *hn = fs_resolve(fs_root(), "/etc/hostname");
