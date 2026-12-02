@@ -9,7 +9,7 @@
 #define NPROC           32
 #define NOFILE          16
 #define MAX_VMAS        32
-#define KSTACK_PAGES    2
+#define KSTACK_PAGES    4
 #define KSTACK_SIZE     (KSTACK_PAGES * 4096UL)
 
 struct vma {
@@ -44,15 +44,21 @@ struct fp_state {
     uint64_t _pad;      /* offset 536 -> 544 bytes, 16-byte aligned */
 } __attribute__((aligned(16)));
 
+#define ABI_MALIX       0U
+#define ABI_LINUX       1U
+
 struct proc {
     pid_t              pid;
     pid_t              ppid;
     uint32_t           state;
+    uint32_t           abi;
     int                exit_code;
     void              *sleep_chan;
     uint64_t           wake_tick;
     uint64_t           ticks;
     char               name[PROC_NAME_MAX];
+    char               exec_path[PATH_MAX];
+    uint64_t           clear_child_tid;
 
     uint64_t          *pagetable;
     uint64_t           brk_start;
