@@ -2,6 +2,7 @@ DOCKER_IMAGE := malix-dev
 BUILD_DIR    := build
 KERNEL_ELF   := $(BUILD_DIR)/malix.elf
 INITRD_TAR   := $(BUILD_DIR)/initrd.tar
+DISK_IMG     := $(BUILD_DIR)/disk.img
 
 QEMU         := qemu-system-aarch64
 QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
@@ -55,6 +56,7 @@ KERNEL_C_SRCS := \
 	kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
 	kernel/drivers/virtio.c \
+	kernel/drivers/virtio_blk.c \
 	kernel/drivers/virtio_net.c \
 	kernel/drivers/virtio_gpu.c \
 	kernel/drivers/virtio_input.c \
@@ -68,6 +70,7 @@ KERNEL_C_SRCS := \
 	kernel/proc.c \
 	kernel/elf.c \
 	kernel/fs.c \
+	kernel/ext2.c \
 	kernel/procfs.c \
 	kernel/syscall.c
 
@@ -84,7 +87,7 @@ USER_LIB_OBJS := \
 USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
-.PHONY: all build run test clean docker-image docker-shell
+.PHONY: all build run test test-ext2 clean docker-image docker-shell
 .SECONDARY:
 
 all: build
@@ -109,6 +112,9 @@ run: build
 test: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test
 
+test-ext2: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-ext2
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -122,6 +128,14 @@ run: $(KERNEL_ELF)
 
 test: $(KERNEL_ELF)
 	python3 scripts/smoke_test.py $(KERNEL_ELF)
+
+test-ext2: $(KERNEL_ELF) $(DISK_IMG)
+	python3 scripts/test_ext2.py $(KERNEL_ELF)
+
+$(DISK_IMG):
+	@mkdir -p $(dir $@)
+	dd if=/dev/zero of=$@ bs=1M count=16 status=none
+	mke2fs -t ext2 -b 4096 -F -q $@
 
 clean:
 	rm -rf $(BUILD_DIR)

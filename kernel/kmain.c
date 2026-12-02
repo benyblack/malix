@@ -1,4 +1,5 @@
 #include "arch.h"
+#include "ext2.h"
 #include "fs.h"
 #include "gic.h"
 #include "kmalloc.h"
@@ -11,6 +12,7 @@
 #include "timer.h"
 #include "uart.h"
 #include "virtio.h"
+#include "virtio_blk.h"
 #include "virtio_gpu.h"
 #include "virtio_input.h"
 #include "virtio_net.h"
@@ -47,6 +49,8 @@ void kmain(uint64_t dtb_pa) {
     proc_init();
     procfs_init();
     virtio_probe_all();
+    virtio_blk_init();
+    ext2_init();
     virtio_net_init();
     net_init();
     virtio_gpu_init();

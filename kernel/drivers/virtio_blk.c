@@ -1,0 +1,212 @@
+#include "virtio_blk.h"
+#include "arch.h"
+#include "kprintf.h"
+#include "kstring.h"
+#include "virtio.h"
+
+#define VIRTIO_BLK_T_IN      0U
+#define VIRTIO_BLK_T_OUT     1U
+#define VIRTIO_BLK_T_FLUSH   4U
+
+#define VIRTIO_BLK_S_OK      0U
+#define VIRTIO_BLK_S_IOERR   1U
+#define VIRTIO_BLK_S_UNSUPP  2U
+
+#define BLK_BOUNCE_SECTORS   8U /* 4 KiB bounce buffer = 1 ext2 block */
+#define BLK_POLL_MAX_ITERS   10000000U
+
+struct virtio_blk_req {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t sector;
+} __attribute__((packed));
+
+static struct virtio_dev    *blk_dev;
+static struct virtqueue      blk_vq;
+static uint64_t              blk_capacity;
+static bool                  blk_ready;
+
+/* Static DMA-safe buffers in direct-mapped kernel BSS */
+static struct virtio_blk_req blk_req_hdr __attribute__((aligned(64)));
+static uint8_t               blk_bounce[BLK_BOUNCE_SECTORS * VIRTIO_BLK_SECTOR_SIZE]
+                                 __attribute__((aligned(4096)));
+static volatile uint8_t      blk_status __attribute__((aligned(64)));
+
+static inline void blk_mb(void) {
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+int virtio_blk_init(void) {
+    blk_dev      = NULL;
+    blk_capacity = 0;
+    blk_ready    = false;
+
+    struct virtio_dev *dev = virtio_find_device(VIRTIO_DEV_BLK);
+    if (!dev) {
+        return -ENOENT;
+    }
+
+    int rc = virtio_dev_reset_and_negotiate(dev, 0, NULL);
+    if (rc < 0) {
+        kprintf("[virtio-blk] feature negotiation failed (%d)\n", rc);
+        return rc;
+    }
+
+    rc = virtio_queue_init(dev, &blk_vq, 0);
+    if (rc < 0) {
+        kprintf("[virtio-blk] virtqueue 0 init failed (%d)\n", rc);
+        return rc;
+    }
+
+    virtio_dev_set_driver_ok(dev);
+
+    blk_dev      = dev;
+    blk_capacity = virtio_cfg_read64(dev, 0);
+    blk_ready    = true;
+
+    kprintf("[virtio-blk] ready: %lu sectors (%lu KiB, v%u, irq %u)\n",
+            blk_capacity,
+            (blk_capacity * (uint64_t)VIRTIO_BLK_SECTOR_SIZE) / 1024UL,
+            dev->version,
+            dev->irq);
+    return 0;
+}
+
+bool virtio_blk_present(void) {
+    return blk_ready;
+}
+
+uint64_t virtio_blk_capacity_sectors(void) {
+    return blk_capacity;
+}
+
+static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_write) {
+    size_t bytes = (size_t)count * VIRTIO_BLK_SECTOR_SIZE;
+
+    uint64_t daif = irq_save();
+
+    int d0 = virtq_alloc_desc(&blk_vq);
+    int d1 = virtq_alloc_desc(&blk_vq);
+    int d2 = virtq_alloc_desc(&blk_vq);
+    if (d0 < 0 || d1 < 0 || d2 < 0) {
+        if (d0 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d0);
+        if (d1 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d1);
+        if (d2 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d2);
+        irq_restore(daif);
+        return -EIO;
+    }
+
+    blk_req_hdr.type     = is_write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
+    blk_req_hdr.reserved = 0;
+    blk_req_hdr.sector   = sector;
+    blk_status           = 0xFFU;
+
+    if (is_write) {
+        memcpy(blk_bounce, buf, bytes);
+    }
+
+    blk_vq.desc[d0].addr  = VIRT_TO_PHYS(&blk_req_hdr);
+    blk_vq.desc[d0].len   = (uint32_t)sizeof(blk_req_hdr);
+    blk_vq.desc[d0].flags = VIRTQ_DESC_F_NEXT;
+    blk_vq.desc[d0].next  = (uint16_t)d1;
+
+    blk_vq.desc[d1].addr  = VIRT_TO_PHYS(blk_bounce);
+    blk_vq.desc[d1].len   = (uint32_t)bytes;
+    blk_vq.desc[d1].flags = VIRTQ_DESC_F_NEXT | (is_write ? 0U : VIRTQ_DESC_F_WRITE);
+    blk_vq.desc[d1].next  = (uint16_t)d2;
+
+    blk_vq.desc[d2].addr  = VIRT_TO_PHYS(&blk_status);
+    blk_vq.desc[d2].len   = 1U;
+    blk_vq.desc[d2].flags = VIRTQ_DESC_F_WRITE;
+    blk_vq.desc[d2].next  = 0;
+
+    blk_mb();
+    virtq_submit(blk_dev, &blk_vq, (uint16_t)d0);
+
+    bool completed = false;
+    uint16_t used_id = 0;
+    uint32_t used_len = 0;
+    for (uint32_t iter = 0; iter < BLK_POLL_MAX_ITERS; iter++) {
+        blk_mb();
+        if (virtq_poll_used(&blk_vq, &used_id, &used_len)) {
+            completed = true;
+            break;
+        }
+    }
+
+    uint32_t isr = virtio_read32(blk_dev, VIRTIO_MMIO_INTERRUPT_STATUS);
+    if (isr != 0) {
+        virtio_write32(blk_dev, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+    }
+
+    virtq_free_chain(&blk_vq, (uint16_t)d0);
+
+    blk_mb();
+    uint8_t status = blk_status;
+    if (completed && status == VIRTIO_BLK_S_OK && !is_write) {
+        memcpy(buf, blk_bounce, bytes);
+    }
+
+    irq_restore(daif);
+
+    if (!completed || status != VIRTIO_BLK_S_OK) {
+        return -EIO;
+    }
+    return 0;
+}
+
+int virtio_blk_read(uint64_t sector, uint32_t count, void *buf) {
+    if (!blk_ready || !buf) {
+        return -EINVAL;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    if (sector > blk_capacity || (uint64_t)count > blk_capacity - sector) {
+        return -EINVAL;
+    }
+
+    uint8_t *dst = (uint8_t *)buf;
+    uint32_t rem = count;
+    uint64_t cur = sector;
+
+    while (rem > 0) {
+        uint32_t chunk = (rem > BLK_BOUNCE_SECTORS) ? BLK_BOUNCE_SECTORS : rem;
+        int rc = blk_io_chunk(cur, chunk, dst, false);
+        if (rc < 0) {
+            return rc;
+        }
+        cur += chunk;
+        rem -= chunk;
+        dst += (size_t)chunk * VIRTIO_BLK_SECTOR_SIZE;
+    }
+    return 0;
+}
+
+int virtio_blk_write(uint64_t sector, uint32_t count, const void *buf) {
+    if (!blk_ready || !buf) {
+        return -EINVAL;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    if (sector > blk_capacity || (uint64_t)count > blk_capacity - sector) {
+        return -EINVAL;
+    }
+
+    const uint8_t *src = (const uint8_t *)buf;
+    uint32_t rem = count;
+    uint64_t cur = sector;
+
+    while (rem > 0) {
+        uint32_t chunk = (rem > BLK_BOUNCE_SECTORS) ? BLK_BOUNCE_SECTORS : rem;
+        int rc = blk_io_chunk(cur, chunk, (void *)src, true);
+        if (rc < 0) {
+            return rc;
+        }
+        cur += chunk;
+        rem -= chunk;
+        src += (size_t)chunk * VIRTIO_BLK_SECTOR_SIZE;
+    }
+    return 0;
+}
