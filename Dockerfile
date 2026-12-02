@@ -6,6 +6,9 @@ RUN apt-get update && \
         qemu-system-arm \
         python3 \
         tar \
+        e2fsprogs \
+        busybox-static \
+        curl \
         ca-certificates && \
     if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
         apt-get install -y --no-install-recommends gcc binutils; \
