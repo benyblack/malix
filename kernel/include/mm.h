@@ -6,7 +6,10 @@
 void     mm_init(void);
 void    *palloc(void);
 void    *palloc_zero(void);
+void    *palloc_contiguous(size_t npages);
 void     pfree(void *page);
+void     page_ref_inc(void *va);
+uint16_t page_ref_get(void *va);
 uint64_t mm_total_pages(void);
 uint64_t mm_free_pages(void);
 

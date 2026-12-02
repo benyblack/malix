@@ -1,6 +1,7 @@
 #include "arch.h"
 #include "fs.h"
 #include "gic.h"
+#include "kmalloc.h"
 #include "kprintf.h"
 #include "mm.h"
 #include "mmu.h"
@@ -22,7 +23,11 @@ void kmain(uint64_t dtb_pa) {
             mm_total_pages());
 
     mmu_init();
-    kprintf("[mmu]  stage-1 4 KiB paging enabled (39-bit VA)\n");
+    kprintf("[mmu]  stage-1 4 KiB paging enabled (39-bit VA, split TTBR0/TTBR1)\n");
+
+    kmalloc_init();
+    kmalloc_selftest();
+    kprintf("[heap] kmalloc slab/page allocator initialized (selftest ok)\n");
 
     gic_init();
     uart_enable_irq();

@@ -22,8 +22,15 @@
 #define SYS_UNLINK   17
 #define SYS_CHDIR    18
 #define SYS_GETCWD   19
-#define SYS_DUP2     20
-#define SYS_PIPE     21
+#define SYS_DUP2      20
+#define SYS_PIPE      21
+#define SYS_BRK       22
+#define SYS_MMAP      23
+#define SYS_MUNMAP    24
+#define SYS_KILL      25
+#define SYS_SIGACTION 26
+#define SYS_SIGRETURN 27
+#define SYS_TCSETPGRP 28
 
 #define SYS_UNAME    30
 #define SYS_PS       31

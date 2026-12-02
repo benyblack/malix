@@ -4,6 +4,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "mmu.h"
+#include "syscall.h"
 #include "timer.h"
 
 static struct proc procs[NPROC];
@@ -13,12 +14,22 @@ static struct context sched_ctx;
 static struct proc   *current_proc;
 static pid_t          next_pid = 1;
 static int            rr_cursor = 0;
+static pid_t          console_fg_pid = 0;
 
 void proc_init(void) {
     memset(procs, 0, sizeof(procs));
     current_proc = NULL;
     next_pid = 1;
     rr_cursor = 0;
+    console_fg_pid = 0;
+}
+
+void proc_set_fg_pid(pid_t pid) {
+    console_fg_pid = pid;
+}
+
+pid_t proc_get_fg_pid(void) {
+    return console_fg_pid;
 }
 
 static struct proc *alloc_proc(void) {
@@ -88,9 +99,11 @@ void proc_scheduler(void) {
             current_proc = p;
             p->state = PSTATE_RUNNING;
             mmu_switch(p->pagetable);
+            fp_restore(&p->fp);
 
             swtch(&sched_ctx, &p->ctx);
 
+            fp_save(&p->fp);
             current_proc = NULL;
             mmu_switch(mmu_kernel_pt());
             ran = true;
@@ -125,7 +138,7 @@ void proc_sleep(void *chan) {
 
 void proc_sleep_ticks(uint64_t ticks) {
     struct proc *p = current_proc;
-    if (!p || ticks == 0) {
+    if (!p || ticks == 0 || p->sig_pending != 0) {
         return;
     }
     p->wake_tick = timer_ticks() + ticks;
@@ -182,6 +195,13 @@ pid_t proc_fork(struct trap_frame *tf) {
     }
 
     child->pagetable = pt;
+    child->brk_start = parent->brk_start;
+    child->brk_end   = parent->brk_end;
+    child->mmap_next = parent->mmap_next;
+    memcpy(child->vmas, parent->vmas, sizeof(child->vmas));
+    memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
+    child->sig_pending = 0;
+
     child->ppid = parent->pid;
     child->cwd = parent->cwd;
     strncpy(child->name, parent->name, PROC_NAME_MAX - 1);
@@ -192,7 +212,9 @@ pid_t proc_fork(struct trap_frame *tf) {
         }
     }
 
-    /* Duplicate trap frame so child returns from fork() with 0 */
+    /* Duplicate trap frame and live FP/SIMD + TLS state */
+    fp_save(&parent->fp);
+    child->fp = parent->fp;
     *child->tf = *tf;
     child->tf->x[0] = 0;
 
@@ -238,9 +260,17 @@ void proc_exit(int code) {
         proc_wakeup(initp);
     }
 
-    /* Wake parent waiting in waitpid */
+    if (console_fg_pid == p->pid) {
+        console_fg_pid = 0;
+    }
+
+    /* Wake parent waiting in waitpid and notify via SIGCHLD */
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state != PSTATE_UNUSED && procs[i].pid == p->ppid) {
+            if (procs[i].sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL &&
+                procs[i].sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_IGN) {
+                procs[i].sig_pending |= (1U << SIGCHLD);
+            }
             proc_wakeup(&procs[i]);
             break;
         }
@@ -255,7 +285,7 @@ void proc_exit(int code) {
     kpanic("proc_exit: zombie resumed");
 }
 
-pid_t proc_waitpid(pid_t pid, int *status_out) {
+pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
     struct proc *cur = current_proc;
     for (;;) {
         bool has_child = false;
@@ -282,8 +312,97 @@ pid_t proc_waitpid(pid_t pid, int *status_out) {
         if (!has_child) {
             return -ECHILD;
         }
+        if (options & WNOHANG) {
+            return 0;
+        }
+        if (cur->sig_pending != 0) {
+            return -EINTR;
+        }
         proc_sleep(cur);
     }
+}
+
+int proc_kill(pid_t pid, int sig) {
+    if (sig <= 0 || sig >= NSIG) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &procs[i];
+        if (p->state == PSTATE_UNUSED || p->pid != pid) {
+            continue;
+        }
+        if (p->pid == 1 && sig == SIGKILL) {
+            return -EPERM;
+        }
+        if (p->state == PSTATE_ZOMBIE) {
+            return 0;
+        }
+        p->sig_pending |= (1U << (uint32_t)sig);
+        if (p->state == PSTATE_SLEEPING) {
+            p->sleep_chan = NULL;
+            p->wake_tick = 0;
+            p->state = PSTATE_RUNNABLE;
+        }
+        return 0;
+    }
+    return -ESRCH;
+}
+
+void proc_check_signals(struct trap_frame *tf) {
+    struct proc *p = current_proc;
+    if (!p || p->sig_pending == 0) {
+        return;
+    }
+
+    /* Always deliver SIGKILL first if pending */
+    if (p->sig_pending & (1U << SIGKILL)) {
+        p->sig_pending &= ~(1U << SIGKILL);
+        proc_exit(128 + SIGKILL);
+    }
+
+    for (int sig = 1; sig < NSIG; sig++) {
+        uint32_t bit = 1U << (uint32_t)sig;
+        if (!(p->sig_pending & bit)) {
+            continue;
+        }
+        p->sig_pending &= ~bit;
+
+        uint64_t handler = p->sig_handlers[sig];
+        if (handler == (uint64_t)(uintptr_t)SIG_IGN) {
+            continue;
+        }
+        if (handler == (uint64_t)(uintptr_t)SIG_DFL) {
+            if (sig == SIGCHLD) {
+                continue;
+            }
+            proc_exit(128 + sig);
+        }
+
+        /* Deliver to user signal handler by saving trap_frame on user stack */
+        uint64_t new_sp = ALIGN_DOWN(tf->sp_el0 - sizeof(struct trap_frame), 16);
+        if (new_sp < USER_STACK_BASE ||
+            copy_to_user(p, new_sp, tf, sizeof(struct trap_frame)) < 0) {
+            proc_exit(128 + SIGSEGV);
+        }
+
+        tf->sp_el0  = new_sp;
+        tf->x[0]    = (uint64_t)sig;
+        tf->x[30]   = USER_SIGTRAMP_VA;
+        tf->elr_el1 = handler;
+        return;
+    }
+}
+
+int proc_sigreturn(struct trap_frame *tf) {
+    struct proc *p = current_proc;
+    struct trap_frame saved;
+    if (copy_from_user(p, &saved, tf->sp_el0, sizeof(saved)) < 0) {
+        proc_exit(128 + SIGSEGV);
+    }
+    /* Preserve safe EL0t mode bits (clear privileged/DAIF bits) */
+    saved.spsr_el1 &= 0xF0000000UL;
+    *tf = saved;
+    return 0;
 }
 
 int proc_list(struct malix_procinfo *out, int max_count) {

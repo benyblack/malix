@@ -2,14 +2,18 @@
 #include "arch.h"
 #include "gic.h"
 #include "kprintf.h"
+#include "mmu.h"
 #include "proc.h"
 #include "syscall.h"
 #include "timer.h"
 #include "uart.h"
 
-#define ESR_EC_SHIFT  26U
-#define ESR_EC_MASK   0x3FU
-#define ESR_EC_SVC64  0x15U
+#define ESR_EC_SHIFT      26U
+#define ESR_EC_MASK       0x3FU
+#define ESR_EC_SVC64      0x15U
+#define ESR_EC_DABT_LOWER 0x24U
+#define ESR_WNR_BIT       (1UL << 6)
+#define ESR_DFSC_MASK     0x3FU
 
 static void dump_trap(struct trap_frame *tf, uint64_t esr, uint64_t far) {
     uint32_t ec = (uint32_t)((esr >> ESR_EC_SHIFT) & ESR_EC_MASK);
@@ -32,14 +36,31 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
             p->tf = tf;
         }
         syscall_dispatch(tf);
+        proc_check_signals(tf);
         return;
+    }
+
+    if (from_el0 && ec == ESR_EC_DABT_LOWER) {
+        uint32_t dfsc = (uint32_t)(esr & ESR_DFSC_MASK);
+        bool is_write = (esr & ESR_WNR_BIT) != 0;
+        if (is_write && dfsc >= 0x0CU && dfsc <= 0x0FU) {
+            struct proc *p = proc_current();
+            if (p && mmu_handle_cow_fault(p->pagetable, far) == 0) {
+                return;
+            }
+        }
     }
 
     if (from_el0) {
         struct proc *p = proc_current();
-        kprintf("\n[fault] killing pid %d (%s): EC=0x%02x ELR=0x%lx FAR=0x%lx\n",
-                p ? p->pid : -1, p ? p->name : "?", ec, tf->elr_el1, far);
-        proc_exit(128 + (int)ec);
+        if (ec == ESR_EC_DABT_LOWER && far >= USER_STACK_GUARD && far < USER_STACK_BASE) {
+            kprintf("\n[fault] stack overflow (guard page) in pid %d (%s): ELR=0x%lx FAR=0x%lx\n",
+                    p ? p->pid : -1, p ? p->name : "?", tf->elr_el1, far);
+        } else {
+            kprintf("\n[fault] killing pid %d (%s): EC=0x%02x ELR=0x%lx FAR=0x%lx\n",
+                    p ? p->pid : -1, p ? p->name : "?", ec, tf->elr_el1, far);
+        }
+        proc_exit(128 + 11);
     }
 
     kprintf("\n[EL1 synchronous exception]\n");
@@ -71,6 +92,9 @@ void trap_irq_handler(struct trap_frame *tf, uint64_t from_el0) {
 
     if (do_yield) {
         proc_yield();
+    }
+    if (from_el0) {
+        proc_check_signals(tf);
     }
 }
 

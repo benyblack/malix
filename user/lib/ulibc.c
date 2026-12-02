@@ -1,106 +1,305 @@
 #include "ulibc.h"
 #include <stdarg.h>
 
-extern int64_t __malix_syscall(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2);
+extern int64_t __malix_syscall(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 
 /* --- Syscall wrappers --- */
 
 void exit(int code) {
-    __malix_syscall(SYS_EXIT, (uint64_t)code, 0, 0);
+    __malix_syscall(SYS_EXIT, (uint64_t)code, 0, 0, 0);
     for (;;) {
     }
 }
 
 pid_t fork(void) {
-    return (pid_t)__malix_syscall(SYS_FORK, 0, 0, 0);
+    return (pid_t)__malix_syscall(SYS_FORK, 0, 0, 0, 0);
 }
 
 int exec(const char *path, char *const argv[]) {
-    return (int)__malix_syscall(SYS_EXEC, (uint64_t)path, (uint64_t)argv, 0);
+    return (int)__malix_syscall(SYS_EXEC, (uint64_t)path, (uint64_t)argv, 0, 0);
 }
 
-pid_t waitpid(pid_t pid, int *status) {
-    return (pid_t)__malix_syscall(SYS_WAITPID, (uint64_t)pid, (uint64_t)status, 0);
+pid_t waitpid(pid_t pid, int *status, int options) {
+    return (pid_t)__malix_syscall(SYS_WAITPID, (uint64_t)pid, (uint64_t)status, (uint64_t)options, 0);
 }
 
 pid_t getpid(void) {
-    return (pid_t)__malix_syscall(SYS_GETPID, 0, 0, 0);
+    return (pid_t)__malix_syscall(SYS_GETPID, 0, 0, 0, 0);
 }
 
 void yield(void) {
-    __malix_syscall(SYS_YIELD, 0, 0, 0);
+    __malix_syscall(SYS_YIELD, 0, 0, 0, 0);
 }
 
 void msleep(uint64_t ms) {
-    __malix_syscall(SYS_SLEEP, ms, 0, 0);
+    __malix_syscall(SYS_SLEEP, ms, 0, 0, 0);
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    return (ssize_t)__malix_syscall(SYS_READ, (uint64_t)fd, (uint64_t)buf, (uint64_t)count);
+    return (ssize_t)__malix_syscall(SYS_READ, (uint64_t)fd, (uint64_t)buf, (uint64_t)count, 0);
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
-    return (ssize_t)__malix_syscall(SYS_WRITE, (uint64_t)fd, (uint64_t)buf, (uint64_t)count);
+    return (ssize_t)__malix_syscall(SYS_WRITE, (uint64_t)fd, (uint64_t)buf, (uint64_t)count, 0);
 }
 
 int open(const char *path, uint32_t flags) {
-    return (int)__malix_syscall(SYS_OPEN, (uint64_t)path, (uint64_t)flags, 0);
+    return (int)__malix_syscall(SYS_OPEN, (uint64_t)path, (uint64_t)flags, 0, 0);
 }
 
 int close(int fd) {
-    return (int)__malix_syscall(SYS_CLOSE, (uint64_t)fd, 0, 0);
+    return (int)__malix_syscall(SYS_CLOSE, (uint64_t)fd, 0, 0, 0);
 }
 
 int stat(const char *path, struct malix_stat *st) {
-    return (int)__malix_syscall(SYS_STAT, (uint64_t)path, (uint64_t)st, 0);
+    return (int)__malix_syscall(SYS_STAT, (uint64_t)path, (uint64_t)st, 0, 0);
 }
 
 int readdir(int fd, uint32_t index, struct malix_dirent *de) {
-    return (int)__malix_syscall(SYS_READDIR, (uint64_t)fd, (uint64_t)index, (uint64_t)de);
+    return (int)__malix_syscall(SYS_READDIR, (uint64_t)fd, (uint64_t)index, (uint64_t)de, 0);
 }
 
 int mkdir(const char *path) {
-    return (int)__malix_syscall(SYS_MKDIR, (uint64_t)path, 0, 0);
+    return (int)__malix_syscall(SYS_MKDIR, (uint64_t)path, 0, 0, 0);
 }
 
 int unlink(const char *path) {
-    return (int)__malix_syscall(SYS_UNLINK, (uint64_t)path, 0, 0);
+    return (int)__malix_syscall(SYS_UNLINK, (uint64_t)path, 0, 0, 0);
 }
 
 int chdir(const char *path) {
-    return (int)__malix_syscall(SYS_CHDIR, (uint64_t)path, 0, 0);
+    return (int)__malix_syscall(SYS_CHDIR, (uint64_t)path, 0, 0, 0);
 }
 
 int getcwd(char *buf, size_t size) {
-    return (int)__malix_syscall(SYS_GETCWD, (uint64_t)buf, (uint64_t)size, 0);
+    return (int)__malix_syscall(SYS_GETCWD, (uint64_t)buf, (uint64_t)size, 0, 0);
 }
 
 int dup2(int oldfd, int newfd) {
-    return (int)__malix_syscall(SYS_DUP2, (uint64_t)oldfd, (uint64_t)newfd, 0);
+    return (int)__malix_syscall(SYS_DUP2, (uint64_t)oldfd, (uint64_t)newfd, 0, 0);
 }
 
 int pipe(int fds[2]) {
-    return (int)__malix_syscall(SYS_PIPE, (uint64_t)fds, 0, 0);
+    return (int)__malix_syscall(SYS_PIPE, (uint64_t)fds, 0, 0, 0);
+}
+
+void *brk(void *addr) {
+    return (void *)(uintptr_t)__malix_syscall(SYS_BRK, (uint64_t)(uintptr_t)addr, 0, 0, 0);
+}
+
+void *sbrk(intptr_t inc) {
+    uintptr_t cur = (uintptr_t)brk(NULL);
+    if (inc == 0) {
+        return (void *)cur;
+    }
+    uintptr_t target = (uintptr_t)((intptr_t)cur + inc);
+    uintptr_t res = (uintptr_t)brk((void *)target);
+    if (res != target) {
+        return (void *)-1;
+    }
+    return (void *)cur;
+}
+
+void *mmap(void *addr, size_t length, uint32_t prot, uint32_t flags) {
+    int64_t r = __malix_syscall(SYS_MMAP, (uint64_t)(uintptr_t)addr, (uint64_t)length,
+                                (uint64_t)prot, (uint64_t)flags);
+    if (r < 0) {
+        return MAP_FAILED;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+int munmap(void *addr, size_t length) {
+    return (int)__malix_syscall(SYS_MUNMAP, (uint64_t)(uintptr_t)addr, (uint64_t)length, 0, 0);
+}
+
+int kill(pid_t pid, int sig) {
+    return (int)__malix_syscall(SYS_KILL, (uint64_t)pid, (uint64_t)sig, 0, 0);
+}
+
+sighandler_t signal(int sig, sighandler_t handler) {
+    int64_t r = __malix_syscall(SYS_SIGACTION, (uint64_t)sig, (uint64_t)(uintptr_t)handler, 0, 0);
+    if (r < 0) {
+        return (sighandler_t)-1;
+    }
+    return (sighandler_t)(uintptr_t)r;
+}
+
+int tcsetpgrp(pid_t pid) {
+    return (int)__malix_syscall(SYS_TCSETPGRP, (uint64_t)pid, 0, 0, 0);
 }
 
 int uname(struct malix_utsname *u) {
-    return (int)__malix_syscall(SYS_UNAME, (uint64_t)u, 0, 0);
+    return (int)__malix_syscall(SYS_UNAME, (uint64_t)u, 0, 0, 0);
 }
 
 int ps(struct malix_procinfo *buf, int max_count) {
-    return (int)__malix_syscall(SYS_PS, (uint64_t)buf, (uint64_t)max_count, 0);
+    return (int)__malix_syscall(SYS_PS, (uint64_t)buf, (uint64_t)max_count, 0, 0);
 }
 
 int meminfo(struct malix_meminfo *mi) {
-    return (int)__malix_syscall(SYS_MEMINFO, (uint64_t)mi, 0, 0);
+    return (int)__malix_syscall(SYS_MEMINFO, (uint64_t)mi, 0, 0, 0);
 }
 
 int64_t uptime_ms(void) {
-    return __malix_syscall(SYS_UPTIME, 0, 0, 0);
+    return __malix_syscall(SYS_UPTIME, 0, 0, 0, 0);
 }
 
 int reboot(uint32_t cmd) {
-    return (int)__malix_syscall(SYS_REBOOT, (uint64_t)cmd, 0, 0);
+    return (int)__malix_syscall(SYS_REBOOT, (uint64_t)cmd, 0, 0, 0);
+}
+
+/* --- Heap allocator (brk-backed coalescing free list) --- */
+
+struct mblk {
+    size_t       size;
+    int          is_free;
+    struct mblk *next;
+    struct mblk *prev;
+};
+
+static struct mblk *heap_head;
+static struct mblk *heap_tail;
+
+static size_t align16(size_t n) {
+    return (n + 15UL) & ~15UL;
+}
+
+void *malloc(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    size = align16(size);
+    size_t hdr_sz = align16(sizeof(struct mblk));
+
+    for (struct mblk *b = heap_head; b; b = b->next) {
+        if (b->is_free && b->size >= size) {
+            if (b->size >= size + hdr_sz + 16UL) {
+                struct mblk *split = (struct mblk *)((uint8_t *)b + hdr_sz + size);
+                split->size = b->size - size - hdr_sz;
+                split->is_free = 1;
+                split->prev = b;
+                split->next = b->next;
+                if (b->next) {
+                    b->next->prev = split;
+                } else {
+                    heap_tail = split;
+                }
+                b->next = split;
+                b->size = size;
+            }
+            b->is_free = 0;
+            return (void *)((uint8_t *)b + hdr_sz);
+        }
+    }
+
+    size_t req = hdr_sz + size;
+    if (req < 4096UL) {
+        req = 4096UL;
+    } else {
+        req = (req + 4095UL) & ~4095UL;
+    }
+    void *mem = sbrk((intptr_t)req);
+    if (mem == (void *)-1) {
+        return NULL;
+    }
+    struct mblk *b = (struct mblk *)mem;
+    b->size = req - hdr_sz;
+    b->is_free = 0;
+    b->prev = heap_tail;
+    b->next = NULL;
+    if (heap_tail) {
+        heap_tail->next = b;
+    } else {
+        heap_head = b;
+    }
+    heap_tail = b;
+
+    if (b->size >= size + hdr_sz + 16UL) {
+        struct mblk *split = (struct mblk *)((uint8_t *)b + hdr_sz + size);
+        split->size = b->size - size - hdr_sz;
+        split->is_free = 1;
+        split->prev = b;
+        split->next = NULL;
+        b->next = split;
+        b->size = size;
+        heap_tail = split;
+    }
+    return (void *)((uint8_t *)b + hdr_sz);
+}
+
+void *calloc(size_t nmemb, size_t size) {
+    size_t total = nmemb * size;
+    void *p = malloc(total);
+    if (p) {
+        memset(p, 0, total);
+    }
+    return p;
+}
+
+void free(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    size_t hdr_sz = align16(sizeof(struct mblk));
+    struct mblk *b = (struct mblk *)((uint8_t *)ptr - hdr_sz);
+    b->is_free = 1;
+
+    if (b->next && b->next->is_free) {
+        struct mblk *n = b->next;
+        b->size += hdr_sz + n->size;
+        b->next = n->next;
+        if (b->next) {
+            b->next->prev = b;
+        } else {
+            heap_tail = b;
+        }
+    }
+    if (b->prev && b->prev->is_free) {
+        struct mblk *p = b->prev;
+        p->size += hdr_sz + b->size;
+        p->next = b->next;
+        if (p->next) {
+            p->next->prev = p;
+        } else {
+            heap_tail = p;
+        }
+    }
+}
+
+void *realloc(void *ptr, size_t size) {
+    if (!ptr) {
+        return malloc(size);
+    }
+    if (size == 0) {
+        free(ptr);
+        return NULL;
+    }
+    size_t hdr_sz = align16(sizeof(struct mblk));
+    struct mblk *b = (struct mblk *)((uint8_t *)ptr - hdr_sz);
+    if (b->size >= size) {
+        return ptr;
+    }
+    void *np = malloc(size);
+    if (!np) {
+        return NULL;
+    }
+    memcpy(np, ptr, b->size);
+    free(ptr);
+    return np;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    while (n--) {
+        if (*pa != *pb) {
+            return (int)*pa - (int)*pb;
+        }
+        pa++;
+        pb++;
+    }
+    return 0;
 }
 
 /* --- Memory & string helpers --- */

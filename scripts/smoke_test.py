@@ -8,11 +8,13 @@ import select
 import subprocess
 import sys
 import time
+import tty
 
 
 class QemuSession:
     def __init__(self, kernel_elf: str) -> None:
         self.master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
         cmd = [
             "qemu-system-aarch64",
             "-M", "virt,gic-version=2",
@@ -123,10 +125,33 @@ def main() -> int:
         print("[test] Booting Malix in QEMU...")
         boot = sess.read_until("malix:/# ", timeout=15.0)
         assert "[mmu]  stage-1 4 KiB paging enabled" in boot, "MMU init message missing"
+        assert "[heap] kmalloc slab/page allocator initialized" in boot, "kmalloc selftest missing"
         assert "Welcome to Malix 0.1.0" in boot, "MOTD banner missing"
-        print("[pass] Boot, MMU, GICv2, Timer, initrd, PID 1 init, and shell prompt")
+        print("[pass] Boot, split TTBR0/TTBR1 MMU, kmalloc selftest, GICv2, Timer, initrd, init, sh")
 
         free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+
+        sess.run_cmd("t1test", [
+            "[t1test] PASS heap_and_mmap",
+            "[t1test] PASS cow_fork",
+            "[t1test] PASS signals_and_wnohang",
+            "[t1test] ALL PASS",
+        ])
+        print("[pass] t1test (malloc/mmap, COW fork, SIGINT+sigreturn, SIGKILL, WNOHANG)")
+
+        # Verify Ctrl-C interrupts a running foreground process and returns to shell
+        sess.send("t1test hang")
+        sess.read_until("[t1test] sleeping...", timeout=5.0)
+        os.write(sess.master_fd, b"\x03")
+        ctrlc_out = sess.read_until("malix:/# ", timeout=5.0)
+        assert "^C" in ctrlc_out, f"Expected ^C in output:\n{ctrlc_out}"
+        print("[pass] Ctrl-C foreground SIGINT delivery")
+
+        # Verify background job executes and is reaped via WNOHANG
+        sess.run_cmd("echo bg_ok &", ["["])
+        time.sleep(0.1)
+        sess.run_cmd("echo reap_tick", ["reap_tick"])
+        print("[pass] background job & WNOHANG reaping")
 
         sess.run_cmd("uname", ["Malix 0.1.0 aarch64"])
         sess.run_cmd("uname -a", ["Malix malix 0.1.0"])
