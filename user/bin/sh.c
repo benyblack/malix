@@ -173,7 +173,7 @@ static void exec_cmd(struct simple_cmd *cmd) {
 }
 
 static int run_pipeline(char *seg) {
-    static char tok_storage[64][64];
+    static char tok_storage[64][256];
     int tok_idx = 0;
 
     struct simple_cmd cmds[MAX_CMDS];
@@ -186,7 +186,7 @@ static int run_pipeline(char *seg) {
         if (tok_idx >= 64) {
             break;
         }
-        char *tok = next_token(&cursor, tok_storage[tok_idx], 64);
+        char *tok = next_token(&cursor, tok_storage[tok_idx], 256);
         if (!tok) {
             break;
         }
@@ -201,7 +201,7 @@ static int run_pipeline(char *seg) {
             ncmds++;
         } else if (strcmp(tok, "<") == 0) {
             if (tok_idx >= 64) return 2;
-            char *f = next_token(&cursor, tok_storage[tok_idx++], 64);
+            char *f = next_token(&cursor, tok_storage[tok_idx++], 256);
             if (!f) {
                 dprintf(STDERR_FILENO, "sh: expected filename after '<'\n");
                 return 2;
@@ -210,7 +210,7 @@ static int run_pipeline(char *seg) {
         } else if (strcmp(tok, ">") == 0 || strcmp(tok, ">>") == 0) {
             bool append = (tok[1] == '>');
             if (tok_idx >= 64) return 2;
-            char *f = next_token(&cursor, tok_storage[tok_idx++], 64);
+            char *f = next_token(&cursor, tok_storage[tok_idx++], 256);
             if (!f) {
                 dprintf(STDERR_FILENO, "sh: expected filename after '>'\n");
                 return 2;
