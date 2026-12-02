@@ -55,8 +55,10 @@ KERNEL_C_SRCS := \
 	kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
 	kernel/drivers/virtio.c \
+	kernel/drivers/virtio_net.c \
 	kernel/drivers/virtio_gpu.c \
 	kernel/drivers/virtio_input.c \
+	kernel/net.c \
 	kernel/kmain.c \
 	kernel/kprintf.c \
 	kernel/kstring.c \
@@ -79,7 +81,7 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test kill sleep vi gfx
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test kill sleep vi gfx ping httpd wget
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
 .PHONY: all build run test clean docker-image docker-shell

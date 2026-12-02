@@ -11,6 +11,7 @@
 
 struct inode;
 struct vfs_mount;
+struct socket;
 
 typedef ssize_t (*dev_read_fn)(void *priv, uint32_t off, void *dst, size_t len);
 typedef ssize_t (*dev_write_fn)(void *priv, uint32_t off, const void *src, size_t len);
@@ -73,13 +74,14 @@ struct pipe {
 };
 
 struct file {
-    uint32_t      refcnt;
-    uint32_t      type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV, FT_PIPE */
-    uint32_t      flags;
-    uint32_t      offset;
-    struct inode *inode;
-    struct pipe  *pipe;
-    bool          pipe_write;
+    uint32_t       refcnt;
+    uint32_t       type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV, FT_PIPE, FT_SOCK */
+    uint32_t       flags;
+    uint32_t       offset;
+    struct inode  *inode;
+    struct pipe   *pipe;
+    bool           pipe_write;
+    struct socket *sock;
 };
 
 void          fs_init(const void *initrd_start, size_t initrd_size);
@@ -106,6 +108,7 @@ int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent
 int           fs_mkdir(struct inode *cwd, const char *path);
 int           fs_unlink(struct inode *cwd, const char *path);
 int           fs_pipe_create(struct file **rf_out, struct file **wf_out);
+struct file  *fs_file_from_socket(struct socket *sock);
 ssize_t       fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len);
 
 #endif /* MALIX_FS_H */

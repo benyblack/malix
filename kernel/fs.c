@@ -4,6 +4,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
+#include "net.h"
 #include "proc.h"
 #include "uart.h"
 
@@ -939,10 +940,27 @@ void fs_close(struct file *f) {
             p->used = false;
         }
     }
+    if (f->type == FT_SOCK && f->sock) {
+        sock_close(f->sock);
+    }
     if (f->inode) {
         fs_inode_put(f->inode);
     }
     memset(f, 0, sizeof(*f));
+}
+
+struct file *fs_file_from_socket(struct socket *sock) {
+    if (!sock) {
+        return NULL;
+    }
+    struct file *f = alloc_file();
+    if (!f) {
+        return NULL;
+    }
+    f->type  = FT_SOCK;
+    f->flags = O_RDWR;
+    f->sock  = sock;
+    return f;
 }
 
 static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
@@ -1011,6 +1029,9 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
     if (f->type == FT_PIPE) {
         return pipe_read(f->pipe, buf, count);
     }
+    if (f->type == FT_SOCK) {
+        return sock_recv(f->sock, buf, count);
+    }
     if (f->type == FT_FILE) {
         ssize_t n = fs_read_inode(f->inode, f->offset, buf, count);
         if (n > 0) {
@@ -1041,6 +1062,9 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
     }
     if (f->type == FT_PIPE) {
         return pipe_write(f->pipe, buf, count);
+    }
+    if (f->type == FT_SOCK) {
+        return sock_send(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
         if (!f->inode) {

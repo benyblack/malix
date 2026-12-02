@@ -39,6 +39,15 @@
 #define SYS_UPTIME   33
 #define SYS_REBOOT   34
 
+#define SYS_SOCKET   40
+#define SYS_BIND     41
+#define SYS_LISTEN   42
+#define SYS_ACCEPT   43
+#define SYS_CONNECT  44
+#define SYS_SEND     45
+#define SYS_RECV     46
+#define SYS_PING     47
+
 /* Shared structs between kernel and userspace */
 struct malix_stat {
     uint32_t type;
