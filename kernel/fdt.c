@@ -1,0 +1,353 @@
+#include "fdt.h"
+#include "kstring.h"
+
+#define FDT_MAGIC       0xd00dfeedU
+#define FDT_BEGIN_NODE  1U
+#define FDT_END_NODE    2U
+#define FDT_PROP        3U
+#define FDT_NOP         4U
+#define FDT_END         9U
+
+#define FDT_MAX_DEPTH   12
+#define FDT_MAX_RANGES  8
+
+struct fdt_header {
+    uint32_t magic;
+    uint32_t totalsize;
+    uint32_t off_dt_struct;
+    uint32_t off_dt_strings;
+    uint32_t off_mem_rsvmap;
+    uint32_t version;
+    uint32_t last_comp_version;
+    uint32_t boot_cpuid_phys;
+    uint32_t size_dt_strings;
+    uint32_t size_dt_struct;
+};
+
+struct fdt_range {
+    uint64_t child_base;
+    uint64_t parent_base;
+    uint64_t size;
+};
+
+struct fdt_node_ctx {
+    char             name[64];
+    uint32_t         addr_cells;
+    uint32_t         size_cells;
+    bool             has_ranges;
+    uint32_t         num_ranges;
+    struct fdt_range ranges[FDT_MAX_RANGES];
+
+    /* Properties collected for current node (applied before descending or on END_NODE) */
+    bool             processed;
+    char             device_type[32];
+    const uint8_t   *compat;
+    uint32_t         compat_len;
+    const uint8_t   *reg;
+    uint32_t         reg_len;
+    const uint8_t   *interrupts;
+    uint32_t         interrupts_len;
+};
+
+static uint32_t be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |
+           ((uint32_t)p[3]);
+}
+
+static uint64_t read_cells(const uint8_t *p, uint32_t cells) {
+    if (cells == 1) {
+        return (uint64_t)be32(p);
+    }
+    if (cells == 2) {
+        return ((uint64_t)be32(p) << 32) | (uint64_t)be32(p + 4);
+    }
+    return 0;
+}
+
+static bool compat_contains(const uint8_t *compat, uint32_t len, const char *needle) {
+    if (!compat || len == 0) {
+        return false;
+    }
+    size_t nlen = strlen(needle);
+    uint32_t off = 0;
+    while (off < len) {
+        const char *s = (const char *)(compat + off);
+        size_t slen = strnlen(s, len - off);
+        if (slen == nlen && memcmp(s, needle, nlen) == 0) {
+            return true;
+        }
+        /* Also allow substring match for versioned compatible strings */
+        if (slen > nlen) {
+            for (size_t i = 0; i + nlen <= slen; i++) {
+                if (memcmp(s + i, needle, nlen) == 0) {
+                    return true;
+                }
+            }
+        }
+        off += (uint32_t)slen + 1U;
+    }
+    return false;
+}
+
+/* Translate a child bus address upward through ancestor ranges[] */
+static uint64_t translate_addr(const struct fdt_node_ctx *stack, int depth, uint64_t addr) {
+    for (int d = depth - 1; d >= 0; d--) {
+        const struct fdt_node_ctx *parent = &stack[d];
+        if (!parent->has_ranges || parent->num_ranges == 0) {
+            continue;
+        }
+        for (uint32_t i = 0; i < parent->num_ranges; i++) {
+            uint64_t cb = parent->ranges[i].child_base;
+            uint64_t sz = parent->ranges[i].size;
+            if (addr >= cb && addr - cb < sz) {
+                addr = parent->ranges[i].parent_base + (addr - cb);
+                break;
+            }
+        }
+    }
+    return addr;
+}
+
+static uint32_t parse_gic_irq(const uint8_t *prop, uint32_t len) {
+    if (!prop || len < 12) {
+        return 0;
+    }
+    uint32_t type = be32(prop);
+    uint32_t num  = be32(prop + 4);
+    if (type == 0) {
+        return num + 32U; /* SPI */
+    }
+    if (type == 1) {
+        return num + 16U; /* PPI */
+    }
+    return 0;
+}
+
+static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board_info *out) {
+    struct fdt_node_ctx *node = &stack[depth];
+    if (node->processed) {
+        return;
+    }
+    node->processed = true;
+
+    uint32_t p_ac = (depth > 0) ? stack[depth - 1].addr_cells : 2U;
+    uint32_t p_sc = (depth > 0) ? stack[depth - 1].size_cells : 1U;
+    uint32_t entry_bytes = (p_ac + p_sc) * 4U;
+
+    /* CPU count */
+    if (strcmp(node->device_type, "cpu") == 0) {
+        out->num_cpus++;
+        return;
+    }
+
+    /* Memory region */
+    if ((strcmp(node->device_type, "memory") == 0 ||
+         strncmp(node->name, "memory@", 7) == 0 ||
+         strcmp(node->name, "memory") == 0) &&
+        node->reg && entry_bytes > 0 && node->reg_len >= entry_bytes) {
+        uint64_t base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
+        uint64_t size = read_cells(node->reg + p_ac * 4U, p_sc);
+        if (out->ram_size == 0 || size > out->ram_size) {
+            out->ram_base = base;
+            out->ram_size = size;
+        }
+        return;
+    }
+
+    if (!node->compat || !node->reg || entry_bytes == 0 || node->reg_len < entry_bytes) {
+        return;
+    }
+
+    /* UART */
+    bool is_pl011 = compat_contains(node->compat, node->compat_len, "arm,pl011");
+    bool is_other_uart = compat_contains(node->compat, node->compat_len, "brcm,bcm2835-aux-uart") ||
+                         compat_contains(node->compat, node->compat_len, "ns16550");
+    if (is_pl011 || is_other_uart) {
+        if (!out->uart_is_pl011 || is_pl011) {
+            if (!(out->uart_is_pl011 && out->uart_base != 0)) {
+                uint64_t base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
+                out->uart_base = base;
+                out->uart_irq = parse_gic_irq(node->interrupts, node->interrupts_len);
+                out->uart_is_pl011 = is_pl011;
+            }
+        }
+        return;
+    }
+
+    /* Interrupt controller (GICv2 / GIC-400 / GICv3) */
+    bool is_gicv3 = compat_contains(node->compat, node->compat_len, "arm,gic-v3");
+    bool is_gicv2 = compat_contains(node->compat, node->compat_len, "arm,cortex-a15-gic") ||
+                    compat_contains(node->compat, node->compat_len, "arm,gic-400");
+    if (is_gicv3 || is_gicv2) {
+        out->gicd_base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
+        if (node->reg_len >= 2U * entry_bytes) {
+            out->gicc_base = translate_addr(stack, depth,
+                                            read_cells(node->reg + entry_bytes, p_ac));
+        }
+        out->gic_version = is_gicv3 ? 3U : 2U;
+        return;
+    }
+
+    /* VirtIO MMIO devices */
+    if (compat_contains(node->compat, node->compat_len, "virtio,mmio")) {
+        if (out->num_virtio < FDT_MAX_VIRTIO) {
+            struct fdt_virtio_dev *vd = &out->virtio[out->num_virtio++];
+            vd->base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
+            vd->size = read_cells(node->reg + p_ac * 4U, p_sc);
+            vd->irq  = parse_gic_irq(node->interrupts, node->interrupts_len);
+        }
+    }
+}
+
+bool fdt_valid(const void *dtb) {
+    if (!dtb) {
+        return false;
+    }
+    const uint8_t *b = (const uint8_t *)dtb;
+    if (be32(b) != FDT_MAGIC) {
+        return false;
+    }
+    uint32_t total = be32(b + 4);
+    return total >= sizeof(struct fdt_header);
+}
+
+uint32_t fdt_total_size(const void *dtb) {
+    if (!fdt_valid(dtb)) {
+        return 0;
+    }
+    return be32((const uint8_t *)dtb + 4);
+}
+
+int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
+    if (!out) {
+        return -EINVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!fdt_valid(dtb)) {
+        return -EINVAL;
+    }
+
+    const uint8_t *base = (const uint8_t *)dtb;
+    uint32_t total_size     = be32(base + 4);
+    uint32_t off_struct     = be32(base + 8);
+    uint32_t off_strings    = be32(base + 12);
+    uint32_t size_strings   = be32(base + 32);
+    uint32_t size_struct    = be32(base + 36);
+
+    if (off_struct + size_struct > total_size || off_strings + size_strings > total_size) {
+        return -EINVAL;
+    }
+
+    const uint8_t *p   = base + off_struct;
+    const uint8_t *end = p + size_struct;
+    const char *strings = (const char *)(base + off_strings);
+
+    static struct fdt_node_ctx stack[FDT_MAX_DEPTH];
+    int depth = -1;
+
+    while (p + 4 <= end) {
+        uint32_t tok = be32(p);
+        p += 4;
+
+        if (tok == FDT_NOP) {
+            continue;
+        }
+        if (tok == FDT_END) {
+            break;
+        }
+        if (tok == FDT_BEGIN_NODE) {
+            /* Finalize parent before descending into children */
+            if (depth >= 0 && depth < FDT_MAX_DEPTH) {
+                process_node(stack, depth, out);
+            }
+            const char *name = (const char *)p;
+            size_t nlen = strnlen(name, (size_t)(end - p));
+            p += ((nlen + 1U) + 3U) & ~3U;
+
+            depth++;
+            if (depth < FDT_MAX_DEPTH) {
+                struct fdt_node_ctx *ctx = &stack[depth];
+                memset(ctx, 0, sizeof(*ctx));
+                strncpy(ctx->name, name, sizeof(ctx->name) - 1);
+                ctx->addr_cells = 2U;
+                ctx->size_cells = 1U;
+            }
+            continue;
+        }
+        if (tok == FDT_END_NODE) {
+            if (depth >= 0 && depth < FDT_MAX_DEPTH) {
+                process_node(stack, depth, out);
+            }
+            if (depth >= 0) {
+                depth--;
+            }
+            continue;
+        }
+        if (tok == FDT_PROP) {
+            if (p + 8 > end) {
+                return -EINVAL;
+            }
+            uint32_t plen    = be32(p);
+            uint32_t nameoff = be32(p + 4);
+            p += 8;
+            if (p + plen > end || nameoff >= size_strings) {
+                return -EINVAL;
+            }
+            const uint8_t *val = p;
+            const char *pname = strings + nameoff;
+            p += (plen + 3U) & ~3U;
+
+            if (depth < 0 || depth >= FDT_MAX_DEPTH) {
+                continue;
+            }
+            struct fdt_node_ctx *ctx = &stack[depth];
+
+            if (depth == 0 && strcmp(pname, "model") == 0 && plen > 0) {
+                size_t copy = plen < sizeof(out->model) - 1 ? plen : sizeof(out->model) - 1;
+                memcpy(out->model, val, copy);
+                out->model[copy] = '\0';
+            } else if (strcmp(pname, "#address-cells") == 0 && plen == 4) {
+                ctx->addr_cells = be32(val);
+            } else if (strcmp(pname, "#size-cells") == 0 && plen == 4) {
+                ctx->size_cells = be32(val);
+            } else if (strcmp(pname, "ranges") == 0) {
+                ctx->has_ranges = true;
+                ctx->num_ranges = 0;
+                uint32_t p_ac = (depth > 0) ? stack[depth - 1].addr_cells : 2U;
+                uint32_t c_ac = ctx->addr_cells;
+                uint32_t c_sc = ctx->size_cells;
+                uint32_t rbytes = (c_ac + p_ac + c_sc) * 4U;
+                if (rbytes > 0 && plen > 0) {
+                    uint32_t off = 0;
+                    while (off + rbytes <= plen && ctx->num_ranges < FDT_MAX_RANGES) {
+                        struct fdt_range *r = &ctx->ranges[ctx->num_ranges++];
+                        r->child_base  = read_cells(val + off, c_ac);
+                        r->parent_base = read_cells(val + off + c_ac * 4U, p_ac);
+                        r->size        = read_cells(val + off + (c_ac + p_ac) * 4U, c_sc);
+                        off += rbytes;
+                    }
+                }
+            } else if (strcmp(pname, "device_type") == 0 && plen > 0) {
+                size_t copy = plen < sizeof(ctx->device_type) - 1 ? plen : sizeof(ctx->device_type) - 1;
+                memcpy(ctx->device_type, val, copy);
+                ctx->device_type[copy] = '\0';
+            } else if (strcmp(pname, "compatible") == 0) {
+                ctx->compat = val;
+                ctx->compat_len = plen;
+            } else if (strcmp(pname, "reg") == 0) {
+                ctx->reg = val;
+                ctx->reg_len = plen;
+            } else if (strcmp(pname, "interrupts") == 0) {
+                ctx->interrupts = val;
+                ctx->interrupts_len = plen;
+            }
+            continue;
+        }
+        return -EINVAL;
+    }
+
+    out->valid = true;
+    return 0;
+}
