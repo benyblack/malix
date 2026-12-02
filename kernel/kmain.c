@@ -1,4 +1,5 @@
 #include "arch.h"
+#include "ext2.h"
 #include "fs.h"
 #include "gic.h"
 #include "kmalloc.h"
@@ -9,6 +10,8 @@
 #include "procfs.h"
 #include "timer.h"
 #include "uart.h"
+#include "virtio.h"
+#include "virtio_blk.h"
 
 extern const uint8_t __initrd_start[];
 extern const uint8_t __initrd_end[];
@@ -41,6 +44,9 @@ void kmain(uint64_t dtb_pa) {
 
     proc_init();
     procfs_init();
+    virtio_probe_all();
+    virtio_blk_init();
+    ext2_init();
     proc_spawn_init("/bin/init");
     kprintf("[proc] launching PID 1 (/bin/init) in EL0...\n");
 
