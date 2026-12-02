@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""End-to-end QEMU boot and shell smoke test for Malix."""
+
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import time
+
+
+class QemuSession:
+    def __init__(self, kernel_elf: str) -> None:
+        self.master_fd, slave_fd = pty.openpty()
+        cmd = [
+            "qemu-system-aarch64",
+            "-M", "virt,gic-version=2",
+            "-cpu", "cortex-a53",
+            "-m", "128M",
+            "-smp", "1",
+            "-nic", "none",
+            "-nographic",
+            "-monitor", "none",
+            "-kernel", kernel_elf,
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        self.transcript = []
+
+    def read_until(self, marker: str, timeout: float = 10.0) -> str:
+        buf = ""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            rlist, _, _ = select.select([self.master_fd], [], [], min(remaining, 0.2))
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                buf += text
+                self.transcript.append(text)
+                if marker in buf:
+                    return buf
+            elif self.proc.poll() is not None:
+                break
+        raise RuntimeError(
+            f"Timed out waiting for {marker!r}.\n--- Captured chunk ---\n{buf}\n"
+            f"--- Full transcript ---\n{''.join(self.transcript)}"
+        )
+
+    def send(self, line: str) -> None:
+        for ch in (line + "\n").encode("utf-8"):
+            os.write(self.master_fd, bytes([ch]))
+            time.sleep(0.001)
+
+    def run_cmd(self, cmd: str, expect: list[str], prompt: str = "malix:/# ") -> str:
+        self.send(cmd)
+        out = self.read_until(prompt, timeout=10.0)
+        for needle in expect:
+            if needle not in out:
+                raise AssertionError(
+                    f"Command {cmd!r}: expected {needle!r} in output:\n{out}"
+                )
+        return out
+
+    def wait_exit(self, timeout: float = 10.0) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rc = self.proc.poll()
+            if rc is not None:
+                return rc
+            rlist, _, _ = select.select([self.master_fd], [], [], 0.1)
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                    if chunk:
+                        self.transcript.append(chunk.decode("utf-8", errors="replace"))
+                except OSError:
+                    pass
+        self.proc.kill()
+        raise RuntimeError("QEMU did not exit after poweroff")
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        os.close(self.master_fd)
+
+
+def parse_free_pages(free_output: str) -> int:
+    m = re.search(r"Pages\(4K\):\s+(\d+)\s+(\d+)\s+(\d+)", free_output)
+    if not m:
+        raise AssertionError(f"Could not parse Pages(4K) from free output:\n{free_output}")
+    return int(m.group(3))
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"usage: {sys.argv[0]} <build/malix.elf>", file=sys.stderr)
+        return 2
+
+    kernel_elf = sys.argv[1]
+    if not os.path.exists(kernel_elf):
+        print(f"error: kernel binary not found: {kernel_elf}", file=sys.stderr)
+        return 2
+
+    sess = QemuSession(kernel_elf)
+    try:
+        print("[test] Booting Malix in QEMU...")
+        boot = sess.read_until("malix:/# ", timeout=15.0)
+        assert "[mmu]  stage-1 4 KiB paging enabled" in boot, "MMU init message missing"
+        assert "Welcome to Malix 0.1.0" in boot, "MOTD banner missing"
+        print("[pass] Boot, MMU, GICv2, Timer, initrd, PID 1 init, and shell prompt")
+
+        free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+
+        sess.run_cmd("uname", ["Malix 0.1.0 aarch64"])
+        sess.run_cmd("uname -a", ["Malix malix 0.1.0"])
+        print("[pass] uname")
+
+        sess.run_cmd("ls /bin", ["init", "sh", "ls", "cat", "ps", "poweroff", "reboot"])
+        print("[pass] ls /bin")
+
+        sess.run_cmd(
+            "mkdir /tmp/test && echo hello malix > /tmp/test/msg.txt && cat /tmp/test/msg.txt",
+            ["hello malix"],
+        )
+        sess.run_cmd(
+            "echo second line >> /tmp/test/msg.txt && cat < /tmp/test/msg.txt",
+            ["hello malix", "second line"],
+        )
+        sess.run_cmd("touch /tmp/test/empty && ls /tmp/test", ["empty", "msg.txt"])
+        print("[pass] mkdir, touch, redirection (<, >, >>), && chaining, cat")
+
+        sess.run_cmd(
+            "cat /tmp/test/msg.txt | cat | cat",
+            ["hello malix", "second line"],
+        )
+        print("[pass] multi-stage pipelines (|)")
+
+        sess.run_cmd("cd /tmp/test", [], prompt="malix:/tmp/test# ")
+        sess.run_cmd("pwd", ["/tmp/test"], prompt="malix:/tmp/test# ")
+        sess.run_cmd("cd /", [], prompt="malix:/# ")
+        sess.run_cmd("rm /tmp/test/empty && rm /tmp/test/msg.txt && rm /tmp/test", [])
+        print("[pass] cd, pwd, rm")
+
+        sess.run_cmd("nope_cmd", ["command not found"])
+        sess.run_cmd("cat /no_such_file", ["no such file"])
+        sess.run_cmd("cd /no_such_dir", ["no such directory"])
+        print("[pass] error handling (bad cmd, missing file/dir)")
+
+        sess.run_cmd("ps", ["init", "sh", "ps"])
+        sess.run_cmd("uptime", ["up ", "ms)"])
+
+        free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+        assert free_before == free_after, (
+            f"Memory leak detected: free pages before={free_before}, after={free_after}"
+        )
+        print(f"[pass] ps, uptime, free (zero page leaks: {free_after} free pages)")
+
+        sess.send("poweroff")
+        rc = sess.wait_exit(timeout=10.0)
+        assert rc == 0, f"expected QEMU exit code 0, got {rc}"
+        assert "Powering off Malix..." in "".join(sess.transcript)
+        print("[pass] PSCI poweroff (clean exit code 0)")
+
+        print("\nAll Malix smoke tests passed!")
+        return 0
+    finally:
+        sess.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

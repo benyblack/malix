@@ -1,0 +1,173 @@
+DOCKER_IMAGE := malix-dev
+BUILD_DIR    := build
+KERNEL_ELF   := $(BUILD_DIR)/malix.elf
+INITRD_TAR   := $(BUILD_DIR)/initrd.tar
+
+QEMU         := qemu-system-aarch64
+QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
+
+HOST_OS      := $(shell uname -s)
+HOST_ARCH    := $(shell uname -m)
+
+# Detect whether we can build & run directly, or should delegate into Docker
+ifeq ($(MALIX_IN_DOCKER),1)
+  USE_DOCKER := 0
+else ifeq ($(HOST_OS),Linux)
+  ifeq ($(shell command -v $(QEMU) >/dev/null 2>&1 && echo yes),yes)
+    USE_DOCKER := 0
+  else
+    USE_DOCKER := 1
+  endif
+else
+  USE_DOCKER := 1
+endif
+
+ifeq ($(shell command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && echo yes),yes)
+  CROSS_COMPILE := aarch64-linux-gnu-
+else
+  CROSS_COMPILE :=
+endif
+
+CC      := $(CROSS_COMPILE)gcc
+LD      := $(CROSS_COMPILE)ld
+OBJCOPY := $(CROSS_COMPILE)objcopy
+OBJDUMP := $(CROSS_COMPILE)objdump
+
+COMMON_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror \
+                 -ffreestanding -nostdlib -nostartfiles \
+                 -fno-pie -no-pie -fno-stack-protector \
+                 -mgeneral-regs-only -mno-outline-atomics \
+                 -fno-omit-frame-pointer -Iinclude
+
+KCFLAGS := $(COMMON_CFLAGS) -Ikernel/include
+UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
+ASFLAGS := -Iinclude -Ikernel/include -I$(BUILD_DIR)
+
+KERNEL_ASM_SRCS := \
+	kernel/arch/aarch64/boot.S \
+	kernel/arch/aarch64/vectors.S \
+	kernel/arch/aarch64/swtch.S
+
+KERNEL_C_SRCS := \
+	kernel/arch/aarch64/mmu.c \
+	kernel/arch/aarch64/psci.c \
+	kernel/drivers/uart.c \
+	kernel/drivers/gic.c \
+	kernel/drivers/timer.c \
+	kernel/kmain.c \
+	kernel/kprintf.c \
+	kernel/kstring.c \
+	kernel/mm.c \
+	kernel/trap.c \
+	kernel/proc.c \
+	kernel/elf.c \
+	kernel/fs.c \
+	kernel/syscall.c
+
+KERNEL_OBJS := \
+	$(patsubst %.S,$(BUILD_DIR)/obj/%.o,$(KERNEL_ASM_SRCS)) \
+	$(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(KERNEL_C_SRCS)) \
+	$(BUILD_DIR)/obj/kernel/initrd.o
+
+USER_LIB_OBJS := \
+	$(BUILD_DIR)/obj/user/lib/crt0.o \
+	$(BUILD_DIR)/obj/user/lib/syscall.o \
+	$(BUILD_DIR)/obj/user/lib/ulibc.o
+
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot
+USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
+
+.PHONY: all build run test clean docker-image docker-shell
+.SECONDARY:
+
+all: build
+
+docker-image:
+	docker build -t $(DOCKER_IMAGE) .
+
+docker-ensure:
+	@docker image inspect $(DOCKER_IMAGE) >/dev/null 2>&1 || docker build -t $(DOCKER_IMAGE) .
+
+docker-shell: docker-ensure
+	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) bash
+
+ifeq ($(USE_DOCKER),1)
+
+build: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make build
+
+run: build
+	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make run
+
+test: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+else
+
+build: $(KERNEL_ELF)
+
+run: $(KERNEL_ELF)
+	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."
+	$(QEMU) $(QEMU_FLAGS) -kernel $(KERNEL_ELF)
+
+test: $(KERNEL_ELF)
+	python3 scripts/smoke_test.py $(KERNEL_ELF)
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+# --- Userland ---
+
+$(BUILD_DIR)/obj/user/lib/%.o: user/lib/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(UCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/user/lib/%.o: user/lib/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(UCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/user/bin/%.o: user/bin/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(UCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/user.ld
+	@mkdir -p $(dir $@)
+	$(CC) -nostdlib -static -no-pie -T user/user.ld -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
+		$(BUILD_DIR)/obj/user/lib/crt0.o \
+		$< \
+		$(BUILD_DIR)/obj/user/lib/syscall.o \
+		$(BUILD_DIR)/obj/user/lib/ulibc.o \
+		-o $@
+
+# --- Initrd ---
+
+$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname
+	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
+	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
+	cp rootfs/etc/hostname $(BUILD_DIR)/rootfs/etc/hostname
+	tar --format=ustar --owner=0 --group=0 -C $(BUILD_DIR)/rootfs -cf $@ .
+
+# --- Kernel ---
+
+$(BUILD_DIR)/obj/kernel/initrd.o: kernel/initrd.S $(INITRD_TAR)
+	@mkdir -p $(dir $@)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(KCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(KCFLAGS) -c $< -o $@
+
+$(KERNEL_ELF): $(KERNEL_OBJS) kernel/linker.ld
+	@mkdir -p $(dir $@)
+	$(CC) -nostdlib -static -no-pie -T kernel/linker.ld -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
+		$(KERNEL_OBJS) -o $@
+	@ls -lh $@
+
+endif

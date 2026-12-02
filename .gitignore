@@ -1,0 +1,10 @@
+# Build artifacts
+build/
+
+# Editor / tooling state
+.zcode/
+.vscode/
+.idea/
+
+# macOS
+.DS_Store

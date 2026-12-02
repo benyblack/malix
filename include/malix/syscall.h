@@ -1,0 +1,81 @@
+#ifndef MALIX_SYSCALL_H
+#define MALIX_SYSCALL_H
+
+#include <malix/types.h>
+
+/* Syscall numbers (passed in x8, invoked via svc #0) */
+#define SYS_EXIT     1
+#define SYS_FORK     2
+#define SYS_EXEC     3
+#define SYS_WAITPID  4
+#define SYS_GETPID   5
+#define SYS_YIELD    6
+#define SYS_SLEEP    7
+
+#define SYS_READ     10
+#define SYS_WRITE    11
+#define SYS_OPEN     12
+#define SYS_CLOSE    13
+#define SYS_STAT     14
+#define SYS_READDIR  15
+#define SYS_MKDIR    16
+#define SYS_UNLINK   17
+#define SYS_CHDIR    18
+#define SYS_GETCWD   19
+#define SYS_DUP2     20
+#define SYS_PIPE     21
+
+#define SYS_UNAME    30
+#define SYS_PS       31
+#define SYS_MEMINFO  32
+#define SYS_UPTIME   33
+#define SYS_REBOOT   34
+
+/* Shared structs between kernel and userspace */
+struct malix_stat {
+    uint32_t type;
+    uint32_t size;
+    uint32_t ino;
+};
+
+struct malix_dirent {
+    uint32_t ino;
+    uint32_t type;
+    uint32_t size;
+    char     name[NAME_MAX];
+};
+
+struct malix_utsname {
+    char sysname[32];
+    char nodename[32];
+    char release[32];
+    char version[32];
+    char machine[32];
+};
+
+#define PROC_NAME_MAX 32
+
+struct malix_procinfo {
+    pid_t    pid;
+    pid_t    ppid;
+    uint32_t state;
+    uint64_t ticks;
+    char     name[PROC_NAME_MAX];
+};
+
+struct malix_meminfo {
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    uint64_t page_size;
+    uint64_t total_pages;
+    uint64_t free_pages;
+};
+
+/* Process states exposed to ps */
+#define PSTATE_UNUSED   0
+#define PSTATE_RUNNABLE 1
+#define PSTATE_RUNNING  2
+#define PSTATE_SLEEPING 3
+#define PSTATE_ZOMBIE   4
+
+#endif /* MALIX_SYSCALL_H */

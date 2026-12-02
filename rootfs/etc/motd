@@ -1,0 +1,10 @@
+
+ __  __       _ _
+|  \/  | __ _| (_)_  __
+| |\/| |/ _` | | \ \/ /
+| |  | | (_| | | |>  <
+|_|  |_|\__,_|_|_/_/\_\
+
+Welcome to Malix 0.1.0 (aarch64) — a super minimal Unix-like OS from scratch.
+Type 'help' for shell builtins or 'ls /bin' for available commands.
+
