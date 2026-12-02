@@ -533,8 +533,12 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         if (in->type != FT_DIR) {
+            fs_inode_put(in);
             ret = -ENOTDIR;
             break;
+        }
+        if (p->cwd) {
+            fs_inode_put(p->cwd);
         }
         p->cwd = in;
         ret = 0;
@@ -662,21 +666,24 @@ void syscall_dispatch(struct trap_frame *tf) {
         strcpy(u.machine,  "aarch64");
         /* Read /etc/hostname if present */
         struct inode *hn = fs_resolve(fs_root(), "/etc/hostname");
-        if (hn && hn->type == FT_FILE && hn->size > 0) {
-            char hbuf[32];
-            ssize_t n = fs_read_inode(hn, 0, hbuf, sizeof(hbuf) - 1);
-            if (n > 0) {
-                hbuf[n] = '\0';
-                for (ssize_t i = 0; i < n; i++) {
-                    if (hbuf[i] == '\n' || hbuf[i] == '\r') {
-                        hbuf[i] = '\0';
-                        break;
+        if (hn) {
+            if (hn->type == FT_FILE && hn->size > 0) {
+                char hbuf[32];
+                ssize_t n = fs_read_inode(hn, 0, hbuf, sizeof(hbuf) - 1);
+                if (n > 0) {
+                    hbuf[n] = '\0';
+                    for (ssize_t i = 0; i < n; i++) {
+                        if (hbuf[i] == '\n' || hbuf[i] == '\r') {
+                            hbuf[i] = '\0';
+                            break;
+                        }
+                    }
+                    if (hbuf[0] != '\0') {
+                        strcpy(u.nodename, hbuf);
                     }
                 }
-                if (hbuf[0] != '\0') {
-                    strcpy(u.nodename, hbuf);
-                }
             }
+            fs_inode_put(hn);
         }
         ret = copy_to_user(p, a0, &u, sizeof(u)) < 0 ? -EFAULT : 0;
         break;

@@ -66,7 +66,7 @@ void proc_spawn_init(const char *path) {
         kpanic("proc_spawn_init: no proc slot");
     }
     p->ppid = 0;
-    p->cwd = fs_root();
+    p->cwd = fs_inode_get(fs_root());
     p->ofile[0] = fs_open_console(O_RDONLY);
     p->ofile[1] = fs_open_console(O_WRONLY);
     p->ofile[2] = fs_open_console(O_WRONLY);
@@ -203,7 +203,7 @@ pid_t proc_fork(struct trap_frame *tf) {
     child->sig_pending = 0;
 
     child->ppid = parent->pid;
-    child->cwd = parent->cwd;
+    child->cwd = fs_inode_get(parent->cwd);
     strncpy(child->name, parent->name, PROC_NAME_MAX - 1);
 
     for (int fd = 0; fd < NOFILE; fd++) {
@@ -237,6 +237,10 @@ void proc_exit(int code) {
             fs_close(p->ofile[fd]);
             p->ofile[fd] = NULL;
         }
+    }
+    if (p->cwd) {
+        fs_inode_put(p->cwd);
+        p->cwd = NULL;
     }
 
     /* Reparent any children to PID 1 (init) */
