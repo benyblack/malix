@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "gic.h"
 #include "kprintf.h"
+#include "linux_abi.h"
 #include "mmu.h"
 #include "proc.h"
 #include "syscall.h"
@@ -36,7 +37,11 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         if (p) {
             p->tf = tf;
         }
-        syscall_dispatch(tf);
+        if (p && p->abi == ABI_LINUX) {
+            linux_syscall_dispatch(tf);
+        } else {
+            syscall_dispatch(tf);
+        }
         proc_check_signals(tf);
         return;
     }

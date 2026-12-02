@@ -72,7 +72,8 @@ KERNEL_C_SRCS := \
 	kernel/fs.c \
 	kernel/ext2.c \
 	kernel/procfs.c \
-	kernel/syscall.c
+	kernel/syscall.c \
+	kernel/linux_abi.c
 
 KERNEL_OBJS := \
 	$(patsubst %.S,$(BUILD_DIR)/obj/%.o,$(KERNEL_ASM_SRCS)) \

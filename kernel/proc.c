@@ -203,8 +203,10 @@ pid_t proc_fork(struct trap_frame *tf) {
     child->sig_pending = 0;
 
     child->ppid = parent->pid;
+    child->abi  = parent->abi;
     child->cwd = fs_inode_get(parent->cwd);
     strncpy(child->name, parent->name, PROC_NAME_MAX - 1);
+    strncpy(child->exec_path, parent->exec_path, PATH_MAX - 1);
 
     for (int fd = 0; fd < NOFILE; fd++) {
         if (parent->ofile[fd]) {

@@ -5,19 +5,42 @@
 #include "mm.h"
 #include "mmu.h"
 
-#define ELF_MAGIC0  0x7FU
-#define ELF_MAGIC1  'E'
-#define ELF_MAGIC2  'L'
-#define ELF_MAGIC3  'F'
-#define ELFCLASS64  2U
-#define ELFDATA2LSB 1U
-#define ET_EXEC     2U
-#define EM_AARCH64  183U
-#define PT_LOAD     1U
+#define ELF_MAGIC0      0x7FU
+#define ELF_MAGIC1      'E'
+#define ELF_MAGIC2      'L'
+#define ELF_MAGIC3      'F'
+#define ELFCLASS64      2U
+#define ELFDATA2LSB     1U
+#define ELFOSABI_LINUX  3U
+#define ET_EXEC         2U
+#define ET_DYN          3U
+#define EM_AARCH64      183U
+#define PT_LOAD         1U
+#define PT_NOTE         4U
+#define PT_TLS          7U
 
-#define PF_X        1U
-#define PF_W        2U
-#define PF_R        4U
+#define PF_X            1U
+#define PF_W            2U
+#define PF_R            4U
+
+/* Linux ELF auxiliary vector types */
+#define AT_NULL         0UL
+#define AT_PHDR         3UL
+#define AT_PHENT        4UL
+#define AT_PHNUM        5UL
+#define AT_PAGESZ       6UL
+#define AT_BASE         7UL
+#define AT_FLAGS        8UL
+#define AT_ENTRY        9UL
+#define AT_UID          11UL
+#define AT_EUID         12UL
+#define AT_GID          13UL
+#define AT_EGID         14UL
+#define AT_HWCAP        16UL
+#define AT_CLKTCK       17UL
+#define AT_SECURE       23UL
+#define AT_RANDOM       25UL
+#define AT_EXECFN       31UL
 
 struct elf64_ehdr {
     uint8_t  e_ident[16];
@@ -93,11 +116,19 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     if (eh.e_ident[0] != ELF_MAGIC0 || eh.e_ident[1] != ELF_MAGIC1 ||
         eh.e_ident[2] != ELF_MAGIC2 || eh.e_ident[3] != ELF_MAGIC3 ||
         eh.e_ident[4] != ELFCLASS64 || eh.e_ident[5] != ELFDATA2LSB ||
-        eh.e_type != ET_EXEC || eh.e_machine != EM_AARCH64) {
+        (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
+        eh.e_machine != EM_AARCH64) {
         fs_inode_put(in);
         return -ENOEXEC;
     }
-    if (eh.e_entry < USER_VA_MIN || eh.e_entry >= USER_VA_LIMIT || eh.e_phnum > 16) {
+    if (eh.e_phnum == 0 || eh.e_phnum > 32) {
+        fs_inode_put(in);
+        return -ENOEXEC;
+    }
+
+    uint64_t load_bias = (eh.e_type == ET_DYN) ? 0x00400000UL : 0UL;
+    uint64_t entry_va  = eh.e_entry + load_bias;
+    if (entry_va < USER_VA_MIN || entry_va >= USER_VA_LIMIT) {
         fs_inode_put(in);
         return -ENOEXEC;
     }
@@ -109,6 +140,8 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     }
 
     uint64_t max_elf_vaddr = USER_VA_MIN;
+    uint64_t phdr_va       = 0;
+    bool     is_linux_abi  = (eh.e_ident[7] == ELFOSABI_LINUX);
 
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         struct elf64_phdr ph;
@@ -118,19 +151,30 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
         }
+        if (ph.p_type == PT_NOTE || ph.p_type == PT_TLS) {
+            is_linux_abi = true;
+            continue;
+        }
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0) {
             continue;
         }
-        if (ph.p_vaddr < USER_VA_MIN ||
-            ph.p_vaddr + ph.p_memsz < ph.p_vaddr ||
-            ph.p_vaddr + ph.p_memsz > USER_STACK_GUARD ||
+
+        uint64_t seg_va = ph.p_vaddr + load_bias;
+        if (seg_va < USER_VA_MIN ||
+            seg_va + ph.p_memsz < seg_va ||
+            seg_va + ph.p_memsz > USER_STACK_GUARD ||
             ph.p_filesz > ph.p_memsz) {
             fs_inode_put(in);
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
         }
-        if (ph.p_vaddr + ph.p_memsz > max_elf_vaddr) {
-            max_elf_vaddr = ph.p_vaddr + ph.p_memsz;
+        if (ph.p_offset <= eh.e_phoff &&
+            eh.e_phoff < ph.p_offset + ph.p_filesz &&
+            phdr_va == 0) {
+            phdr_va = seg_va + (eh.e_phoff - ph.p_offset);
+        }
+        if (seg_va + ph.p_memsz > max_elf_vaddr) {
+            max_elf_vaddr = seg_va + ph.p_memsz;
         }
 
         uint32_t mflags = 0;
@@ -139,8 +183,8 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             mflags |= MMU_USER_X;
         }
 
-        uint64_t va_start = ALIGN_DOWN(ph.p_vaddr, PAGE_SIZE);
-        uint64_t va_end   = ALIGN_UP(ph.p_vaddr + ph.p_memsz, PAGE_SIZE);
+        uint64_t va_start = ALIGN_DOWN(seg_va, PAGE_SIZE);
+        uint64_t va_end   = ALIGN_UP(seg_va + ph.p_memsz, PAGE_SIZE);
 
         for (uint64_t va = va_start; va < va_end; va += PAGE_SIZE) {
             uint64_t existing = mmu_lookup_pa(new_pt, va);
@@ -158,15 +202,13 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
                     return -ENOMEM;
                 }
             } else {
-                /* Shared page across segments: ensure writable/executable union */
                 mmu_map_user_page(new_pt, va, existing, MMU_USER_RW | MMU_USER_X);
             }
         }
 
-        /* Copy segment file bytes into mapped physical pages */
         uint64_t copied = 0;
         while (copied < ph.p_filesz) {
-            uint64_t cur_va = ph.p_vaddr + copied;
+            uint64_t cur_va = seg_va + copied;
             uint64_t pa = mmu_lookup_pa(new_pt, cur_va);
             size_t chunk = PAGE_SIZE - (cur_va & (PAGE_SIZE - 1UL));
             if (chunk > ph.p_filesz - copied) {
@@ -207,40 +249,125 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     }
     page_ref_inc(tramp);
 
-    /* Push argv strings and pointer array onto user stack */
     uint64_t sp = USER_STACK_TOP;
     uint64_t argv_vas[17];
     if (argc > 16) {
         argc = 16;
     }
-    for (int i = argc - 1; i >= 0; i--) {
-        size_t len = strlen(argv[i]) + 1;
-        sp -= len;
-        if (sp < USER_STACK_BASE + 256) {
-            mmu_destroy_user_pt(new_pt);
-            return -ENOMEM;
-        }
-        write_to_pt(new_pt, sp, argv[i], len);
-        argv_vas[i] = sp;
-    }
-    argv_vas[argc] = 0;
 
-    /* Align down for argv[] array and 16-byte AArch64 SP alignment */
-    sp = ALIGN_DOWN(sp, 16);
-    size_t ptrs_size = (size_t)(argc + 1) * sizeof(uint64_t);
-    sp -= ALIGN_UP(ptrs_size, 16);
-    uint64_t argv_va = sp;
-    write_to_pt(new_pt, argv_va, argv_vas, ptrs_size);
+    uint64_t init_x0 = 0;
+    uint64_t init_x1 = 0;
+
+    if (is_linux_abi) {
+        /* Standard Linux AArch64 initial stack:
+         * [sp] = argc, argv[], NULL, envp[], NULL, auxv[], AT_NULL */
+        static const uint8_t rand16[16] = {
+            0x4D, 0x61, 0x6C, 0x69, 0x78, 0x30, 0x31, 0x30,
+            0xA5, 0x5A, 0xC3, 0x3C, 0x19, 0x84, 0x20, 0x26
+        };
+        sp -= 16;
+        uint64_t rand_va = sp;
+        write_to_pt(new_pt, rand_va, rand16, 16);
+
+        static const char *const default_env[] = {
+            "PATH=/disk:/bin",
+            "HOME=/",
+            "TERM=vt100",
+        };
+        const int envc = 3;
+        uint64_t envp_vas[4];
+        for (int i = envc - 1; i >= 0; i--) {
+            size_t len = strlen(default_env[i]) + 1;
+            sp -= len;
+            write_to_pt(new_pt, sp, default_env[i], len);
+            envp_vas[i] = sp;
+        }
+        envp_vas[envc] = 0;
+
+        for (int i = argc - 1; i >= 0; i--) {
+            size_t len = strlen(argv[i]) + 1;
+            sp -= len;
+            if (sp < USER_STACK_BASE + 512) {
+                mmu_destroy_user_pt(new_pt);
+                return -ENOMEM;
+            }
+            write_to_pt(new_pt, sp, argv[i], len);
+            argv_vas[i] = sp;
+        }
+        argv_vas[argc] = 0;
+
+        uint64_t auxv[] = {
+            AT_PHDR,   phdr_va,
+            AT_PHENT,  eh.e_phentsize,
+            AT_PHNUM,  eh.e_phnum,
+            AT_PAGESZ, PAGE_SIZE,
+            AT_BASE,   0,
+            AT_FLAGS,  0,
+            AT_ENTRY,  entry_va,
+            AT_UID,    0,
+            AT_EUID,   0,
+            AT_GID,    0,
+            AT_EGID,   0,
+            AT_HWCAP,  0x3UL, /* FP | ASIMD */
+            AT_CLKTCK, 100UL,
+            AT_SECURE, 0,
+            AT_RANDOM, rand_va,
+            AT_EXECFN, argc > 0 ? argv_vas[0] : 0,
+            AT_NULL,   0,
+        };
+        size_t aux_words = sizeof(auxv) / sizeof(uint64_t);
+        size_t total_words = 1UL + (size_t)(argc + 1) + (size_t)(envc + 1) + aux_words;
+
+        sp = ALIGN_DOWN(sp, 16);
+        sp -= total_words * sizeof(uint64_t);
+        sp = ALIGN_DOWN(sp, 16);
+
+        uint64_t cur = sp;
+        uint64_t u_argc = (uint64_t)argc;
+        write_to_pt(new_pt, cur, &u_argc, 8);
+        cur += 8;
+        write_to_pt(new_pt, cur, argv_vas, (size_t)(argc + 1) * 8UL);
+        cur += (size_t)(argc + 1) * 8UL;
+        write_to_pt(new_pt, cur, envp_vas, (size_t)(envc + 1) * 8UL);
+        cur += (size_t)(envc + 1) * 8UL;
+        write_to_pt(new_pt, cur, auxv, sizeof(auxv));
+
+        /* Linux AArch64 _start expects x0 = 0 (rtld_fini = NULL) */
+        init_x0 = 0;
+        init_x1 = 0;
+    } else {
+        for (int i = argc - 1; i >= 0; i--) {
+            size_t len = strlen(argv[i]) + 1;
+            sp -= len;
+            if (sp < USER_STACK_BASE + 256) {
+                mmu_destroy_user_pt(new_pt);
+                return -ENOMEM;
+            }
+            write_to_pt(new_pt, sp, argv[i], len);
+            argv_vas[i] = sp;
+        }
+        argv_vas[argc] = 0;
+
+        sp = ALIGN_DOWN(sp, 16);
+        size_t ptrs_size = (size_t)(argc + 1) * sizeof(uint64_t);
+        sp -= ALIGN_UP(ptrs_size, 16);
+        uint64_t argv_va = sp;
+        write_to_pt(new_pt, argv_va, argv_vas, ptrs_size);
+
+        init_x0 = (uint64_t)argc;
+        init_x1 = argv_va;
+    }
 
     /* Commit new address space */
     uint64_t *old_pt = p->pagetable;
     p->pagetable = new_pt;
+    p->abi       = is_linux_abi ? ABI_LINUX : ABI_MALIX;
     p->brk_start = ALIGN_UP(max_elf_vaddr, PAGE_SIZE);
     p->brk_end   = p->brk_start;
     p->mmap_next = USER_MMAP_BASE;
+    p->clear_child_tid = 0;
     memset(p->vmas, 0, sizeof(p->vmas));
 
-    /* Reset custom user signal handlers to SIG_DFL on exec; preserve SIG_IGN */
     for (int s = 0; s < NSIG; s++) {
         if (p->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
             p->sig_handlers[s] = (uint64_t)(uintptr_t)SIG_DFL;
@@ -257,20 +384,20 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
 
     strncpy(p->name, path_basename(path), PROC_NAME_MAX - 1);
     p->name[PROC_NAME_MAX - 1] = '\0';
+    strncpy(p->exec_path, path, PATH_MAX - 1);
+    p->exec_path[PATH_MAX - 1] = '\0';
 
-    /* Clear FP/SIMD and TLS state for new image */
     memset(&p->fp, 0, sizeof(p->fp));
     if (p == proc_current()) {
         fp_restore(&p->fp);
     }
 
-    /* Initialize EL0 trap frame */
     memset(p->tf, 0, sizeof(*p->tf));
-    p->tf->x[0]     = (uint64_t)argc;
-    p->tf->x[1]     = argv_va;
+    p->tf->x[0]     = init_x0;
+    p->tf->x[1]     = init_x1;
     p->tf->sp_el0   = sp;
-    p->tf->elr_el1  = eh.e_entry;
-    p->tf->spsr_el1 = 0; /* EL0t, interrupts unmasked */
+    p->tf->elr_el1  = entry_va;
+    p->tf->spsr_el1 = 0;
 
     return 0;
 }

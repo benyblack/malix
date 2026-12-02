@@ -48,7 +48,7 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
     return 0;
 }
 
-static int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t max_len) {
+int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t max_len) {
     for (size_t i = 0; i < max_len; i++) {
         uint64_t pa = mmu_lookup_pa(p->pagetable, uva + i);
         if (!pa) {
@@ -64,7 +64,7 @@ static int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t m
     return -EINVAL;
 }
 
-static int64_t sys_exec(struct proc *p, uint64_t path_va, uint64_t argv_va) {
+int64_t sys_exec_impl(struct proc *p, uint64_t path_va, uint64_t argv_va) {
     char path[PATH_MAX];
     if (copy_str_from_user(p, path, path_va, sizeof(path)) < 0) {
         return -EFAULT;
@@ -99,7 +99,7 @@ static int64_t sys_exec(struct proc *p, uint64_t path_va, uint64_t argv_va) {
     return elf_exec(p, path, kargv, argc);
 }
 
-static int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
+int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
     if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
         return -EBADF;
     }
@@ -134,7 +134,7 @@ static int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
     return total;
 }
 
-static int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
+int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
     if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
         return -EBADF;
     }
@@ -215,7 +215,7 @@ static void vma_remove_range(struct proc *p, uint64_t start, uint64_t len) {
     }
 }
 
-static int64_t sys_brk(struct proc *p, uint64_t new_brk) {
+int64_t sys_brk_impl(struct proc *p, uint64_t new_brk) {
     if (new_brk == 0) {
         return (int64_t)p->brk_end;
     }
@@ -254,8 +254,8 @@ static int64_t sys_brk(struct proc *p, uint64_t new_brk) {
     return (int64_t)p->brk_end;
 }
 
-static int64_t sys_mmap(struct proc *p, uint64_t addr, uint64_t length,
-                        uint32_t prot, uint32_t flags) {
+int64_t sys_mmap_impl(struct proc *p, uint64_t addr, uint64_t length,
+                      uint32_t prot, uint32_t flags) {
     if (length == 0 || length > (USER_MMAP_LIMIT - USER_MMAP_BASE)) {
         return -EINVAL;
     }
@@ -343,7 +343,7 @@ static int64_t sys_mmap(struct proc *p, uint64_t addr, uint64_t length,
     return (int64_t)va;
 }
 
-static int64_t sys_munmap(struct proc *p, uint64_t addr, uint64_t length) {
+int64_t sys_munmap_impl(struct proc *p, uint64_t addr, uint64_t length) {
     if ((addr & (PAGE_SIZE - 1UL)) != 0 || length == 0 ||
         addr < USER_VA_MIN || addr >= USER_VA_LIMIT) {
         return -EINVAL;
@@ -385,7 +385,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case SYS_EXEC: {
-        int64_t rc = sys_exec(p, a0, a1);
+        int64_t rc = sys_exec_impl(p, a0, a1);
         if (rc == 0) {
             /* elf_exec already set tf->x[0] = argc, tf->x[1] = argv */
             return;
@@ -621,15 +621,15 @@ void syscall_dispatch(struct trap_frame *tf) {
     }
 
     case SYS_BRK:
-        ret = sys_brk(p, a0);
+        ret = sys_brk_impl(p, a0);
         break;
 
     case SYS_MMAP:
-        ret = sys_mmap(p, a0, a1, (uint32_t)a2, (uint32_t)a3);
+        ret = sys_mmap_impl(p, a0, a1, (uint32_t)a2, (uint32_t)a3);
         break;
 
     case SYS_MUNMAP:
-        ret = sys_munmap(p, a0, a1);
+        ret = sys_munmap_impl(p, a0, a1);
         break;
 
     case SYS_KILL:
