@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "mmu.h"
 #include "proc.h"
+#include "procfs.h"
 #include "timer.h"
 #include "uart.h"
 
@@ -39,6 +40,7 @@ void kmain(uint64_t dtb_pa) {
     fs_init(__initrd_start, initrd_size);
 
     proc_init();
+    procfs_init();
     proc_spawn_init("/bin/init");
     kprintf("[proc] launching PID 1 (/bin/init) in EL0...\n");
 

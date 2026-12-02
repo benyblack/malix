@@ -1,34 +1,91 @@
 #include "fs.h"
 #include "arch.h"
+#include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
 #include "proc.h"
 #include "uart.h"
 
-static struct inode inodes[MAX_INODES];
-static struct file  files[MAX_FILES];
-static struct pipe  pipes[MAX_PIPES];
-static struct inode *root_inode;
-static uint32_t next_ino = 1;
+static struct file      files[MAX_FILES];
+static struct pipe      pipes[MAX_PIPES];
+static struct vfs_mount mounts[MAX_MOUNTS];
+static struct inode    *root_inode;
+static uint32_t         next_ino = 1;
+
+static char *kstrdup(const char *s) {
+    size_t len = strlen(s) + 1;
+    char *dup = (char *)kmalloc(len);
+    if (!dup) {
+        return NULL;
+    }
+    memcpy(dup, s, len);
+    return dup;
+}
+
+static void free_inode_pages(struct inode *in) {
+    if (in->pages) {
+        for (uint32_t i = 0; i < in->num_pages; i++) {
+            if (in->pages[i]) {
+                pfree(in->pages[i]);
+                in->pages[i] = NULL;
+            }
+        }
+        kfree(in->pages);
+        in->pages = NULL;
+    }
+    in->num_pages = 0;
+    in->cap_pages = 0;
+    in->size = 0;
+}
 
 static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *parent) {
-    for (int i = 0; i < MAX_INODES; i++) {
-        if (inodes[i].type == FT_NONE) {
-            struct inode *in = &inodes[i];
-            memset(in, 0, sizeof(*in));
-            in->ino = next_ino++;
-            in->type = type;
-            strncpy(in->name, name, NAME_MAX - 1);
-            in->parent = parent ? parent : in;
-            if (parent && parent != in) {
-                in->next_sibling = parent->first_child;
-                parent->first_child = in;
-            }
-            return in;
-        }
+    struct inode *in = (struct inode *)kzalloc(sizeof(*in));
+    if (!in) {
+        return NULL;
     }
-    return NULL;
+    in->ino = next_ino++;
+    in->type = type;
+    in->refcnt = 1;
+    strncpy(in->name, name, NAME_MAX - 1);
+    in->name[NAME_MAX - 1] = '\0';
+    in->parent = parent ? parent : in;
+    if (parent && parent != in) {
+        in->next_sibling = parent->first_child;
+        parent->first_child = in;
+    }
+    return in;
+}
+
+struct inode *fs_inode_get(struct inode *in) {
+    if (in) {
+        in->refcnt++;
+    }
+    return in;
+}
+
+void fs_inode_put(struct inode *in) {
+    if (!in || in->refcnt == 0) {
+        return;
+    }
+    in->refcnt--;
+    if (in->refcnt > 0) {
+        return;
+    }
+    if (in->relpath) {
+        kfree(in->relpath);
+        in->relpath = NULL;
+    }
+    if (in->mount && in->mount->ops && in->mount->ops->release) {
+        in->mount->ops->release(in);
+        return;
+    }
+    if (in->dev) {
+        kfree(in->dev);
+        in->dev = NULL;
+    }
+    free_inode_pages(in);
+    kfree(in);
 }
 
 static struct inode *find_child(struct inode *dir, const char *name) {
@@ -47,17 +104,6 @@ static struct inode *find_child(struct inode *dir, const char *name) {
         }
     }
     return NULL;
-}
-
-static void free_inode_pages(struct inode *in) {
-    for (uint32_t i = 0; i < in->num_pages; i++) {
-        if (in->pages[i]) {
-            pfree(in->pages[i]);
-            in->pages[i] = NULL;
-        }
-    }
-    in->num_pages = 0;
-    in->size = 0;
 }
 
 static struct file *alloc_file(void) {
@@ -98,66 +144,50 @@ struct inode *fs_root(void) {
     return root_inode;
 }
 
-struct inode *fs_resolve(struct inode *cwd, const char *path) {
-    if (!path || !*path) {
-        return NULL;
-    }
-    struct inode *cur = (path[0] == '/') ? root_inode : (cwd ? cwd : root_inode);
-    char comp[NAME_MAX];
-    const char *p = path;
-
-    while (*p) {
-        p = next_component(p, comp);
-        if (comp[0] == '\0') {
-            break;
-        }
-        cur = find_child(cur, comp);
-        if (!cur) {
-            return NULL;
-        }
-    }
-    return cur;
-}
-
-static struct inode *resolve_parent(struct inode *cwd, const char *path, char *leaf_out) {
-    if (!path || !*path) {
-        return NULL;
-    }
-    struct inode *cur = (path[0] == '/') ? root_inode : (cwd ? cwd : root_inode);
-    char comp[NAME_MAX];
-    const char *p = path;
-
-    while (*p) {
-        p = next_component(p, comp);
-        if (comp[0] == '\0') {
-            return NULL;
-        }
-        if (*p == '\0') {
-            strcpy(leaf_out, comp);
-            return cur;
-        }
-        cur = find_child(cur, comp);
-        if (!cur || cur->type != FT_DIR) {
-            return NULL;
-        }
-    }
-    return NULL;
-}
-
 int fs_get_path(struct inode *dir, char *buf, size_t size) {
     if (!dir || !buf || size < 2) {
         return -EINVAL;
     }
+    if (dir->mount) {
+        const char *mp = dir->mount->mountpoint;
+        const char *rel = dir->relpath ? dir->relpath : "";
+        size_t mplen = strlen(mp);
+        size_t rellen = strlen(rel);
+
+        if (rellen == 0) {
+            if (mplen + 1 > size) {
+                return -EINVAL;
+            }
+            memcpy(buf, mp, mplen + 1);
+            return 0;
+        }
+        if (strcmp(mp, "/") == 0) {
+            if (1 + rellen + 1 > size) {
+                return -EINVAL;
+            }
+            buf[0] = '/';
+            memcpy(buf + 1, rel, rellen + 1);
+            return 0;
+        }
+        if (mplen + 1 + rellen + 1 > size) {
+            return -EINVAL;
+        }
+        memcpy(buf, mp, mplen);
+        buf[mplen] = '/';
+        memcpy(buf + mplen + 1, rel, rellen + 1);
+        return 0;
+    }
+
     if (dir == root_inode) {
         buf[0] = '/';
         buf[1] = '\0';
         return 0;
     }
 
-    const char *parts[32];
+    const char *parts[64];
     int depth = 0;
     struct inode *cur = dir;
-    while (cur != root_inode && depth < 32) {
+    while (cur && cur != root_inode && depth < 64) {
         parts[depth++] = cur->name;
         cur = cur->parent;
     }
@@ -176,6 +206,225 @@ int fs_get_path(struct inode *dir, char *buf, size_t size) {
     return 0;
 }
 
+/* Normalize (cwd, path) into canonical absolute path without trailing slash (except "/") */
+static int vfs_normalize_path(struct inode *cwd, const char *path, char *out, size_t out_sz) {
+    if (!path || !*path || !out || out_sz < 2) {
+        return -EINVAL;
+    }
+
+    char parts[32][NAME_MAX];
+    int depth = 0;
+
+    if (path[0] != '/') {
+        char cwdbuf[PATH_MAX];
+        int rc = fs_get_path(cwd ? cwd : root_inode, cwdbuf, sizeof(cwdbuf));
+        if (rc < 0) {
+            return rc;
+        }
+        const char *q = cwdbuf;
+        char comp[NAME_MAX];
+        while (*q) {
+            q = next_component(q, comp);
+            if (comp[0] == '\0' || strcmp(comp, ".") == 0) {
+                continue;
+            }
+            if (strcmp(comp, "..") == 0) {
+                if (depth > 0) depth--;
+                continue;
+            }
+            if (depth >= 32) {
+                return -EINVAL;
+            }
+            strcpy(parts[depth++], comp);
+        }
+    }
+
+    const char *p = path;
+    char comp[NAME_MAX];
+    while (*p) {
+        p = next_component(p, comp);
+        if (comp[0] == '\0' || strcmp(comp, ".") == 0) {
+            continue;
+        }
+        if (strcmp(comp, "..") == 0) {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth >= 32) {
+            return -EINVAL;
+        }
+        strcpy(parts[depth++], comp);
+    }
+
+    if (depth == 0) {
+        out[0] = '/';
+        out[1] = '\0';
+        return 0;
+    }
+
+    size_t pos = 0;
+    for (int i = 0; i < depth; i++) {
+        size_t len = strlen(parts[i]);
+        if (pos + 1 + len >= out_sz) {
+            return -EINVAL;
+        }
+        out[pos++] = '/';
+        memcpy(out + pos, parts[i], len);
+        pos += len;
+    }
+    out[pos] = '\0';
+    return 0;
+}
+
+static struct vfs_mount *vfs_find_mount(const char *canon, const char **rel_out) {
+    struct vfs_mount *best = NULL;
+    size_t best_len = 0;
+    const char *best_rel = "";
+
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].active) {
+            continue;
+        }
+        const char *mp = mounts[i].mountpoint;
+        size_t mplen = strlen(mp);
+
+        if (mplen == 1 && mp[0] == '/') {
+            if (!best || mplen > best_len) {
+                best = &mounts[i];
+                best_len = mplen;
+                best_rel = (canon[0] == '/') ? canon + 1 : canon;
+            }
+        } else if (strncmp(canon, mp, mplen) == 0 &&
+                   (canon[mplen] == '\0' || canon[mplen] == '/')) {
+            if (!best || mplen > best_len) {
+                best = &mounts[i];
+                best_len = mplen;
+                best_rel = (canon[mplen] == '/') ? (canon + mplen + 1) : "";
+            }
+        }
+    }
+
+    if (best && rel_out) {
+        *rel_out = best_rel;
+    }
+    return best;
+}
+
+static struct inode *attach_mount_inode(struct vfs_mount *mnt, const char *rel, struct inode *in) {
+    if (!in) {
+        return NULL;
+    }
+    in->mount = mnt;
+    if (in->refcnt == 0) {
+        in->refcnt = 1;
+    }
+    if (!in->relpath) {
+        in->relpath = kstrdup(rel);
+        if (!in->relpath) {
+            fs_inode_put(in);
+            return NULL;
+        }
+    }
+    return in;
+}
+
+static struct inode *ramfs_resolve_canon(const char *canon) {
+    struct inode *cur = root_inode;
+    if (!cur) {
+        return NULL;
+    }
+    const char *p = canon;
+    char comp[NAME_MAX];
+    while (*p) {
+        p = next_component(p, comp);
+        if (comp[0] == '\0') {
+            break;
+        }
+        cur = find_child(cur, comp);
+        if (!cur) {
+            return NULL;
+        }
+    }
+    return cur;
+}
+
+static struct inode *ramfs_resolve_parent_canon(const char *canon, char *leaf_out) {
+    if (!canon || strcmp(canon, "/") == 0) {
+        return NULL;
+    }
+    const char *last_slash = NULL;
+    for (const char *q = canon; *q; q++) {
+        if (*q == '/') {
+            last_slash = q;
+        }
+    }
+    if (!last_slash || last_slash[1] == '\0') {
+        return NULL;
+    }
+    strncpy(leaf_out, last_slash + 1, NAME_MAX - 1);
+    leaf_out[NAME_MAX - 1] = '\0';
+
+    if (last_slash == canon) {
+        return root_inode;
+    }
+    char pbuf[PATH_MAX];
+    size_t plen = (size_t)(last_slash - canon);
+    if (plen >= sizeof(pbuf)) {
+        return NULL;
+    }
+    memcpy(pbuf, canon, plen);
+    pbuf[plen] = '\0';
+    struct inode *parent = ramfs_resolve_canon(pbuf);
+    if (!parent || parent->type != FT_DIR) {
+        return NULL;
+    }
+    return parent;
+}
+
+struct inode *fs_resolve(struct inode *cwd, const char *path) {
+    char canon[PATH_MAX];
+    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+        return NULL;
+    }
+
+    const char *rel = "";
+    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    if (mnt) {
+        if (!mnt->ops || !mnt->ops->lookup) {
+            return NULL;
+        }
+        struct inode *in = NULL;
+        if (mnt->ops->lookup(mnt, rel, &in) < 0 || !in) {
+            return NULL;
+        }
+        return attach_mount_inode(mnt, rel, in);
+    }
+
+    struct inode *in = ramfs_resolve_canon(canon);
+    return fs_inode_get(in);
+}
+
+static int inode_ensure_pages_cap(struct inode *in, uint32_t needed) {
+    if (needed <= in->cap_pages) {
+        return 0;
+    }
+    uint32_t new_cap = in->cap_pages ? in->cap_pages : 4U;
+    while (new_cap < needed) {
+        if (new_cap > (UINT32_MAX / 2U)) {
+            return -ENOSPC;
+        }
+        new_cap *= 2U;
+    }
+    void **new_pages = (void **)krealloc(in->pages, (size_t)new_cap * sizeof(void *));
+    if (!new_pages) {
+        return -ENOMEM;
+    }
+    memset(new_pages + in->cap_pages, 0, (size_t)(new_cap - in->cap_pages) * sizeof(void *));
+    in->pages = new_pages;
+    in->cap_pages = new_cap;
+    return 0;
+}
+
 static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src, size_t len) {
     const uint8_t *s = (const uint8_t *)src;
     size_t written = 0;
@@ -185,8 +434,9 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
         uint32_t pIdx = pos / PAGE_SIZE;
         uint32_t pOff = pos % PAGE_SIZE;
 
-        if (pIdx >= MAX_FILE_PAGES) {
-            return written > 0 ? (ssize_t)written : -ENOSPC;
+        int rc = inode_ensure_pages_cap(in, pIdx + 1U);
+        if (rc < 0) {
+            return written > 0 ? (ssize_t)written : rc;
         }
         if (!in->pages[pIdx]) {
             void *pg = palloc_zero();
@@ -194,8 +444,8 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
                 return written > 0 ? (ssize_t)written : -ENOMEM;
             }
             in->pages[pIdx] = pg;
-            if (pIdx + 1 > in->num_pages) {
-                in->num_pages = pIdx + 1;
+            if (pIdx + 1U > in->num_pages) {
+                in->num_pages = pIdx + 1U;
             }
         }
         size_t chunk = PAGE_SIZE - pOff;
@@ -216,6 +466,12 @@ ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
     if (!in || in->type != FT_FILE) {
         return -EINVAL;
     }
+    if (in->mount) {
+        if (!in->mount->ops || !in->mount->ops->read) {
+            return -EIO;
+        }
+        return in->mount->ops->read(in, off, dst, len);
+    }
     if (off >= in->size) {
         return 0;
     }
@@ -233,7 +489,7 @@ ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
         if (chunk > len - done) {
             chunk = len - done;
         }
-        if (pIdx < in->num_pages && in->pages[pIdx]) {
+        if (pIdx < in->num_pages && in->pages && in->pages[pIdx]) {
             memcpy(d + done, (uint8_t *)in->pages[pIdx] + pOff, chunk);
         } else {
             memset(d + done, 0, chunk);
@@ -243,7 +499,7 @@ ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
     return (ssize_t)done;
 }
 
-/* Ensure directory path exists (like mkdir -p) for initrd unpacking */
+/* Ensure directory path exists (like mkdir -p) in ramfs */
 static struct inode *mkdir_p(const char *path) {
     struct inode *cur = root_inode;
     char comp[NAME_MAX];
@@ -258,12 +514,149 @@ static struct inode *mkdir_p(const char *path) {
         if (!next) {
             next = alloc_inode(FT_DIR, comp, cur);
             if (!next) {
-                kpanic("fs: out of inodes unpacking initrd");
+                kpanic("fs: out of memory creating dir %s", comp);
             }
         }
         cur = next;
     }
     return cur;
+}
+
+int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data) {
+    if (!mountpoint || !ops || mountpoint[0] != '/') {
+        return -EINVAL;
+    }
+    char norm[PATH_MAX];
+    if (vfs_normalize_path(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
+        return -EINVAL;
+    }
+
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].active && strcmp(mounts[i].mountpoint, norm) == 0) {
+            return -EEXIST;
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return -ENOSPC;
+    }
+
+    /* Ensure mountpoint directory exists in ramfs so ls / shows it */
+    if (strcmp(norm, "/") != 0) {
+        mkdir_p(norm + 1);
+    }
+
+    strncpy(mounts[slot].mountpoint, norm, PATH_MAX - 1);
+    mounts[slot].mountpoint[PATH_MAX - 1] = '\0';
+    mounts[slot].ops = ops;
+    mounts[slot].fs_data = fs_data;
+    mounts[slot].active = true;
+    kprintf("[vfs]  mounted %s at %s\n", ops->name ? ops->name : "fs", norm);
+    return 0;
+}
+
+int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_fn,
+                     dev_ioctl_fn ioctl_fn, void *priv) {
+    if (!name || !*name || strchr(name, '/') != NULL) {
+        return -EINVAL;
+    }
+    struct inode *dev_dir = mkdir_p("dev");
+    struct inode *in = find_child(dev_dir, name);
+    if (in) {
+        if (in->type != FT_DEV) {
+            return -EEXIST;
+        }
+    } else {
+        in = alloc_inode(FT_DEV, name, dev_dir);
+        if (!in) {
+            return -ENOMEM;
+        }
+    }
+
+    struct vfs_dev *dev = in->dev;
+    if (!dev) {
+        dev = (struct vfs_dev *)kzalloc(sizeof(*dev));
+        if (!dev) {
+            return -ENOMEM;
+        }
+        in->dev = dev;
+    }
+    dev->read  = read_fn;
+    dev->write = write_fn;
+    dev->ioctl = ioctl_fn;
+    dev->priv  = priv;
+    return 0;
+}
+
+/* Built-in character devices: /dev/console, /dev/null, /dev/zero */
+
+static ssize_t console_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
+    (void)priv;
+    (void)off;
+    if (len == 0) {
+        return 0;
+    }
+    char *d = (char *)dst;
+    int first = uart_getc();
+    if (first < 0) {
+        return first;
+    }
+    d[0] = (char)first;
+    size_t n = 1;
+    while (n < len) {
+        int c = uart_getc_nonblock();
+        if (c < 0) {
+            break;
+        }
+        d[n++] = (char)c;
+    }
+    return (ssize_t)n;
+}
+
+static ssize_t console_dev_write(void *priv, uint32_t off, const void *src, size_t len) {
+    (void)priv;
+    (void)off;
+    const char *s = (const char *)src;
+    for (size_t i = 0; i < len; i++) {
+        uart_putc(s[i]);
+    }
+    return (ssize_t)len;
+}
+
+static ssize_t null_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
+    (void)priv;
+    (void)off;
+    (void)dst;
+    (void)len;
+    return 0;
+}
+
+static ssize_t null_dev_write(void *priv, uint32_t off, const void *src, size_t len) {
+    (void)priv;
+    (void)off;
+    (void)src;
+    return (ssize_t)len;
+}
+
+static ssize_t zero_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
+    (void)priv;
+    (void)off;
+    memset(dst, 0, len);
+    return (ssize_t)len;
+}
+
+static ssize_t zero_dev_write(void *priv, uint32_t off, const void *src, size_t len) {
+    (void)priv;
+    (void)off;
+    (void)src;
+    return (ssize_t)len;
 }
 
 static uint64_t parse_octal(const char *s, size_t n) {
@@ -331,7 +724,6 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
             if (typeflag == '5') {
                 mkdir_p(rel);
             } else if (typeflag == '0' || typeflag == '\0') {
-                /* Split directory and filename */
                 char dirbuf[PATH_MAX];
                 const char *last_slash = NULL;
                 for (const char *q = rel; *q; q++) {
@@ -357,7 +749,7 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
                         in = alloc_inode(FT_FILE, fname, parent);
                     }
                     if (!in) {
-                        kpanic("fs: out of inodes");
+                        kpanic("fs: out of memory allocating inode");
                     }
                     if (fsize > 0) {
                         ssize_t w = inode_write_bytes(in, 0, data + off, (size_t)fsize);
@@ -377,15 +769,23 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
 }
 
 void fs_init(const void *initrd_start, size_t initrd_size) {
-    memset(inodes, 0, sizeof(inodes));
     memset(files, 0, sizeof(files));
     memset(pipes, 0, sizeof(pipes));
+    memset(mounts, 0, sizeof(mounts));
     next_ino = 1;
 
     root_inode = alloc_inode(FT_DIR, "/", NULL);
-    struct inode *dev = alloc_inode(FT_DIR, "dev", root_inode);
-    alloc_inode(FT_DEV, "console", dev);
+    if (!root_inode) {
+        kpanic("fs: failed to allocate root inode");
+    }
+    alloc_inode(FT_DIR, "dev", root_inode);
     alloc_inode(FT_DIR, "tmp", root_inode);
+
+    if (vfs_register_dev("console", console_dev_read, console_dev_write, NULL, NULL) < 0 ||
+        vfs_register_dev("null", null_dev_read, null_dev_write, NULL, NULL) < 0 ||
+        vfs_register_dev("zero", zero_dev_read, zero_dev_write, NULL, NULL) < 0) {
+        kpanic("fs: failed to register core devices");
+    }
 
     if (initrd_start && initrd_size >= 512) {
         unpack_initrd((const uint8_t *)initrd_start, initrd_size);
@@ -399,6 +799,7 @@ struct file *fs_open_console(uint32_t flags) {
     }
     struct file *f = alloc_file();
     if (!f) {
+        fs_inode_put(in);
         return NULL;
     }
     f->type = FT_DEV;
@@ -408,41 +809,98 @@ struct file *fs_open_console(uint32_t flags) {
 }
 
 struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out) {
-    struct inode *in = fs_resolve(cwd, path);
-    if (!in) {
-        if (!(flags & O_CREAT)) {
-            if (err_out) *err_out = -ENOENT;
-            return NULL;
-        }
-        char leaf[NAME_MAX];
-        struct inode *parent = resolve_parent(cwd, path, leaf);
-        if (!parent || parent->type != FT_DIR) {
-            if (err_out) *err_out = -ENOENT;
-            return NULL;
-        }
-        if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
-            if (err_out) *err_out = -EINVAL;
-            return NULL;
-        }
-        in = alloc_inode(FT_FILE, leaf, parent);
-        if (!in) {
-            if (err_out) *err_out = -ENOSPC;
-            return NULL;
-        }
-    }
-
-    uint32_t acc = flags & O_ACCMODE;
-    if (in->type == FT_DIR && acc != O_RDONLY) {
-        if (err_out) *err_out = -EISDIR;
+    char canon[PATH_MAX];
+    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+        if (err_out) *err_out = -EINVAL;
         return NULL;
     }
 
-    if (in->type == FT_FILE && (flags & O_TRUNC) && (acc == O_WRONLY || acc == O_RDWR)) {
-        free_inode_pages(in);
+    uint32_t acc = flags & O_ACCMODE;
+    const char *rel = "";
+    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    struct inode *in = NULL;
+
+    if (mnt) {
+        int rc = -ENOENT;
+        if (mnt->ops && mnt->ops->lookup) {
+            rc = mnt->ops->lookup(mnt, rel, &in);
+        }
+        if (rc < 0 || !in) {
+            if (!(flags & O_CREAT)) {
+                if (err_out) *err_out = -ENOENT;
+                return NULL;
+            }
+            if (!mnt->ops || !mnt->ops->create) {
+                if (err_out) *err_out = -EPERM;
+                return NULL;
+            }
+            rc = mnt->ops->create(mnt, rel, FT_FILE, &in);
+            if (rc < 0 || !in) {
+                if (err_out) *err_out = rc < 0 ? rc : -EIO;
+                return NULL;
+            }
+        }
+        in = attach_mount_inode(mnt, rel, in);
+        if (!in) {
+            if (err_out) *err_out = -ENOMEM;
+            return NULL;
+        }
+        if (in->type == FT_DIR && acc != O_RDONLY) {
+            fs_inode_put(in);
+            if (err_out) *err_out = -EISDIR;
+            return NULL;
+        }
+        if (in->type == FT_FILE && (flags & O_TRUNC) && (acc == O_WRONLY || acc == O_RDWR)) {
+            if (!mnt->ops || !mnt->ops->truncate) {
+                fs_inode_put(in);
+                if (err_out) *err_out = -EPERM;
+                return NULL;
+            }
+            int trc = mnt->ops->truncate(in, 0);
+            if (trc < 0) {
+                fs_inode_put(in);
+                if (err_out) *err_out = trc;
+                return NULL;
+            }
+        }
+    } else {
+        in = ramfs_resolve_canon(canon);
+        if (!in) {
+            if (!(flags & O_CREAT)) {
+                if (err_out) *err_out = -ENOENT;
+                return NULL;
+            }
+            char leaf[NAME_MAX];
+            struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
+            if (!parent || parent->type != FT_DIR) {
+                if (err_out) *err_out = -ENOENT;
+                return NULL;
+            }
+            if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+                if (err_out) *err_out = -EINVAL;
+                return NULL;
+            }
+            in = alloc_inode(FT_FILE, leaf, parent);
+            if (!in) {
+                if (err_out) *err_out = -ENOMEM;
+                return NULL;
+            }
+        }
+        fs_inode_get(in);
+
+        if (in->type == FT_DIR && acc != O_RDONLY) {
+            fs_inode_put(in);
+            if (err_out) *err_out = -EISDIR;
+            return NULL;
+        }
+        if (in->type == FT_FILE && (flags & O_TRUNC) && (acc == O_WRONLY || acc == O_RDWR)) {
+            free_inode_pages(in);
+        }
     }
 
     struct file *f = alloc_file();
     if (!f) {
+        fs_inode_put(in);
         if (err_out) *err_out = -EMFILE;
         return NULL;
     }
@@ -480,6 +938,9 @@ void fs_close(struct file *f) {
         if (p->readers == 0 && p->writers == 0) {
             p->used = false;
         }
+    }
+    if (f->inode) {
+        fs_inode_put(f->inode);
     }
     memset(f, 0, sizeof(*f));
 }
@@ -538,24 +999,14 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         return -EBADF;
     }
     if (f->type == FT_DEV) {
-        if (count == 0) {
-            return 0;
+        if (!f->inode || !f->inode->dev || !f->inode->dev->read) {
+            return -EIO;
         }
-        char *d = (char *)buf;
-        int first = uart_getc();
-        if (first < 0) {
-            return first;
+        ssize_t n = f->inode->dev->read(f->inode->dev->priv, f->offset, buf, count);
+        if (n > 0) {
+            f->offset += (uint32_t)n;
         }
-        d[0] = (char)first;
-        size_t n = 1;
-        while (n < count) {
-            int c = uart_getc_nonblock();
-            if (c < 0) {
-                break;
-            }
-            d[n++] = (char)c;
-        }
-        return (ssize_t)n;
+        return n;
     }
     if (f->type == FT_PIPE) {
         return pipe_read(f->pipe, buf, count);
@@ -579,16 +1030,35 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         return -EBADF;
     }
     if (f->type == FT_DEV) {
-        const char *s = (const char *)buf;
-        for (size_t i = 0; i < count; i++) {
-            uart_putc(s[i]);
+        if (!f->inode || !f->inode->dev || !f->inode->dev->write) {
+            return -EIO;
         }
-        return (ssize_t)count;
+        ssize_t n = f->inode->dev->write(f->inode->dev->priv, f->offset, buf, count);
+        if (n > 0) {
+            f->offset += (uint32_t)n;
+        }
+        return n;
     }
     if (f->type == FT_PIPE) {
         return pipe_write(f->pipe, buf, count);
     }
     if (f->type == FT_FILE) {
+        if (!f->inode) {
+            return -EBADF;
+        }
+        if (f->inode->mount) {
+            if (!f->inode->mount->ops || !f->inode->mount->ops->write) {
+                return -EPERM;
+            }
+            if (f->flags & O_APPEND) {
+                f->offset = f->inode->size;
+            }
+            ssize_t n = f->inode->mount->ops->write(f->inode, f->offset, buf, count);
+            if (n > 0) {
+                f->offset += (uint32_t)n;
+            }
+            return n;
+        }
         if (f->flags & O_APPEND) {
             f->offset = f->inode->size;
         }
@@ -601,20 +1071,42 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
     return -EISDIR;
 }
 
+int fs_ioctl(struct file *f, uint32_t req, uint64_t arg) {
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type == FT_DEV && f->inode && f->inode->dev && f->inode->dev->ioctl) {
+        return f->inode->dev->ioctl(f->inode->dev->priv, req, arg);
+    }
+    return -EINVAL;
+}
+
 int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
     struct inode *in = fs_resolve(cwd, path);
     if (!in) {
         return -ENOENT;
     }
-    st->type = in->type;
-    st->size = in->size;
-    st->ino  = in->ino;
-    return 0;
+    int rc = 0;
+    if (in->mount && in->mount->ops && in->mount->ops->stat) {
+        rc = in->mount->ops->stat(in, st);
+    } else {
+        st->type = in->type;
+        st->size = in->size;
+        st->ino  = in->ino;
+    }
+    fs_inode_put(in);
+    return rc;
 }
 
 int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
     if (!f || f->type != FT_DIR || !f->inode) {
         return -ENOTDIR;
+    }
+    if (f->inode->mount) {
+        if (!f->inode->mount->ops || !f->inode->mount->ops->readdir) {
+            return -ENOSYS;
+        }
+        return f->inode->mount->ops->readdir(f->inode, index, de);
     }
     uint32_t cur = 0;
     for (struct inode *c = f->inode->first_child; c; c = c->next_sibling) {
@@ -632,8 +1124,32 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
 }
 
 int fs_mkdir(struct inode *cwd, const char *path) {
+    char canon[PATH_MAX];
+    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+        return -EINVAL;
+    }
+
+    const char *rel = "";
+    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    if (mnt) {
+        if (rel[0] == '\0') {
+            return -EEXIST;
+        }
+        if (!mnt->ops || !mnt->ops->create) {
+            return -EPERM;
+        }
+        struct inode *in = NULL;
+        int rc = mnt->ops->create(mnt, rel, FT_DIR, &in);
+        if (rc == 0 && in) {
+            in->mount = mnt;
+            if (in->refcnt == 0) in->refcnt = 1;
+            fs_inode_put(in);
+        }
+        return rc;
+    }
+
     char leaf[NAME_MAX];
-    struct inode *parent = resolve_parent(cwd, path, leaf);
+    struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
         return -ENOENT;
     }
@@ -644,14 +1160,28 @@ int fs_mkdir(struct inode *cwd, const char *path) {
         return -EEXIST;
     }
     if (!alloc_inode(FT_DIR, leaf, parent)) {
-        return -ENOSPC;
+        return -ENOMEM;
     }
     return 0;
 }
 
 int fs_unlink(struct inode *cwd, const char *path) {
+    char canon[PATH_MAX];
+    if (vfs_normalize_path(cwd, path, canon, sizeof(canon)) < 0) {
+        return -EINVAL;
+    }
+
+    const char *rel = "";
+    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    if (mnt) {
+        if (rel[0] == '\0' || !mnt->ops || !mnt->ops->unlink) {
+            return -EPERM;
+        }
+        return mnt->ops->unlink(mnt, rel);
+    }
+
     char leaf[NAME_MAX];
-    struct inode *parent = resolve_parent(cwd, path, leaf);
+    struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
         return -ENOENT;
     }
@@ -670,8 +1200,10 @@ int fs_unlink(struct inode *cwd, const char *path) {
                 return -ENOTEMPTY;
             }
             *pp = in->next_sibling;
-            free_inode_pages(in);
-            memset(in, 0, sizeof(*in));
+            in->unlinked = true;
+            in->parent = NULL;
+            in->next_sibling = NULL;
+            fs_inode_put(in);
             return 0;
         }
         pp = &in->next_sibling;

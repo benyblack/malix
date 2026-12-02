@@ -77,26 +77,34 @@ static const char *path_basename(const char *path) {
 
 int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     struct inode *in = fs_resolve(p->cwd, path);
-    if (!in || in->type != FT_FILE) {
+    if (!in) {
+        return -ENOENT;
+    }
+    if (in->type != FT_FILE) {
+        fs_inode_put(in);
         return -ENOENT;
     }
 
     struct elf64_ehdr eh;
     if (fs_read_inode(in, 0, &eh, sizeof(eh)) != (ssize_t)sizeof(eh)) {
+        fs_inode_put(in);
         return -ENOEXEC;
     }
     if (eh.e_ident[0] != ELF_MAGIC0 || eh.e_ident[1] != ELF_MAGIC1 ||
         eh.e_ident[2] != ELF_MAGIC2 || eh.e_ident[3] != ELF_MAGIC3 ||
         eh.e_ident[4] != ELFCLASS64 || eh.e_ident[5] != ELFDATA2LSB ||
         eh.e_type != ET_EXEC || eh.e_machine != EM_AARCH64) {
+        fs_inode_put(in);
         return -ENOEXEC;
     }
     if (eh.e_entry < USER_VA_MIN || eh.e_entry >= USER_VA_LIMIT || eh.e_phnum > 16) {
+        fs_inode_put(in);
         return -ENOEXEC;
     }
 
     uint64_t *new_pt = mmu_create_user_pt();
     if (!new_pt) {
+        fs_inode_put(in);
         return -ENOMEM;
     }
 
@@ -106,6 +114,7 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         struct elf64_phdr ph;
         uint32_t phoff = (uint32_t)(eh.e_phoff + (uint64_t)i * eh.e_phentsize);
         if (fs_read_inode(in, phoff, &ph, sizeof(ph)) != (ssize_t)sizeof(ph)) {
+            fs_inode_put(in);
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
         }
@@ -116,6 +125,7 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             ph.p_vaddr + ph.p_memsz < ph.p_vaddr ||
             ph.p_vaddr + ph.p_memsz > USER_STACK_GUARD ||
             ph.p_filesz > ph.p_memsz) {
+            fs_inode_put(in);
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
         }
@@ -137,11 +147,13 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             if (!existing) {
                 void *pg = palloc_zero();
                 if (!pg) {
+                    fs_inode_put(in);
                     mmu_destroy_user_pt(new_pt);
                     return -ENOMEM;
                 }
                 if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), mflags) < 0) {
                     pfree(pg);
+                    fs_inode_put(in);
                     mmu_destroy_user_pt(new_pt);
                     return -ENOMEM;
                 }
@@ -162,12 +174,15 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             }
             if (fs_read_inode(in, (uint32_t)(ph.p_offset + copied),
                               (void *)PHYS_TO_VIRT(pa), chunk) != (ssize_t)chunk) {
+                fs_inode_put(in);
                 mmu_destroy_user_pt(new_pt);
                 return -EIO;
             }
             copied += chunk;
         }
     }
+
+    fs_inode_put(in);
 
     /* Map user stack (leaving USER_STACK_GUARD immediately below unmapped) */
     for (uint64_t va = USER_STACK_BASE; va < USER_STACK_TOP; va += PAGE_SIZE) {

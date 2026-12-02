@@ -4,22 +4,63 @@
 #include <malix/syscall.h>
 #include <malix/types.h>
 
-#define MAX_INODES       128
 #define MAX_FILES        128
 #define MAX_PIPES        16
-#define MAX_FILE_PAGES   32   /* Up to 128 KiB per regular file */
+#define MAX_MOUNTS       16
 #define PIPE_BUF_SIZE    1024
 
+struct inode;
+struct vfs_mount;
+
+typedef ssize_t (*dev_read_fn)(void *priv, uint32_t off, void *dst, size_t len);
+typedef ssize_t (*dev_write_fn)(void *priv, uint32_t off, const void *src, size_t len);
+typedef int     (*dev_ioctl_fn)(void *priv, uint32_t req, uint64_t arg);
+
+struct vfs_dev {
+    dev_read_fn  read;
+    dev_write_fn write;
+    dev_ioctl_fn ioctl;
+    void        *priv;
+};
+
+struct vfs_ops {
+    const char *name;
+    int     (*lookup)(struct vfs_mount *mnt, const char *relpath, struct inode **out);
+    int     (*create)(struct vfs_mount *mnt, const char *relpath, uint32_t type, struct inode **out);
+    int     (*unlink)(struct vfs_mount *mnt, const char *relpath);
+    ssize_t (*read)(struct inode *in, uint32_t off, void *dst, size_t len);
+    ssize_t (*write)(struct inode *in, uint32_t off, const void *src, size_t len);
+    int     (*truncate)(struct inode *in, uint32_t size);
+    int     (*readdir)(struct inode *dir, uint32_t index, struct malix_dirent *de);
+    int     (*stat)(struct inode *in, struct malix_stat *st);
+    void    (*release)(struct inode *in); /* optional cleanup for transient/ephemeral inodes */
+};
+
+struct vfs_mount {
+    char                  mountpoint[PATH_MAX]; /* e.g. "/proc", "/disk" */
+    const struct vfs_ops *ops;
+    void                 *fs_data;
+    bool                  active;
+};
+
 struct inode {
-    uint32_t      ino;
-    uint32_t      type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV */
-    uint32_t      size;
-    char          name[NAME_MAX];
-    struct inode *parent;
-    struct inode *first_child;
-    struct inode *next_sibling;
-    void         *pages[MAX_FILE_PAGES];
-    uint32_t      num_pages;
+    uint32_t          ino;
+    uint32_t          type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV */
+    uint32_t          size;
+    uint32_t          refcnt;
+    bool              unlinked;
+    bool              ephemeral;
+    char              name[NAME_MAX];
+    struct inode     *parent;
+    struct inode     *first_child;
+    struct inode     *next_sibling;
+    void            **pages;      /* Dynamically grown array of 4 KiB page pointers */
+    uint32_t          num_pages;
+    uint32_t          cap_pages;
+    struct vfs_mount *mount;      /* Non-NULL for mounted filesystem inodes */
+    char             *relpath;    /* Relative path within mount */
+    void             *fs_priv;    /* Filesystem-private state */
+    struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
 };
 
 struct pipe {
@@ -42,7 +83,13 @@ struct file {
 };
 
 void          fs_init(const void *initrd_start, size_t initrd_size);
+int           vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data);
+int           vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_fn,
+                               dev_ioctl_fn ioctl_fn, void *priv);
+
 struct inode *fs_root(void);
+struct inode *fs_inode_get(struct inode *in);
+void          fs_inode_put(struct inode *in);
 struct inode *fs_resolve(struct inode *cwd, const char *path);
 int           fs_get_path(struct inode *dir, char *buf, size_t size);
 
@@ -52,6 +99,7 @@ struct file  *fs_file_dup(struct file *f);
 void          fs_close(struct file *f);
 ssize_t       fs_read(struct file *f, void *buf, size_t count);
 ssize_t       fs_write(struct file *f, const void *buf, size_t count);
+int           fs_ioctl(struct file *f, uint32_t req, uint64_t arg);
 
 int           fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st);
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);

@@ -157,8 +157,61 @@ def main() -> int:
         sess.run_cmd("uname -a", ["Malix malix 0.1.0"])
         print("[pass] uname")
 
-        sess.run_cmd("ls /bin", ["init", "sh", "ls", "cat", "ps", "poweroff", "reboot"])
+        sess.run_cmd("ls /bin", ["init", "sh", "ls", "cat", "ps", "poweroff", "reboot", "kill", "sleep", "vi"])
         print("[pass] ls /bin")
+
+        # Verify /proc pseudo-filesystem
+        sess.run_cmd("cat /proc/version", ["Malix version 0.1.0 (aarch64)"])
+        proc_uptime = sess.run_cmd("cat /proc/uptime", ["."])
+        assert re.search(r"\d+\.\d{3} \d+", proc_uptime), f"Bad /proc/uptime:\n{proc_uptime}"
+        sess.run_cmd("cat /proc/meminfo", ["MemTotal:", "MemFree:", "PageSize: 4096 B"])
+        sess.run_cmd("ls /proc", ["uptime", "meminfo", "version", "1/"])
+        sess.run_cmd("cat /proc/1/status", ["Name:\tinit", "Pid:\t1", "PPid:\t0", "State:", "Ticks:"])
+        sess.run_cmd("cat /proc/1/cmdline", ["init"])
+        sess.run_cmd("cd /proc/1", [], prompt="malix:/proc/1# ")
+        sess.run_cmd("pwd", ["/proc/1"], prompt="malix:/proc/1# ")
+        sess.run_cmd("cat status", ["Pid:\t1"], prompt="malix:/proc/1# ")
+        sess.run_cmd("cd /", [], prompt="malix:/# ")
+        print("[pass] /proc pseudo-filesystem (version, uptime, meminfo, ls, /proc/1/status, cd /proc/1)")
+
+        # Verify /dev/null and /dev/zero device nodes
+        sess.run_cmd("ls /dev", ["console", "null", "zero"])
+        devnull_out = sess.run_cmd("cat /dev/null", [])
+        # Output should only contain echoed command and prompt, no extra data lines
+        devnull_lines = [ln.strip() for ln in devnull_out.splitlines() if ln.strip()]
+        assert len(devnull_lines) == 2 and devnull_lines[0] == "cat /dev/null", (
+            f"Expected empty output from cat /dev/null, got:\n{devnull_out}"
+        )
+        sess.run_cmd("echo test > /dev/null && echo ok_devnull", ["ok_devnull"])
+        print("[pass] /dev/null and /dev/zero devices")
+
+        # Verify sleep and kill -9 on background sleep
+        sess.run_cmd("sleep -m 50 && echo slept_ok", ["slept_ok"])
+        bg_out = sess.run_cmd("sleep 10 &", ["["])
+        m_pid = re.search(r"\[(\d+)\]", bg_out)
+        assert m_pid, f"Could not parse background PID from:\n{bg_out}"
+        bg_pid = m_pid.group(1)
+        sess.run_cmd(f"kill -9 {bg_pid}", [])
+        time.sleep(0.1)
+        sess.run_cmd("echo reaped_killed", ["reaped_killed"])
+        print(f"[pass] sleep -m 50 and kill -9 on background sleep (pid {bg_pid})")
+
+        # Verify interactive vi editing via TTY input (insert + ESC + :wq)
+        sess.send("vi /tmp/vi_test.txt")
+        sess.read_until("/tmp/vi_test.txt", timeout=5.0)
+        for b in b"ihello from vi\x1b:wq\n":
+            os.write(sess.master_fd, bytes([b]))
+            time.sleep(0.002)
+        sess.read_until("malix:/# ", timeout=5.0)
+        sess.run_cmd("cat /tmp/vi_test.txt", ["hello from vi"])
+        # Verify vi -c scripting (append second line, delete first line with dd, save)
+        sess.run_cmd("vi -c 'osecond line\\e:wq\\n' /tmp/vi_test.txt", [])
+        sess.run_cmd("cat /tmp/vi_test.txt", ["hello from vi", "second line"])
+        sess.run_cmd("vi -c 'dd:wq\\n' /tmp/vi_test.txt", [])
+        vi_after_dd = sess.run_cmd("cat /tmp/vi_test.txt", ["second line"])
+        assert "hello from vi" not in vi_after_dd, f"dd failed to delete line:\n{vi_after_dd}"
+        sess.run_cmd("rm /tmp/vi_test.txt", [])
+        print("[pass] vi (interactive TTY i/ESC/:wq, -c scripting, dd, save & rm)")
 
         sess.run_cmd(
             "mkdir /tmp/test && echo hello malix > /tmp/test/msg.txt && cat /tmp/test/msg.txt",
