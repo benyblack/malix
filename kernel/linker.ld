@@ -37,6 +37,10 @@ SECTIONS
         . += 16384;
         __boot_stack_top = .;
         . = ALIGN(4096);
+        __sec_stacks = .;
+        . += 4 * 16384;
+        __sec_stacks_end = .;
+        . = ALIGN(4096);
     }
 
     __kernel_end = .;

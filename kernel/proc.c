@@ -4,50 +4,68 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "mmu.h"
+#include "smp.h"
+#include "spinlock.h"
 #include "syscall.h"
 #include "timer.h"
 
-static struct proc procs[NPROC];
-static uint8_t     kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(4096)));
+/* Internal process state for a slot being initialized in fork/spawn */
+#define PSTATE_EMBRYO 5U
 
-static struct context sched_ctx;
-static struct proc   *current_proc;
-static pid_t          next_pid = 1;
-static int            rr_cursor = 0;
-static pid_t          console_fg_pid = 0;
+static struct spinlock proc_lock = SPINLOCK_INIT;
+static struct proc     procs[NPROC];
+static uint8_t         kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(4096)));
+
+static pid_t           next_pid = 1;
+static int             rr_cursor = 0;
+static pid_t           console_fg_pid = 0;
 
 void proc_init(void) {
+    spin_init(&proc_lock);
     memset(procs, 0, sizeof(procs));
-    current_proc = NULL;
     next_pid = 1;
     rr_cursor = 0;
     console_fg_pid = 0;
 }
 
+void forkret_c(void) {
+    /* Scheduler held proc_lock across swtch() into this new process */
+    spin_unlock(&proc_lock);
+}
+
 void proc_set_fg_pid(pid_t pid) {
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
     console_fg_pid = pid;
+    spin_unlock_irqrestore(&proc_lock, daif);
 }
 
 pid_t proc_get_fg_pid(void) {
-    return console_fg_pid;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    pid_t pid = console_fg_pid;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return pid;
 }
 
 static struct proc *alloc_proc(void) {
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state == PSTATE_UNUSED) {
             struct proc *p = &procs[i];
             memset(p, 0, sizeof(*p));
+            p->state = PSTATE_EMBRYO;
             p->pid = next_pid++;
             p->kstack_top = (uintptr_t)&kstacks[i][KSTACK_SIZE];
             p->tf = (struct trap_frame *)(p->kstack_top - sizeof(struct trap_frame));
+            spin_unlock_irqrestore(&proc_lock, daif);
             return p;
         }
     }
+    spin_unlock_irqrestore(&proc_lock, daif);
     return NULL;
 }
 
 struct proc *proc_current(void) {
-    return current_proc;
+    return smp_cpu()->current;
 }
 
 int proc_alloc_fd(struct proc *p, struct file *f) {
@@ -82,34 +100,49 @@ void proc_spawn_init(const char *path) {
 
     memset(&p->ctx, 0, sizeof(p->ctx));
     p->ctx.sp  = (uint64_t)p->tf;
-    p->ctx.x30 = (uint64_t)trapret;
-    p->state   = PSTATE_RUNNABLE;
+    p->ctx.x30 = (uint64_t)forkret_tramp;
+
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    p->state = PSTATE_RUNNABLE;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    smp_wakeup_others();
 }
 
 void proc_scheduler(void) {
+    struct cpu *c = smp_cpu();
+    irq_disable();
+
     for (;;) {
-        bool ran = false;
+        struct proc *chosen = NULL;
+
+        spin_lock(&proc_lock);
         for (int i = 0; i < NPROC; i++) {
             int idx = (rr_cursor + i) % NPROC;
-            struct proc *p = &procs[idx];
-            if (p->state != PSTATE_RUNNABLE) {
-                continue;
+            if (procs[idx].state == PSTATE_RUNNABLE) {
+                rr_cursor = (idx + 1) % NPROC;
+                chosen = &procs[idx];
+                chosen->state = PSTATE_RUNNING;
+                chosen->cpu_id = c->id;
+                c->current = chosen;
+                break;
             }
-            rr_cursor = (idx + 1) % NPROC;
-            current_proc = p;
-            p->state = PSTATE_RUNNING;
-            mmu_switch(p->pagetable);
-            fp_restore(&p->fp);
-
-            swtch(&sched_ctx, &p->ctx);
-
-            fp_save(&p->fp);
-            current_proc = NULL;
-            mmu_switch(mmu_kernel_pt());
-            ran = true;
         }
-        if (!ran) {
-            /* No runnable process: wait for timer or UART interrupt */
+
+        if (chosen) {
+            mmu_switch(chosen->pagetable);
+            fp_restore(&chosen->fp);
+
+            /* Keep proc_lock held across swtch(); resumed process releases it */
+            swtch(&c->sched_ctx, &chosen->ctx);
+
+            /* Returned from process with proc_lock held */
+            fp_save(&chosen->fp);
+            c->current = NULL;
+            mmu_switch(mmu_kernel_pt());
+            spin_unlock(&proc_lock);
+        } else {
+            spin_unlock(&proc_lock);
+            /* No runnable process: wait for timer, UART, or SGI interrupt */
             irq_enable();
             cpu_wfi();
             irq_disable();
@@ -118,52 +151,102 @@ void proc_scheduler(void) {
 }
 
 void proc_yield(void) {
-    struct proc *p = current_proc;
+    struct proc *p = proc_current();
     if (!p) {
         return;
     }
+    spin_lock(&proc_lock);
     p->state = PSTATE_RUNNABLE;
-    swtch(&p->ctx, &sched_ctx);
+    swtch(&p->ctx, &smp_cpu()->sched_ctx);
+    spin_unlock(&proc_lock);
+}
+
+void proc_sleep_unlock(void *chan, struct spinlock *lk) {
+    struct proc *p = proc_current();
+    if (!p) {
+        return;
+    }
+    if (lk != &proc_lock) {
+        spin_lock(&proc_lock);
+        if (lk) {
+            spin_unlock(lk);
+        }
+    }
+
+    p->sleep_chan = chan;
+    p->state = PSTATE_SLEEPING;
+    swtch(&p->ctx, &smp_cpu()->sched_ctx);
+    p->sleep_chan = NULL;
+
+    if (lk != &proc_lock) {
+        spin_unlock(&proc_lock);
+        if (lk) {
+            spin_lock(lk);
+        }
+    }
 }
 
 void proc_sleep(void *chan) {
-    struct proc *p = current_proc;
-    if (!p) {
-        return;
-    }
-    p->sleep_chan = chan;
-    p->state = PSTATE_SLEEPING;
-    swtch(&p->ctx, &sched_ctx);
+    proc_sleep_unlock(chan, NULL);
 }
 
 void proc_sleep_ticks(uint64_t ticks) {
-    struct proc *p = current_proc;
-    if (!p || ticks == 0 || p->sig_pending != 0) {
+    struct proc *p = proc_current();
+    if (!p || ticks == 0) {
+        return;
+    }
+    spin_lock(&proc_lock);
+    if (p->sig_pending != 0) {
+        spin_unlock(&proc_lock);
         return;
     }
     p->wake_tick = timer_ticks() + ticks;
     p->sleep_chan = NULL;
     p->state = PSTATE_SLEEPING;
-    swtch(&p->ctx, &sched_ctx);
+    swtch(&p->ctx, &smp_cpu()->sched_ctx);
+    p->wake_tick = 0;
+    spin_unlock(&proc_lock);
+}
+
+static bool proc_wakeup_locked(void *chan) {
+    if (!chan) {
+        return false;
+    }
+    bool woke = false;
+    for (int i = 0; i < NPROC; i++) {
+        if (procs[i].state == PSTATE_SLEEPING && procs[i].sleep_chan == chan) {
+            procs[i].sleep_chan = NULL;
+            procs[i].state = PSTATE_RUNNABLE;
+            woke = true;
+        }
+    }
+    return woke;
 }
 
 void proc_wakeup(void *chan) {
     if (!chan) {
         return;
     }
-    for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state == PSTATE_SLEEPING && procs[i].sleep_chan == chan) {
-            procs[i].sleep_chan = NULL;
-            procs[i].state = PSTATE_RUNNABLE;
-        }
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    bool woke = proc_wakeup_locked(chan);
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
     }
 }
 
 void proc_tick(void) {
-    uint64_t now = timer_ticks();
-    if (current_proc) {
-        current_proc->ticks++;
+    struct proc *cur = proc_current();
+    if (cur) {
+        cur->ticks++;
     }
+    if (smp_cpu_id() != 0) {
+        return;
+    }
+
+    uint64_t now = timer_ticks();
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state == PSTATE_SLEEPING &&
             procs[i].wake_tick != 0 &&
@@ -171,12 +254,17 @@ void proc_tick(void) {
             procs[i].wake_tick = 0;
             procs[i].sleep_chan = NULL;
             procs[i].state = PSTATE_RUNNABLE;
+            woke = true;
         }
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
     }
 }
 
 pid_t proc_fork(struct trap_frame *tf) {
-    struct proc *parent = current_proc;
+    struct proc *parent = proc_current();
     struct proc *child = alloc_proc();
     if (!child) {
         return -EAGAIN;
@@ -184,13 +272,17 @@ pid_t proc_fork(struct trap_frame *tf) {
 
     uint64_t *pt = mmu_create_user_pt();
     if (!pt) {
+        uint64_t daif = spin_lock_irqsave(&proc_lock);
         child->state = PSTATE_UNUSED;
+        spin_unlock_irqrestore(&proc_lock, daif);
         return -ENOMEM;
     }
     int rc = mmu_copy_user_space(pt, parent->pagetable);
     if (rc < 0) {
         mmu_destroy_user_pt(pt);
+        uint64_t daif = spin_lock_irqsave(&proc_lock);
         child->state = PSTATE_UNUSED;
+        spin_unlock_irqrestore(&proc_lock, daif);
         return rc;
     }
 
@@ -222,18 +314,24 @@ pid_t proc_fork(struct trap_frame *tf) {
 
     memset(&child->ctx, 0, sizeof(child->ctx));
     child->ctx.sp  = (uint64_t)child->tf;
-    child->ctx.x30 = (uint64_t)trapret;
-    child->state   = PSTATE_RUNNABLE;
+    child->ctx.x30 = (uint64_t)forkret_tramp;
 
-    return child->pid;
+    pid_t cpid = child->pid;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    child->state = PSTATE_RUNNABLE;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    smp_wakeup_others();
+
+    return cpid;
 }
 
 void proc_exit(int code) {
-    struct proc *p = current_proc;
+    struct proc *p = proc_current();
     if (!p || p->pid == 1) {
         kpanic("init process exited (code=%d)", code);
     }
 
+    /* Release open files and cwd before acquiring proc_lock */
     for (int fd = 0; fd < NOFILE; fd++) {
         if (p->ofile[fd]) {
             fs_close(p->ofile[fd]);
@@ -245,25 +343,30 @@ void proc_exit(int code) {
         p->cwd = NULL;
     }
 
+    spin_lock(&proc_lock);
+
     /* Reparent any children to PID 1 (init) */
     struct proc *initp = NULL;
     for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].pid == 1) {
+        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
+            procs[i].pid == 1) {
             initp = &procs[i];
             break;
         }
     }
     bool notify_init = false;
     for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].ppid == p->pid) {
+        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
+            procs[i].ppid == p->pid) {
             procs[i].ppid = 1;
             if (procs[i].state == PSTATE_ZOMBIE) {
                 notify_init = true;
             }
         }
     }
+    bool woke = false;
     if (notify_init && initp) {
-        proc_wakeup(initp);
+        woke |= proc_wakeup_locked(initp);
     }
 
     if (console_fg_pid == p->pid) {
@@ -272,12 +375,13 @@ void proc_exit(int code) {
 
     /* Wake parent waiting in waitpid and notify via SIGCHLD */
     for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].pid == p->ppid) {
+        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
+            procs[i].pid == p->ppid) {
             if (procs[i].sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL &&
                 procs[i].sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_IGN) {
                 procs[i].sig_pending |= (1U << SIGCHLD);
             }
-            proc_wakeup(&procs[i]);
+            woke |= proc_wakeup_locked(&procs[i]);
             break;
         }
     }
@@ -285,19 +389,25 @@ void proc_exit(int code) {
     p->exit_code = code;
     p->state = PSTATE_ZOMBIE;
 
-    mmu_switch(mmu_kernel_pt());
-    swtch(&p->ctx, &sched_ctx);
+    if (woke) {
+        smp_wakeup_others();
+    }
+
+    /* Keep proc_lock held across swtch(); scheduler switches TTBR0 and unlocks */
+    swtch(&p->ctx, &smp_cpu()->sched_ctx);
 
     kpanic("proc_exit: zombie resumed");
 }
 
 pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
-    struct proc *cur = current_proc;
+    struct proc *cur = proc_current();
+    spin_lock(&proc_lock);
     for (;;) {
         bool has_child = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *c = &procs[i];
-            if (c->state == PSTATE_UNUSED || c->ppid != cur->pid) {
+            if (c->state == PSTATE_UNUSED || c->state == PSTATE_EMBRYO ||
+                c->ppid != cur->pid) {
                 continue;
             }
             if (pid > 0 && c->pid != pid) {
@@ -307,8 +417,11 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
             if (c->state == PSTATE_ZOMBIE) {
                 pid_t cpid = c->pid;
                 int code = c->exit_code;
-                mmu_destroy_user_pt(c->pagetable);
+                uint64_t *pt = c->pagetable;
                 memset(c, 0, sizeof(*c));
+                spin_unlock(&proc_lock);
+
+                mmu_destroy_user_pt(pt);
                 if (status_out) {
                     *status_out = code;
                 }
@@ -316,15 +429,18 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
             }
         }
         if (!has_child) {
+            spin_unlock(&proc_lock);
             return -ECHILD;
         }
         if (options & WNOHANG) {
+            spin_unlock(&proc_lock);
             return 0;
         }
         if (cur->sig_pending != 0) {
+            spin_unlock(&proc_lock);
             return -EINTR;
         }
-        proc_sleep(cur);
+        proc_sleep_unlock(cur, &proc_lock);
     }
 }
 
@@ -332,15 +448,19 @@ int proc_kill(pid_t pid, int sig) {
     if (sig <= 0 || sig >= NSIG) {
         return -EINVAL;
     }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
         struct proc *p = &procs[i];
-        if (p->state == PSTATE_UNUSED || p->pid != pid) {
+        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO || p->pid != pid) {
             continue;
         }
         if (p->pid == 1 && sig == SIGKILL) {
+            spin_unlock_irqrestore(&proc_lock, daif);
             return -EPERM;
         }
         if (p->state == PSTATE_ZOMBIE) {
+            spin_unlock_irqrestore(&proc_lock, daif);
             return 0;
         }
         p->sig_pending |= (1U << (uint32_t)sig);
@@ -348,30 +468,53 @@ int proc_kill(pid_t pid, int sig) {
             p->sleep_chan = NULL;
             p->wake_tick = 0;
             p->state = PSTATE_RUNNABLE;
+            woke = true;
+        }
+        spin_unlock_irqrestore(&proc_lock, daif);
+        if (woke) {
+            smp_wakeup_others();
         }
         return 0;
     }
+    spin_unlock_irqrestore(&proc_lock, daif);
     return -ESRCH;
 }
 
 void proc_check_signals(struct trap_frame *tf) {
-    struct proc *p = current_proc;
-    if (!p || p->sig_pending == 0) {
+    struct proc *p = proc_current();
+    if (!p) {
         return;
     }
 
-    /* Always deliver SIGKILL first if pending */
-    if (p->sig_pending & (1U << SIGKILL)) {
-        p->sig_pending &= ~(1U << SIGKILL);
-        proc_exit(128 + SIGKILL);
-    }
-
-    for (int sig = 1; sig < NSIG; sig++) {
-        uint32_t bit = 1U << (uint32_t)sig;
-        if (!(p->sig_pending & bit)) {
-            continue;
+    for (;;) {
+        uint64_t daif = spin_lock_irqsave(&proc_lock);
+        uint32_t pending = p->sig_pending;
+        if (pending == 0) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return;
         }
-        p->sig_pending &= ~bit;
+
+        /* Always deliver SIGKILL first if pending */
+        if (pending & (1U << SIGKILL)) {
+            p->sig_pending &= ~(1U << SIGKILL);
+            spin_unlock_irqrestore(&proc_lock, daif);
+            proc_exit(128 + SIGKILL);
+        }
+
+        int sig = 0;
+        for (int s = 1; s < NSIG; s++) {
+            uint32_t bit = 1U << (uint32_t)s;
+            if (p->sig_pending & bit) {
+                p->sig_pending &= ~bit;
+                sig = s;
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&proc_lock, daif);
+
+        if (sig == 0) {
+            return;
+        }
 
         uint64_t handler = p->sig_handlers[sig];
         if (handler == (uint64_t)(uintptr_t)SIG_IGN) {
@@ -400,7 +543,7 @@ void proc_check_signals(struct trap_frame *tf) {
 }
 
 int proc_sigreturn(struct trap_frame *tf) {
-    struct proc *p = current_proc;
+    struct proc *p = proc_current();
     struct trap_frame saved;
     if (copy_from_user(p, &saved, tf->sp_el0, sizeof(saved)) < 0) {
         proc_exit(128 + SIGSEGV);
@@ -413,17 +556,20 @@ int proc_sigreturn(struct trap_frame *tf) {
 
 int proc_list(struct malix_procinfo *out, int max_count) {
     int count = 0;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC && count < max_count; i++) {
-        if (procs[i].state == PSTATE_UNUSED) {
+        if (procs[i].state == PSTATE_UNUSED || procs[i].state == PSTATE_EMBRYO) {
             continue;
         }
-        out[count].pid   = procs[i].pid;
-        out[count].ppid  = procs[i].ppid;
-        out[count].state = procs[i].state;
-        out[count].ticks = procs[i].ticks;
+        out[count].pid    = procs[i].pid;
+        out[count].ppid   = procs[i].ppid;
+        out[count].state  = procs[i].state;
+        out[count].cpu_id = procs[i].cpu_id;
+        out[count].ticks  = procs[i].ticks;
         strncpy(out[count].name, procs[i].name, PROC_NAME_MAX - 1);
         out[count].name[PROC_NAME_MAX - 1] = '\0';
         count++;
     }
+    spin_unlock_irqrestore(&proc_lock, daif);
     return count;
 }

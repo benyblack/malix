@@ -91,6 +91,8 @@ void trap_irq_handler(struct trap_frame *tf, uint64_t from_el0) {
         }
     } else if (irq == IRQ_UART0) {
         uart_handle_irq();
+    } else if (irq == IRQ_SGI_WAKEUP) {
+        /* Inter-processor wakeup interrupt */
     } else {
         virtio_handle_irq(irq);
     }

@@ -1,5 +1,6 @@
 .section .text.boot
 .global _start
+.global _secondary_entry
 
 _start:
     /* Save DTB physical pointer passed by QEMU in x0 */
@@ -157,6 +158,94 @@ _start:
 
 .Lhalt:
     wfe
+    b .Lhalt
+
+/* Secondary CPU entry point invoked by PSCI CPU_ON with cpu_id in x0 */
+_secondary_entry:
+    /* Save cpu_id (context_id) in callee-saved x19 */
+    mov x19, x0
+
+    /* Drop from EL2 to EL1 if started in EL2 */
+    mrs x1, CurrentEL
+    lsr x1, x1, #2
+    and x1, x1, #3
+    cmp x1, #2
+    b.ne .Lsec_el1_entry
+
+    mov x1, #(1 << 31)
+    msr hcr_el2, x1
+
+    mov x1, #0x33FF
+    msr cptr_el2, x1
+
+    mov x1, #3
+    msr cnthctl_el2, x1
+    msr cntvoff_el2, xzr
+
+    msr sctlr_el1, xzr
+
+    mov x1, #0x3C5
+    msr spsr_el2, x1
+    adr x1, .Lsec_el1_entry
+    msr elr_el2, x1
+    eret
+
+.Lsec_el1_entry:
+    msr daifset, #0xF
+    msr spsel, #1
+
+    /* Enable FP/SIMD for EL1 and EL0 */
+    mrs x1, cpacr_el1
+    orr x1, x1, #(3 << 20)
+    msr cpacr_el1, x1
+    isb
+
+    /* Reuse early_ttbr0_l1 and early_ttbr1_l1 already initialized by CPU 0 */
+    adrp x0, early_ttbr0_l1
+    add  x0, x0, :lo12:early_ttbr0_l1
+    adrp x1, early_ttbr1_l1
+    add  x1, x1, :lo12:early_ttbr1_l1
+
+    ldr x2, =0x000000000000FF00
+    msr mair_el1, x2
+
+    ldr x2, =0x00000002B5193519
+    msr tcr_el1, x2
+
+    msr ttbr0_el1, x0
+    msr ttbr1_el1, x1
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+
+    mrs x2, sctlr_el1
+    orr x2, x2, #(1 << 0)
+    orr x2, x2, #(1 << 2)
+    orr x2, x2, #(1 << 12)
+    bic x2, x2, #(1 << 1)
+    msr sctlr_el1, x2
+    isb
+
+    ldr x2, =.Lsec_high_entry
+    br  x2
+
+.Lsec_high_entry:
+    /* Load per-CPU boot/scheduler stack: __sec_stacks + (cpu_id + 1) * 16384 */
+    ldr x1, =__sec_stacks
+    add x2, x19, #1
+    lsl x2, x2, #14
+    add x1, x1, x2
+    mov sp, x1
+
+    /* Install high-half exception vector table */
+    ldr x1, =exception_vectors
+    msr vbar_el1, x1
+    isb
+
+    /* Enter C secondary CPU initialization with cpu_id in x0 */
+    mov x0, x19
+    bl smp_secondary_main
     b .Lhalt
 
 .ltorg

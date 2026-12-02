@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "gic.h"
 #include "proc.h"
+#include "smp.h"
 
 static uint64_t tick_interval;
 static volatile uint64_t g_ticks;
@@ -20,6 +21,13 @@ static inline void write_cntp_ctl(uint64_t v) {
     __asm__ volatile("msr cntp_ctl_el0, %0" :: "r"(v));
 }
 
+void timer_init_cpu(void) {
+    write_cntp_tval(tick_interval);
+    /* Enable EL1 physical timer, unmasked */
+    write_cntp_ctl(1UL);
+    gic_enable_irq(IRQ_TIMER_PHYS);
+}
+
 void timer_init(void) {
     uint64_t freq = read_cntfrq();
     if (freq == 0) {
@@ -28,14 +36,15 @@ void timer_init(void) {
     tick_interval = freq / TIMER_HZ;
     g_ticks = 0;
 
-    write_cntp_tval(tick_interval);
-    /* Enable EL1 physical timer, unmasked */
-    write_cntp_ctl(1UL);
-    gic_enable_irq(IRQ_TIMER_PHYS);
+    timer_init_cpu();
 }
 
 void timer_handle_irq(void) {
-    g_ticks++;
+    struct cpu *c = smp_cpu();
+    c->ticks++;
+    if (c->id == 0) {
+        g_ticks++;
+    }
     write_cntp_tval(tick_interval);
     proc_tick();
 }

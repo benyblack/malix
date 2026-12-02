@@ -1,6 +1,7 @@
 .arch armv8-a+fp+simd
 .section .text
 .global swtch
+.global forkret_tramp
 .global fp_save
 .global fp_restore
 .global sigtramp_code
@@ -27,6 +28,12 @@ swtch:
     mov sp, x2
 
     ret
+
+/* First-entry trampoline for newly spawned/forked processes:
+ * releases proc_lock held across swtch(), then returns to EL0 via trapret. */
+forkret_tramp:
+    bl forkret_c
+    b trapret
 
 /* void fp_save(struct fp_state *st) */
 fp_save:

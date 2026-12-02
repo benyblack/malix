@@ -3,6 +3,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
+#include "spinlock.h"
 
 #define SLAB_MAGIC   0x534C4142U /* "SLAB" */
 #define LARGE_MAGIC  0x4C415247U /* "LARG" */
@@ -37,9 +38,11 @@ struct large_hdr {
 _Static_assert(sizeof(struct slab_page) == 64, "slab_page must be 64 bytes");
 _Static_assert(sizeof(struct large_hdr) == 32, "large_hdr must be 32 bytes");
 
+static struct spinlock   kmalloc_lock = SPINLOCK_INIT;
 static struct slab_page *slabs[SLAB_CLASSES];
 
 void kmalloc_init(void) {
+    spin_init(&kmalloc_lock);
     memset(slabs, 0, sizeof(slabs));
 }
 
@@ -102,7 +105,7 @@ void *kmalloc(size_t size) {
         return NULL;
     }
 
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&kmalloc_lock);
     int cls = size_to_class(size);
     if (cls >= 0) {
         struct slab_page *sp = slabs[cls];
@@ -112,20 +115,20 @@ void *kmalloc(size_t size) {
         if (!sp) {
             sp = slab_create(cls);
             if (!sp) {
-                irq_restore(daif);
+                spin_unlock_irqrestore(&kmalloc_lock, daif);
                 return NULL;
             }
         }
         struct slab_obj *obj = sp->free_list;
         sp->free_list = obj->next;
         sp->in_use++;
-        irq_restore(daif);
+        spin_unlock_irqrestore(&kmalloc_lock, daif);
         return (void *)obj;
     }
 
     /* Large page-backed allocation */
     if (size > ((size_t)-1) - sizeof(struct large_hdr) - PAGE_SIZE) {
-        irq_restore(daif);
+        spin_unlock_irqrestore(&kmalloc_lock, daif);
         return NULL;
     }
     size_t total  = ALIGN_UP(size + sizeof(struct large_hdr), PAGE_SIZE);
@@ -133,7 +136,7 @@ void *kmalloc(size_t size) {
 
     void *base = palloc_contiguous(npages);
     if (!base) {
-        irq_restore(daif);
+        spin_unlock_irqrestore(&kmalloc_lock, daif);
         return NULL;
     }
 
@@ -144,7 +147,7 @@ void *kmalloc(size_t size) {
     hdr->_pad[0] = 0;
     hdr->_pad[1] = 0;
 
-    irq_restore(daif);
+    spin_unlock_irqrestore(&kmalloc_lock, daif);
     return (void *)((uint8_t *)base + sizeof(struct large_hdr));
 }
 
@@ -161,7 +164,7 @@ void kfree(void *ptr) {
         return;
     }
 
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&kmalloc_lock);
     uintptr_t addr = (uintptr_t)ptr;
     uintptr_t page_base = ALIGN_DOWN(addr, PAGE_SIZE);
     uint32_t magic = *(uint32_t *)page_base;
@@ -169,12 +172,14 @@ void kfree(void *ptr) {
     if (magic == SLAB_MAGIC) {
         struct slab_page *sp = (struct slab_page *)page_base;
         if (sp->cls >= SLAB_CLASSES || sp->in_use == 0) {
+            spin_unlock_irqrestore(&kmalloc_lock, daif);
             kpanic("kfree: corrupted slab at 0x%lx", page_base);
         }
         size_t obj_sz = slab_sizes[sp->cls];
         uintptr_t start = page_base + sizeof(struct slab_page);
         if (addr < start || ((addr - start) % obj_sz) != 0 ||
             (addr - start) / obj_sz >= sp->capacity) {
+            spin_unlock_irqrestore(&kmalloc_lock, daif);
             kpanic("kfree: misaligned slab pointer 0x%lx", addr);
         }
         struct slab_obj *obj = (struct slab_obj *)ptr;
@@ -184,13 +189,14 @@ void kfree(void *ptr) {
         if (sp->in_use == 0) {
             slab_destroy(sp);
         }
-        irq_restore(daif);
+        spin_unlock_irqrestore(&kmalloc_lock, daif);
         return;
     }
 
     if (magic == LARGE_MAGIC) {
         struct large_hdr *hdr = (struct large_hdr *)page_base;
         if (addr != page_base + sizeof(struct large_hdr) || hdr->npages == 0) {
+            spin_unlock_irqrestore(&kmalloc_lock, daif);
             kpanic("kfree: invalid large pointer 0x%lx", addr);
         }
         uint32_t npages = hdr->npages;
@@ -198,10 +204,11 @@ void kfree(void *ptr) {
         for (uint32_t i = 0; i < npages; i++) {
             pfree((void *)(page_base + (uintptr_t)i * PAGE_SIZE));
         }
-        irq_restore(daif);
+        spin_unlock_irqrestore(&kmalloc_lock, daif);
         return;
     }
 
+    spin_unlock_irqrestore(&kmalloc_lock, daif);
     kpanic("kfree: unknown header magic 0x%x for pointer 0x%lx", magic, addr);
 }
 

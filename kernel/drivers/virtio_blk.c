@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "kprintf.h"
 #include "kstring.h"
+#include "spinlock.h"
 #include "virtio.h"
 
 #define VIRTIO_BLK_T_IN      0U
@@ -21,6 +22,7 @@ struct virtio_blk_req {
     uint64_t sector;
 } __attribute__((packed));
 
+static struct spinlock       blk_lock = SPINLOCK_INIT;
 static struct virtio_dev    *blk_dev;
 static struct virtqueue      blk_vq;
 static uint64_t              blk_capacity;
@@ -37,6 +39,7 @@ static inline void blk_mb(void) {
 }
 
 int virtio_blk_init(void) {
+    spin_init(&blk_lock);
     blk_dev      = NULL;
     blk_capacity = 0;
     blk_ready    = false;
@@ -83,7 +86,7 @@ uint64_t virtio_blk_capacity_sectors(void) {
 static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_write) {
     size_t bytes = (size_t)count * VIRTIO_BLK_SECTOR_SIZE;
 
-    uint64_t daif = irq_save();
+    uint64_t daif = spin_lock_irqsave(&blk_lock);
 
     int d0 = virtq_alloc_desc(&blk_vq);
     int d1 = virtq_alloc_desc(&blk_vq);
@@ -92,7 +95,7 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
         if (d0 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d0);
         if (d1 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d1);
         if (d2 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d2);
-        irq_restore(daif);
+        spin_unlock_irqrestore(&blk_lock, daif);
         return -EIO;
     }
 
@@ -147,7 +150,7 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
         memcpy(buf, blk_bounce, bytes);
     }
 
-    irq_restore(daif);
+    spin_unlock_irqrestore(&blk_lock, daif);
 
     if (!completed || status != VIRTIO_BLK_S_OK) {
         return -EIO;

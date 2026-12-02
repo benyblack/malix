@@ -8,11 +8,29 @@
 #define GICD_ICPENDR(n)    (GICD_BASE + 0x280UL + 4UL * (n))
 #define GICD_IPRIORITYR(n) (GICD_BASE + 0x400UL + 4UL * (n))
 #define GICD_ITARGETSR(n)  (GICD_BASE + 0x800UL + 4UL * (n))
+#define GICD_SGIR          (GICD_BASE + 0xF00UL)
 
 #define GICC_CTLR          (GICC_BASE + 0x000UL)
 #define GICC_PMR           (GICC_BASE + 0x004UL)
 #define GICC_IAR           (GICC_BASE + 0x00CUL)
 #define GICC_EOIR          (GICC_BASE + 0x010UL)
+
+void gic_init_cpu(void) {
+    /* Banked per-CPU registers for SGIs (0..15) and PPIs (16..31) */
+    mmio_write32(GICD_ICENABLER(0), 0xFFFFFFFFU);
+    mmio_write32(GICD_ICPENDR(0), 0xFFFFFFFFU);
+
+    for (uint32_t i = 0; i < 8U; i++) {
+        mmio_write32(GICD_IPRIORITYR(i), 0xA0A0A0A0U);
+    }
+
+    /* Enable SGI 0 (wakeup) and PPI 30 (EL1 physical timer) for this CPU */
+    mmio_write32(GICD_ISENABLER(0), (1U << IRQ_SGI_WAKEUP) | (1U << IRQ_TIMER_PHYS));
+
+    /* Configure CPU interface: allow all priorities and enable */
+    mmio_write32(GICC_PMR, 0xFFU);
+    mmio_write32(GICC_CTLR, 1U);
+}
 
 void gic_init(void) {
     /* Disable distributor while configuring */
@@ -42,15 +60,19 @@ void gic_init(void) {
     /* Enable distributor */
     mmio_write32(GICD_CTLR, 1U);
 
-    /* Configure CPU interface: allow all priorities and enable */
-    mmio_write32(GICC_PMR, 0xFFU);
-    mmio_write32(GICC_CTLR, 1U);
+    /* Configure boot CPU interface and banked SGI/PPIs */
+    gic_init_cpu();
 }
 
 void gic_enable_irq(uint32_t irq) {
     uint32_t reg = irq / 32U;
     uint32_t bit = irq % 32U;
     mmio_write32(GICD_ISENABLER(reg), 1U << bit);
+}
+
+void gic_send_sgi_others(uint32_t sgi) {
+    __asm__ volatile("dsb ishst" ::: "memory");
+    mmio_write32(GICD_SGIR, (1U << 24) | (sgi & 0xFU));
 }
 
 uint32_t gic_ack_irq(void) {

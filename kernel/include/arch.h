@@ -44,6 +44,7 @@
 #define UART0_BASE       PHYS_TO_VIRT(0x09000000UL)
 
 /* QEMU virt IRQs */
+#define IRQ_SGI_WAKEUP   0U
 #define IRQ_TIMER_PHYS   30U
 #define IRQ_UART0        33U
 
@@ -83,6 +84,16 @@ static inline uint64_t read_current_el(void) {
     return (el >> 2) & 3UL;
 }
 
+static inline uint64_t read_tpidr_el1(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(v));
+    return v;
+}
+
+static inline void write_tpidr_el1(uint64_t v) {
+    __asm__ volatile("msr tpidr_el1, %0\n\tisb" :: "r"(v) : "memory");
+}
+
 static inline void write_ttbr0(uint64_t pa) {
     __asm__ volatile(
         "dsb ish\n\t"
@@ -98,7 +109,7 @@ static inline void write_ttbr0(uint64_t pa) {
 static inline void tlb_flush_all(void) {
     __asm__ volatile(
         "dsb ish\n\t"
-        "tlbi vmalle1\n\t"
+        "tlbi vmalle1is\n\t"
         "dsb ish\n\t"
         "isb\n\t"
         ::: "memory"
@@ -108,7 +119,7 @@ static inline void tlb_flush_all(void) {
 static inline void icache_flush_all(void) {
     __asm__ volatile(
         "dsb ish\n\t"
-        "ic iallu\n\t"
+        "ic ialluis\n\t"
         "dsb ish\n\t"
         "isb\n\t"
         ::: "memory"

@@ -4,6 +4,7 @@
 #include <malix/syscall.h>
 #include <malix/types.h>
 #include "fs.h"
+#include "spinlock.h"
 #include "trap.h"
 
 #define NPROC           32
@@ -52,6 +53,7 @@ struct proc {
     pid_t              ppid;
     uint32_t           state;
     uint32_t           abi;
+    uint32_t           cpu_id;
     int                exit_code;
     void              *sleep_chan;
     uint64_t           wake_tick;
@@ -79,6 +81,7 @@ struct proc {
 };
 
 extern void swtch(struct context *old_ctx, struct context *new_ctx);
+extern void forkret_tramp(void);
 extern void fp_save(struct fp_state *st);
 extern void fp_restore(const struct fp_state *st);
 
@@ -88,6 +91,7 @@ struct proc *proc_current(void);
 void         proc_scheduler(void) __attribute__((noreturn));
 void         proc_yield(void);
 void         proc_sleep(void *chan);
+void         proc_sleep_unlock(void *chan, struct spinlock *lk);
 void         proc_sleep_ticks(uint64_t ticks);
 void         proc_wakeup(void *chan);
 void         proc_tick(void);

@@ -76,6 +76,7 @@ struct malix_procinfo {
     pid_t    pid;
     pid_t    ppid;
     uint32_t state;
+    uint32_t cpu_id;
     uint64_t ticks;
     char     name[PROC_NAME_MAX];
 };
