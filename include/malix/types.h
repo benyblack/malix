@@ -25,6 +25,7 @@ typedef uint32_t mode_t;
 #define FT_DIR     2
 #define FT_DEV     3
 #define FT_PIPE    4
+#define FT_SOCK    5
 
 /* Reboot commands */
 #define MALIX_REBOOT_POWEROFF 1

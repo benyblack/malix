@@ -5,6 +5,7 @@
 #include "kprintf.h"
 #include "mm.h"
 #include "mmu.h"
+#include "net.h"
 #include "proc.h"
 #include "procfs.h"
 #include "timer.h"
@@ -12,6 +13,7 @@
 #include "virtio.h"
 #include "virtio_gpu.h"
 #include "virtio_input.h"
+#include "virtio_net.h"
 
 extern const uint8_t __initrd_start[];
 extern const uint8_t __initrd_end[];
@@ -45,6 +47,8 @@ void kmain(uint64_t dtb_pa) {
     proc_init();
     procfs_init();
     virtio_probe_all();
+    virtio_net_init();
+    net_init();
     virtio_gpu_init();
     virtio_input_init();
     proc_spawn_init("/bin/init");

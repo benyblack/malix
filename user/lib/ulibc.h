@@ -46,6 +46,21 @@ int          meminfo(struct malix_meminfo *mi);
 int64_t      uptime_ms(void);
 int          reboot(uint32_t cmd);
 
+/* Networking */
+#define AF_INET     2
+#define SOCK_STREAM 1
+#define SOCK_DGRAM  2
+
+int          socket(int domain, int type, int proto);
+int          bind(int fd, uint32_t ip, uint16_t port);
+int          listen(int fd, int backlog);
+int          accept(int fd, uint32_t *peer_ip, uint16_t *peer_port);
+int          connect(int fd, uint32_t ip, uint16_t port);
+ssize_t      send(int fd, const void *buf, size_t len);
+ssize_t      recv(int fd, void *buf, size_t len);
+int          net_ping(uint32_t ip, uint16_t seq);
+bool         parse_ipv4(const char *s, uint32_t *out);
+
 /* Heap allocator */
 void        *malloc(size_t size);
 void        *calloc(size_t nmemb, size_t size);

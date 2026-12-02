@@ -1,0 +1,30 @@
+#ifndef MALIX_NET_H
+#define MALIX_NET_H
+
+#include <malix/types.h>
+
+#define AF_INET      2
+#define SOCK_STREAM  1
+#define SOCK_DGRAM   2
+
+/* Host-order IPv4 helper */
+#define IPV4_ADDR(a, b, c, d) \
+    (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
+
+struct socket;
+
+void    net_init(void);
+void    net_rx_frame(const uint8_t *frame, size_t len);
+int     net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out);
+
+/* Socket operations */
+struct socket *sock_create(int domain, int type, int proto);
+void           sock_close(struct socket *s);
+int            sock_bind(struct socket *s, uint32_t ip, uint16_t port);
+int            sock_listen(struct socket *s, int backlog);
+struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_port, int *err_out);
+int            sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port);
+ssize_t        sock_send(struct socket *s, const void *buf, size_t len);
+ssize_t        sock_recv(struct socket *s, void *buf, size_t len);
+
+#endif /* MALIX_NET_H */

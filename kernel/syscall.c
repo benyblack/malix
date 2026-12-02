@@ -5,6 +5,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "mmu.h"
+#include "net.h"
 #include "proc.h"
 #include "psci.h"
 #include "timer.h"
@@ -124,8 +125,9 @@ static int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
             return -EFAULT;
         }
         total += n;
-        /* Interactive console or pipe returns as soon as data is available */
-        if (p->ofile[fd]->type == FT_DEV || p->ofile[fd]->type == FT_PIPE || (size_t)n < chunk) {
+        /* Interactive console, pipe, or socket returns as soon as data is available */
+        if (p->ofile[fd]->type == FT_DEV || p->ofile[fd]->type == FT_PIPE ||
+            p->ofile[fd]->type == FT_SOCK || (size_t)n < chunk) {
             break;
         }
     }
@@ -732,6 +734,105 @@ void syscall_dispatch(struct trap_frame *tf) {
     case SYS_UPTIME:
         ret = (int64_t)timer_uptime_ms();
         break;
+
+    case SYS_SOCKET: {
+        struct socket *s = sock_create((int)a0, (int)a1, (int)a2);
+        if (!s) {
+            ret = -ENOMEM;
+            break;
+        }
+        struct file *f = fs_file_from_socket(s);
+        if (!f) {
+            sock_close(s);
+            ret = -EMFILE;
+            break;
+        }
+        int fd = proc_alloc_fd(p, f);
+        if (fd < 0) {
+            fs_close(f);
+            ret = fd;
+            break;
+        }
+        ret = fd;
+        break;
+    }
+
+    case SYS_BIND: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+            ret = -EBADF;
+            break;
+        }
+        ret = sock_bind(p->ofile[fd]->sock, (uint32_t)a1, (uint16_t)a2);
+        break;
+    }
+
+    case SYS_LISTEN: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+            ret = -EBADF;
+            break;
+        }
+        ret = sock_listen(p->ofile[fd]->sock, (int)a1);
+        break;
+    }
+
+    case SYS_ACCEPT: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+            ret = -EBADF;
+            break;
+        }
+        uint32_t pip = 0;
+        uint16_t pport = 0;
+        int err = 0;
+        struct socket *cs = sock_accept(p->ofile[fd]->sock, &pip, &pport, &err);
+        if (!cs) {
+            ret = err < 0 ? err : -EIO;
+            break;
+        }
+        struct file *cf = fs_file_from_socket(cs);
+        if (!cf) {
+            sock_close(cs);
+            ret = -EMFILE;
+            break;
+        }
+        int cfd = proc_alloc_fd(p, cf);
+        if (cfd < 0) {
+            fs_close(cf);
+            ret = cfd;
+            break;
+        }
+        if (a1 != 0) copy_to_user(p, a1, &pip, sizeof(pip));
+        if (a2 != 0) copy_to_user(p, a2, &pport, sizeof(pport));
+        ret = cfd;
+        break;
+    }
+
+    case SYS_CONNECT: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+            ret = -EBADF;
+            break;
+        }
+        ret = sock_connect(p->ofile[fd]->sock, (uint32_t)a1, (uint16_t)a2);
+        break;
+    }
+
+    case SYS_SEND:
+        ret = sys_write(p, (int)a0, a1, (size_t)a2);
+        break;
+
+    case SYS_RECV:
+        ret = sys_read(p, (int)a0, a1, (size_t)a2);
+        break;
+
+    case SYS_PING: {
+        uint32_t rtt = 0;
+        int rc = net_ping((uint32_t)a0, (uint16_t)a1, &rtt);
+        ret = (rc < 0) ? rc : (int64_t)rtt;
+        break;
+    }
 
     case SYS_REBOOT:
         if (a0 == MALIX_REBOOT_POWEROFF) {

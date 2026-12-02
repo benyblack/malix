@@ -153,6 +153,62 @@ int reboot(uint32_t cmd) {
     return (int)__malix_syscall(SYS_REBOOT, (uint64_t)cmd, 0, 0, 0);
 }
 
+int socket(int domain, int type, int proto) {
+    return (int)__malix_syscall(SYS_SOCKET, (uint64_t)domain, (uint64_t)type, (uint64_t)proto, 0);
+}
+
+int bind(int fd, uint32_t ip, uint16_t port) {
+    return (int)__malix_syscall(SYS_BIND, (uint64_t)fd, (uint64_t)ip, (uint64_t)port, 0);
+}
+
+int listen(int fd, int backlog) {
+    return (int)__malix_syscall(SYS_LISTEN, (uint64_t)fd, (uint64_t)backlog, 0, 0);
+}
+
+int accept(int fd, uint32_t *peer_ip, uint16_t *peer_port) {
+    return (int)__malix_syscall(SYS_ACCEPT, (uint64_t)fd, (uint64_t)(uintptr_t)peer_ip,
+                                (uint64_t)(uintptr_t)peer_port, 0);
+}
+
+int connect(int fd, uint32_t ip, uint16_t port) {
+    return (int)__malix_syscall(SYS_CONNECT, (uint64_t)fd, (uint64_t)ip, (uint64_t)port, 0);
+}
+
+ssize_t send(int fd, const void *buf, size_t len) {
+    return (ssize_t)__malix_syscall(SYS_SEND, (uint64_t)fd, (uint64_t)(uintptr_t)buf, (uint64_t)len, 0);
+}
+
+ssize_t recv(int fd, void *buf, size_t len) {
+    return (ssize_t)__malix_syscall(SYS_RECV, (uint64_t)fd, (uint64_t)(uintptr_t)buf, (uint64_t)len, 0);
+}
+
+int net_ping(uint32_t ip, uint16_t seq) {
+    return (int)__malix_syscall(SYS_PING, (uint64_t)ip, (uint64_t)seq, 0, 0);
+}
+
+bool parse_ipv4(const char *s, uint32_t *out) {
+    uint32_t parts[4] = { 0, 0, 0, 0 };
+    int idx = 0;
+    const char *p = s;
+    while (*p && idx < 4) {
+        if (*p < '0' || *p > '9') return false;
+        uint32_t val = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10U + (uint32_t)(*p - '0');
+            if (val > 255U) return false;
+            p++;
+        }
+        parts[idx++] = val;
+        if (idx < 4) {
+            if (*p != '.') return false;
+            p++;
+        }
+    }
+    if (idx != 4 || *p != '\0') return false;
+    *out = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return true;
+}
+
 /* --- Heap allocator (brk-backed coalescing free list) --- */
 
 struct mblk {
