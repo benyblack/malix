@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd /malix
+
+CC="gcc"
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    CC="aarch64-linux-gnu-gcc"
+fi
+
+# 1. Verify freestanding kernel compilation with zero warnings
+$CC -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -ffreestanding -nostdlib -nostartfiles -fno-pie -no-pie \
+    -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics \
+    -Iinclude -Ikernel/include \
+    -c kernel/fdt.c -o /tmp/fdt_freestanding.o
+echo "[pass] kernel/fdt.c compiles cleanly freestanding (-Wall -Wextra -Werror)"
+
+# 2. Build shared freestanding library for Python ctypes verification (no libc6-dev required)
+$CC -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -ffreestanding -nostdlib -nostartfiles -fPIC -shared \
+    -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics \
+    -Iinclude -Ikernel/include \
+    kernel/fdt.c kernel/kstring.c -o /tmp/libfdt.so
+
+# 3. Dump a real QEMU virt DTB
+qemu-system-aarch64 -M virt,gic-version=2,dumpdtb=/tmp/virt.dtb -smp 4 -m 128M -nic none
+echo "[pass] dumped real QEMU virt DTB ($(stat -c%s /tmp/virt.dtb) bytes)"
+
+# 4. Generate synthetic RPi4 DTB & validate both via ctypes calling compiled kernel/fdt.c
+python3 - <<'PY'
+import ctypes
+import struct
+
+FDT_MAGIC = 0xd00dfeed
+FDT_BEGIN_NODE = 1
+FDT_END_NODE = 2
+FDT_PROP = 3
+FDT_END = 9
+
+class FdtVirtioDev(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint64),
+        ("size", ctypes.c_uint64),
+        ("irq", ctypes.c_uint32),
+    ]
+
+class FdtBoardInfo(ctypes.Structure):
+    _fields_ = [
+        ("valid", ctypes.c_bool),
+        ("ram_base", ctypes.c_uint64),
+        ("ram_size", ctypes.c_uint64),
+        ("uart_base", ctypes.c_uint64),
+        ("uart_irq", ctypes.c_uint32),
+        ("uart_is_pl011", ctypes.c_bool),
+        ("gicd_base", ctypes.c_uint64),
+        ("gicc_base", ctypes.c_uint64),
+        ("gic_version", ctypes.c_uint32),
+        ("num_cpus", ctypes.c_uint32),
+        ("model", ctypes.c_char * 64),
+        ("virtio", FdtVirtioDev * 32),
+        ("num_virtio", ctypes.c_uint32),
+    ]
+
+lib = ctypes.CDLL("/tmp/libfdt.so")
+lib.fdt_valid.argtypes = [ctypes.c_void_p]
+lib.fdt_valid.restype = ctypes.c_bool
+lib.fdt_total_size.argtypes = [ctypes.c_void_p]
+lib.fdt_total_size.restype = ctypes.c_uint32
+lib.fdt_parse_board.argtypes = [ctypes.c_void_p, ctypes.POINTER(FdtBoardInfo)]
+lib.fdt_parse_board.restype = ctypes.c_int
+
+# Test 1: real QEMU virt DTB
+virt_data = open("/tmp/virt.dtb", "rb").read()
+virt_buf = ctypes.create_string_buffer(virt_data)
+bi = FdtBoardInfo()
+assert lib.fdt_valid(virt_buf), "virt DTB invalid"
+assert lib.fdt_total_size(virt_buf) <= len(virt_data)
+assert lib.fdt_parse_board(virt_buf, ctypes.byref(bi)) == 0
+assert bi.valid
+
+print(f"[virt] model={bi.model.decode()!r} ram={hex(bi.ram_base)}+{bi.ram_size // (1024*1024)}M "
+      f"cpus={bi.num_cpus} uart={hex(bi.uart_base)}(irq={bi.uart_irq},pl011={bi.uart_is_pl011}) "
+      f"gicv{bi.gic_version}(d={hex(bi.gicd_base)},c={hex(bi.gicc_base)}) virtio={bi.num_virtio}")
+
+assert bi.ram_base == 0x40000000
+assert bi.ram_size == 128 * 1024 * 1024
+assert bi.uart_base == 0x09000000
+assert bi.uart_irq == 33
+assert bi.uart_is_pl011 is True
+assert bi.gicd_base == 0x08000000
+assert bi.gicc_base == 0x08010000
+assert bi.gic_version == 2
+assert bi.num_cpus == 4
+assert bi.num_virtio == 32
+bases = [bi.virtio[i].base for i in range(bi.num_virtio)]
+irqs = [bi.virtio[i].irq for i in range(bi.num_virtio)]
+assert min(bases) == 0x0a000000 and max(bases) == 0x0a003e00
+assert min(irqs) == 48 and max(irqs) == 79
+print("[pass] QEMU virt DTB assertions passed")
+
+# Test 2: synthetic RPi4 DTB with /soc ranges translation
+strings = bytearray()
+str_map = {}
+def add_str(s: str) -> int:
+    if s not in str_map:
+        str_map[s] = len(strings)
+        strings.extend(s.encode("ascii") + b"\x00")
+    return str_map[s]
+
+struct_buf = bytearray()
+def align4(b: bytearray) -> None:
+    while len(b) % 4 != 0:
+        b.append(0)
+def begin_node(name: str) -> None:
+    struct_buf.extend(struct.pack(">I", FDT_BEGIN_NODE))
+    struct_buf.extend(name.encode("ascii") + b"\x00")
+    align4(struct_buf)
+def end_node() -> None:
+    struct_buf.extend(struct.pack(">I", FDT_END_NODE))
+def prop(name: str, data: bytes) -> None:
+    struct_buf.extend(struct.pack(">III", FDT_PROP, len(data), add_str(name)))
+    struct_buf.extend(data)
+    align4(struct_buf)
+def u32(*vals: int) -> bytes:
+    return struct.pack(f">{len(vals)}I", *vals)
+
+begin_node("")
+prop("model", b"Raspberry Pi 4 Model B\x00")
+prop("#address-cells", u32(2))
+prop("#size-cells", u32(1))
+begin_node("memory@0")
+prop("device_type", b"memory\x00")
+prop("reg", u32(0, 0, 0x3b400000))
+end_node()
+begin_node("cpus")
+for i in range(4):
+    begin_node(f"cpu@{i}")
+    prop("device_type", b"cpu\x00")
+    end_node()
+end_node()
+begin_node("soc")
+prop("#address-cells", u32(1))
+prop("#size-cells", u32(1))
+prop("ranges",
+     u32(0x7e000000, 0, 0xfe000000, 0x01800000) +
+     u32(0x40000000, 0, 0xff800000, 0x00800000))
+begin_node("serial@7e201000")
+prop("compatible", b"arm,pl011\x00arm,primecell\x00")
+prop("reg", u32(0x7e201000, 0x1000))
+prop("interrupts", u32(0, 121, 4))
+end_node()
+begin_node("interrupt-controller@40041000")
+prop("compatible", b"arm,gic-400\x00")
+prop("reg", u32(0x40041000, 0x1000, 0x40042000, 0x2000))
+end_node()
+end_node()
+end_node()
+struct_buf.extend(struct.pack(">I", FDT_END))
+
+rsvmap = b"\x00" * 16
+hdr_size = 40
+off_struct = hdr_size + len(rsvmap)
+off_strings = off_struct + len(struct_buf)
+total = off_strings + len(strings)
+hdr = struct.pack(">10I", FDT_MAGIC, total, off_struct, off_strings, hdr_size,
+                  17, 16, 0, len(strings), len(struct_buf))
+rpi_buf = ctypes.create_string_buffer(bytes(hdr + rsvmap + struct_buf + strings))
+
+bi2 = FdtBoardInfo()
+assert lib.fdt_valid(rpi_buf)
+assert lib.fdt_parse_board(rpi_buf, ctypes.byref(bi2)) == 0
+print(f"[rpi4] model={bi2.model.decode()!r} ram={hex(bi2.ram_base)}+{hex(bi2.ram_size)} "
+      f"cpus={bi2.num_cpus} uart={hex(bi2.uart_base)}(irq={bi2.uart_irq},pl011={bi2.uart_is_pl011}) "
+      f"gicv{bi2.gic_version}(d={hex(bi2.gicd_base)},c={hex(bi2.gicc_base)})")
+
+assert bi2.ram_base == 0x0
+assert bi2.uart_base == 0xfe201000
+assert bi2.uart_irq == 153
+assert bi2.uart_is_pl011 is True
+assert bi2.gicd_base == 0xff841000
+assert bi2.gicc_base == 0xff842000
+assert bi2.gic_version == 2
+assert bi2.num_cpus == 4
+print("[pass] RPi4 ranges translation assertions passed")
+print("All FDT tests passed!")
+PY
