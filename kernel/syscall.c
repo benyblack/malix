@@ -656,6 +656,16 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = 0;
         break;
 
+    case SYS_IOCTL: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+            ret = -EBADF;
+            break;
+        }
+        ret = fs_ioctl(p->ofile[fd], (uint32_t)a1, a2);
+        break;
+    }
+
     case SYS_UNAME: {
         struct malix_utsname u;
         memset(&u, 0, sizeof(u));

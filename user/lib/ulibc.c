@@ -129,6 +129,10 @@ int tcsetpgrp(pid_t pid) {
     return (int)__malix_syscall(SYS_TCSETPGRP, (uint64_t)pid, 0, 0, 0);
 }
 
+int ioctl(int fd, uint32_t req, uint64_t arg) {
+    return (int)__malix_syscall(SYS_IOCTL, (uint64_t)fd, (uint64_t)req, arg, 0);
+}
+
 int uname(struct malix_utsname *u) {
     return (int)__malix_syscall(SYS_UNAME, (uint64_t)u, 0, 0, 0);
 }

@@ -7,6 +7,7 @@
 #include "syscall.h"
 #include "timer.h"
 #include "uart.h"
+#include "virtio.h"
 
 #define ESR_EC_SHIFT      26U
 #define ESR_EC_MASK       0x3FU
@@ -85,6 +86,8 @@ void trap_irq_handler(struct trap_frame *tf, uint64_t from_el0) {
         }
     } else if (irq == IRQ_UART0) {
         uart_handle_irq();
+    } else {
+        virtio_handle_irq(irq);
     }
 
     /* Acknowledge completion before potentially switching tasks */
