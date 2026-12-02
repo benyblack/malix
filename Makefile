@@ -58,6 +58,7 @@ KERNEL_C_SRCS := \
 	kernel/kprintf.c \
 	kernel/kstring.c \
 	kernel/mm.c \
+	kernel/kmalloc.c \
 	kernel/trap.c \
 	kernel/proc.c \
 	kernel/elf.c \
@@ -74,7 +75,7 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
 .PHONY: all build run test clean docker-image docker-shell

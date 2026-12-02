@@ -1,24 +1,28 @@
-ENTRY(_start)
+KERNEL_VA_OFFSET = 0xFFFFFF8000000000;
+
+ENTRY(_start_phys)
 
 SECTIONS
 {
-    . = 0x40200000;
+    . = KERNEL_VA_OFFSET + 0x40200000;
     __kernel_start = .;
 
-    .text : ALIGN(4096) {
+    .text : AT(ADDR(.text) - KERNEL_VA_OFFSET) ALIGN(4096) {
         KEEP(*(.text.boot))
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(4096) {
+    _start_phys = _start - KERNEL_VA_OFFSET;
+
+    .rodata : AT(ADDR(.rodata) - KERNEL_VA_OFFSET) ALIGN(4096) {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(4096) {
+    .data : AT(ADDR(.data) - KERNEL_VA_OFFSET) ALIGN(4096) {
         *(.data .data.*)
     }
 
-    .bss : ALIGN(4096) {
+    .bss : AT(ADDR(.bss) - KERNEL_VA_OFFSET) ALIGN(4096) {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
@@ -26,12 +30,15 @@ SECTIONS
         __bss_end = .;
     }
 
-    . = ALIGN(4096);
-    __boot_stack_bottom = .;
-    . += 16384;
-    __boot_stack_top = .;
+    .boot.pgtables (NOLOAD) : AT(ADDR(.boot.pgtables) - KERNEL_VA_OFFSET) ALIGN(4096) {
+        *(.boot.pgtables)
+        . = ALIGN(4096);
+        __boot_stack_bottom = .;
+        . += 16384;
+        __boot_stack_top = .;
+        . = ALIGN(4096);
+    }
 
-    . = ALIGN(4096);
     __kernel_end = .;
 
     /DISCARD/ : {

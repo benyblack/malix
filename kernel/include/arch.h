@@ -3,19 +3,17 @@
 
 #include <malix/types.h>
 
-/* QEMU virt AArch64 memory layout */
+/* High-half kernel direct-map offset (39-bit VA, T1SZ=25) */
+#define KERNEL_VA_OFFSET 0xFFFFFF8000000000UL
+#define PHYS_TO_VIRT(pa) ((uintptr_t)(pa) + KERNEL_VA_OFFSET)
+#define VIRT_TO_PHYS(va) ((uintptr_t)(va) - KERNEL_VA_OFFSET)
+
+/* QEMU virt AArch64 physical memory layout */
 #define RAM_BASE         0x40000000UL
 #define RAM_SIZE         (128UL * 1024UL * 1024UL)
 #define RAM_END          (RAM_BASE + RAM_SIZE)
 
 #define KERNEL_BASE      0x40200000UL
-
-/* Per-process EL0 virtual address space (L1[2], 0x80000000..0xBFFFFFFF) */
-#define USER_VA_BASE     0x80000000UL
-#define USER_VA_LIMIT    0xC0000000UL
-#define USER_STACK_PAGES 4UL
-#define USER_STACK_TOP   0x80400000UL
-#define USER_STACK_BASE  (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
 
 #define PAGE_SIZE        4096UL
 #define PAGE_SHIFT       12UL
@@ -24,10 +22,26 @@
 #define ALIGN_UP(x, a)   (((x) + ((a) - 1UL)) & ~((a) - 1UL))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1UL))
 
-/* QEMU virt MMIO bases */
-#define GICD_BASE        0x08000000UL
-#define GICC_BASE        0x08010000UL
-#define UART0_BASE       0x09000000UL
+/* Pure EL0 virtual address space under TTBR0_EL1 (L1[0..1], 0..2 GiB) */
+#define USER_VA_MIN      0x00001000UL
+#define USER_VA_BASE     USER_VA_MIN
+#define USER_VA_LIMIT    0x80000000UL
+
+#define USER_MMAP_BASE   0x40000000UL
+#define USER_MMAP_LIMIT  0x70000000UL
+
+#define USER_STACK_PAGES 16UL
+#define USER_STACK_TOP   0x7FFF0000UL
+#define USER_STACK_BASE  (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
+#define USER_STACK_GUARD (USER_STACK_BASE - PAGE_SIZE)
+
+/* Read-only executable signal return trampoline page */
+#define USER_SIGTRAMP_VA 0x7FFF0000UL
+
+/* QEMU virt MMIO bases (mapped via TTBR1_EL1 L1[0]) */
+#define GICD_BASE        PHYS_TO_VIRT(0x08000000UL)
+#define GICC_BASE        PHYS_TO_VIRT(0x08010000UL)
+#define UART0_BASE       PHYS_TO_VIRT(0x09000000UL)
 
 /* QEMU virt IRQs */
 #define IRQ_TIMER_PHYS   30U
@@ -78,6 +92,16 @@ static inline void write_ttbr0(uint64_t pa) {
         "dsb ish\n\t"
         "isb\n\t"
         :: "r"(pa) : "memory"
+    );
+}
+
+static inline void tlb_flush_all(void) {
+    __asm__ volatile(
+        "dsb ish\n\t"
+        "tlbi vmalle1\n\t"
+        "dsb ish\n\t"
+        "isb\n\t"
+        ::: "memory"
     );
 }
 

@@ -33,7 +33,7 @@ int main(void) {
         /* Reap children until our shell exits, then respawn */
         for (;;) {
             int status = 0;
-            pid_t w = waitpid(-1, &status);
+            pid_t w = waitpid(-1, &status, 0);
             if (w == pid) {
                 printf("\n[init] shell exited (status=%d), respawning...\n", status);
                 break;

@@ -59,7 +59,7 @@ static int write_to_pt(uint64_t *pt, uint64_t va, const void *src, size_t len) {
         if (chunk > len - done) {
             chunk = len - done;
         }
-        memcpy((void *)pa, s + done, chunk);
+        memcpy((void *)PHYS_TO_VIRT(pa), s + done, chunk);
         done += chunk;
     }
     return 0;
@@ -91,7 +91,7 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         eh.e_type != ET_EXEC || eh.e_machine != EM_AARCH64) {
         return -ENOEXEC;
     }
-    if (eh.e_entry < USER_VA_BASE || eh.e_entry >= USER_VA_LIMIT || eh.e_phnum > 16) {
+    if (eh.e_entry < USER_VA_MIN || eh.e_entry >= USER_VA_LIMIT || eh.e_phnum > 16) {
         return -ENOEXEC;
     }
 
@@ -99,6 +99,8 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     if (!new_pt) {
         return -ENOMEM;
     }
+
+    uint64_t max_elf_vaddr = USER_VA_MIN;
 
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         struct elf64_phdr ph;
@@ -110,11 +112,15 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0) {
             continue;
         }
-        if (ph.p_vaddr < USER_VA_BASE ||
-            ph.p_vaddr + ph.p_memsz > USER_STACK_BASE ||
+        if (ph.p_vaddr < USER_VA_MIN ||
+            ph.p_vaddr + ph.p_memsz < ph.p_vaddr ||
+            ph.p_vaddr + ph.p_memsz > USER_STACK_GUARD ||
             ph.p_filesz > ph.p_memsz) {
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
+        }
+        if (ph.p_vaddr + ph.p_memsz > max_elf_vaddr) {
+            max_elf_vaddr = ph.p_vaddr + ph.p_memsz;
         }
 
         uint32_t mflags = 0;
@@ -134,7 +140,7 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
                     mmu_destroy_user_pt(new_pt);
                     return -ENOMEM;
                 }
-                if (mmu_map_user_page(new_pt, va, (uint64_t)pg, mflags) < 0) {
+                if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), mflags) < 0) {
                     pfree(pg);
                     mmu_destroy_user_pt(new_pt);
                     return -ENOMEM;
@@ -154,7 +160,8 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             if (chunk > ph.p_filesz - copied) {
                 chunk = (size_t)(ph.p_filesz - copied);
             }
-            if (fs_read_inode(in, (uint32_t)(ph.p_offset + copied), (void *)pa, chunk) != (ssize_t)chunk) {
+            if (fs_read_inode(in, (uint32_t)(ph.p_offset + copied),
+                              (void *)PHYS_TO_VIRT(pa), chunk) != (ssize_t)chunk) {
                 mmu_destroy_user_pt(new_pt);
                 return -EIO;
             }
@@ -162,19 +169,28 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         }
     }
 
-    /* Map user stack */
+    /* Map user stack (leaving USER_STACK_GUARD immediately below unmapped) */
     for (uint64_t va = USER_STACK_BASE; va < USER_STACK_TOP; va += PAGE_SIZE) {
         void *pg = palloc_zero();
         if (!pg) {
             mmu_destroy_user_pt(new_pt);
             return -ENOMEM;
         }
-        if (mmu_map_user_page(new_pt, va, (uint64_t)pg, MMU_USER_RW) < 0) {
+        if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), MMU_USER_RW) < 0) {
             pfree(pg);
             mmu_destroy_user_pt(new_pt);
             return -ENOMEM;
         }
     }
+
+    /* Map shared RO+X signal return trampoline page */
+    void *tramp = mmu_sigtramp_page();
+    if (mmu_map_user_page(new_pt, USER_SIGTRAMP_VA, VIRT_TO_PHYS(tramp),
+                          MMU_USER_RO | MMU_USER_X) < 0) {
+        mmu_destroy_user_pt(new_pt);
+        return -ENOMEM;
+    }
+    page_ref_inc(tramp);
 
     /* Push argv strings and pointer array onto user stack */
     uint64_t sp = USER_STACK_TOP;
@@ -204,6 +220,18 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     /* Commit new address space */
     uint64_t *old_pt = p->pagetable;
     p->pagetable = new_pt;
+    p->brk_start = ALIGN_UP(max_elf_vaddr, PAGE_SIZE);
+    p->brk_end   = p->brk_start;
+    p->mmap_next = USER_MMAP_BASE;
+    memset(p->vmas, 0, sizeof(p->vmas));
+
+    /* Reset custom user signal handlers to SIG_DFL on exec; preserve SIG_IGN */
+    for (int s = 0; s < NSIG; s++) {
+        if (p->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
+            p->sig_handlers[s] = (uint64_t)(uintptr_t)SIG_DFL;
+        }
+    }
+
     if (p == proc_current()) {
         mmu_switch(new_pt);
     }
@@ -214,6 +242,12 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
 
     strncpy(p->name, path_basename(path), PROC_NAME_MAX - 1);
     p->name[PROC_NAME_MAX - 1] = '\0';
+
+    /* Clear FP/SIMD and TLS state for new image */
+    memset(&p->fp, 0, sizeof(p->fp));
+    if (p == proc_current()) {
+        fp_restore(&p->fp);
+    }
 
     /* Initialize EL0 trap frame */
     memset(p->tf, 0, sizeof(*p->tf));

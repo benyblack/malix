@@ -80,6 +80,14 @@ static void uart_drain_hw(void) {
     bool got = false;
     while (!(mmio_read32(UART_FR) & UART_FR_RXFE)) {
         char c = (char)(mmio_read32(UART_DR) & 0xFFU);
+        if (c == 0x03) {
+            pid_t fg = proc_get_fg_pid();
+            if (fg > 0) {
+                uart_puts("^C\n");
+                proc_kill(fg, SIGINT);
+                continue;
+            }
+        }
         uart_rx_push(c);
         got = true;
     }
@@ -103,13 +111,17 @@ int uart_getc_nonblock(void) {
     return (int)(uint8_t)c;
 }
 
-char uart_getc(void) {
+int uart_getc(void) {
     for (;;) {
         int c = uart_getc_nonblock();
         if (c >= 0) {
-            return (char)c;
+            return c;
         }
-        if (proc_current()) {
+        struct proc *p = proc_current();
+        if (p) {
+            if (p->sig_pending != 0) {
+                return -EINTR;
+            }
             proc_sleep(&uart_rx_chan);
         }
     }

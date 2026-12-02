@@ -30,6 +30,36 @@ typedef uint32_t mode_t;
 #define MALIX_REBOOT_POWEROFF 1
 #define MALIX_REBOOT_RESTART  2
 
+/* Memory protection flags (mmap) */
+#define PROT_NONE     0x0
+#define PROT_READ     0x1
+#define PROT_WRITE    0x2
+#define PROT_EXEC     0x4
+
+/* Memory mapping flags (mmap) */
+#define MAP_SHARED    0x01
+#define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
+#define MAP_ANONYMOUS 0x20
+#define MAP_ANON      MAP_ANONYMOUS
+#define MAP_FAILED    ((void *)-1)
+
+/* waitpid options */
+#define WNOHANG       1
+
+/* POSIX signals */
+#define SIGINT        2
+#define SIGKILL       9
+#define SIGSEGV       11
+#define SIGPIPE       13
+#define SIGTERM       15
+#define SIGCHLD       17
+#define NSIG          32
+
+typedef void (*sighandler_t)(int);
+#define SIG_DFL       ((sighandler_t)0)
+#define SIG_IGN       ((sighandler_t)1)
+
 /* Standard POSIX-style negative errno values */
 #define EPERM      1
 #define ENOENT     2

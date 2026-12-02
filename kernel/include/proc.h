@@ -8,8 +8,15 @@
 
 #define NPROC           32
 #define NOFILE          16
+#define MAX_VMAS        32
 #define KSTACK_PAGES    2
 #define KSTACK_SIZE     (KSTACK_PAGES * 4096UL)
+
+struct vma {
+    uint64_t start;
+    uint64_t len;   /* 0 = unused */
+    uint32_t prot;
+};
 
 /* Callee-saved kernel context (must match arch/aarch64/swtch.S) */
 struct context {
@@ -28,6 +35,15 @@ struct context {
     uint64_t sp;
 };
 
+/* User FP/SIMD + TLS register state (must match arch/aarch64/swtch.S) */
+struct fp_state {
+    uint64_t q[64];     /* q0..q31 (512 bytes, offsets 0..511) */
+    uint64_t fpcr;      /* offset 512 */
+    uint64_t fpsr;      /* offset 520 */
+    uint64_t tpidr_el0; /* offset 528 */
+    uint64_t _pad;      /* offset 536 -> 544 bytes, 16-byte aligned */
+} __attribute__((aligned(16)));
+
 struct proc {
     pid_t              pid;
     pid_t              ppid;
@@ -39,15 +55,26 @@ struct proc {
     char               name[PROC_NAME_MAX];
 
     uint64_t          *pagetable;
+    uint64_t           brk_start;
+    uint64_t           brk_end;
+    uint64_t           mmap_next;
+    struct vma         vmas[MAX_VMAS];
+
     uintptr_t          kstack_top;
     struct trap_frame *tf;
     struct context     ctx;
+    struct fp_state    fp;
+
+    uint32_t           sig_pending;
+    uint64_t           sig_handlers[NSIG];
 
     struct inode      *cwd;
     struct file       *ofile[NOFILE];
 };
 
 extern void swtch(struct context *old_ctx, struct context *new_ctx);
+extern void fp_save(struct fp_state *st);
+extern void fp_restore(const struct fp_state *st);
 
 void         proc_init(void);
 void         proc_spawn_init(const char *path);
@@ -61,7 +88,12 @@ void         proc_tick(void);
 
 pid_t        proc_fork(struct trap_frame *tf);
 void         proc_exit(int code) __attribute__((noreturn));
-pid_t        proc_waitpid(pid_t pid, int *status_out);
+pid_t        proc_waitpid(pid_t pid, int *status_out, int options);
+int          proc_kill(pid_t pid, int sig);
+void         proc_check_signals(struct trap_frame *tf);
+int          proc_sigreturn(struct trap_frame *tf);
+void         proc_set_fg_pid(pid_t pid);
+pid_t        proc_get_fg_pid(void);
 int          proc_alloc_fd(struct proc *p, struct file *f);
 int          proc_list(struct malix_procinfo *out, int max_count);
 

@@ -281,14 +281,16 @@ static int run_pipeline(char *seg) {
         return 0;
     }
 
+    tcsetpgrp(pids[ncmds - 1]);
     int last_status = 0;
     for (int i = 0; i < ncmds; i++) {
         int st = 0;
-        waitpid(pids[i], &st);
+        waitpid(pids[i], &st, 0);
         if (i == ncmds - 1) {
             last_status = st;
         }
     }
+    tcsetpgrp(0);
     return last_status;
 }
 
@@ -343,6 +345,11 @@ int main(void) {
     char cwd[PATH_MAX];
 
     for (;;) {
+        /* Reap any completed background children without blocking */
+        int bg_st = 0;
+        while (waitpid(-1, &bg_st, WNOHANG) > 0) {
+        }
+
         if (getcwd(cwd, sizeof(cwd)) < 0) {
             strcpy(cwd, "?");
         }

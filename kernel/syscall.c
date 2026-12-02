@@ -11,7 +11,7 @@
 
 #include <malix/syscall.h>
 
-static int copy_from_user(struct proc *p, void *kdst, uint64_t uva, size_t len) {
+int copy_from_user(struct proc *p, void *kdst, uint64_t uva, size_t len) {
     uint8_t *d = (uint8_t *)kdst;
     size_t done = 0;
     while (done < len) {
@@ -23,17 +23,17 @@ static int copy_from_user(struct proc *p, void *kdst, uint64_t uva, size_t len) 
         if (chunk > len - done) {
             chunk = len - done;
         }
-        memcpy(d + done, (const void *)pa, chunk);
+        memcpy(d + done, (const void *)PHYS_TO_VIRT(pa), chunk);
         done += chunk;
     }
     return 0;
 }
 
-static int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
+int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
     const uint8_t *s = (const uint8_t *)ksrc;
     size_t done = 0;
     while (done < len) {
-        uint64_t pa = mmu_lookup_pa(p->pagetable, uva + done);
+        uint64_t pa = mmu_lookup_pa_write(p->pagetable, uva + done);
         if (!pa) {
             return -EFAULT;
         }
@@ -41,7 +41,7 @@ static int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t l
         if (chunk > len - done) {
             chunk = len - done;
         }
-        memcpy((void *)pa, s + done, chunk);
+        memcpy((void *)PHYS_TO_VIRT(pa), s + done, chunk);
         done += chunk;
     }
     return 0;
@@ -53,7 +53,7 @@ static int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t m
         if (!pa) {
             return -EFAULT;
         }
-        char c = *(const char *)pa;
+        char c = *(const char *)PHYS_TO_VIRT(pa);
         kdst[i] = c;
         if (c == '\0') {
             return 0;
@@ -162,12 +162,215 @@ static int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) 
     return total;
 }
 
+static bool vma_find_overlap(struct proc *p, uint64_t start, uint64_t len, uint64_t *end_out) {
+    uint64_t end = start + len;
+    for (int i = 0; i < MAX_VMAS; i++) {
+        if (p->vmas[i].len == 0) {
+            continue;
+        }
+        uint64_t vs = p->vmas[i].start;
+        uint64_t ve = vs + p->vmas[i].len;
+        if (start < ve && end > vs) {
+            if (end_out) {
+                *end_out = ve;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vma_remove_range(struct proc *p, uint64_t start, uint64_t len) {
+    uint64_t end = start + len;
+    for (int i = 0; i < MAX_VMAS; i++) {
+        if (p->vmas[i].len == 0) {
+            continue;
+        }
+        uint64_t vs = p->vmas[i].start;
+        uint64_t ve = vs + p->vmas[i].len;
+        if (end <= vs || start >= ve) {
+            continue;
+        }
+        if (start <= vs && end >= ve) {
+            p->vmas[i].len = 0;
+        } else if (start <= vs && end < ve) {
+            p->vmas[i].start = end;
+            p->vmas[i].len   = ve - end;
+        } else if (start > vs && end >= ve) {
+            p->vmas[i].len = start - vs;
+        } else {
+            /* Split middle: shrink left, allocate slot for right */
+            p->vmas[i].len = start - vs;
+            for (int j = 0; j < MAX_VMAS; j++) {
+                if (p->vmas[j].len == 0) {
+                    p->vmas[j].start = end;
+                    p->vmas[j].len   = ve - end;
+                    p->vmas[j].prot  = p->vmas[i].prot;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static int64_t sys_brk(struct proc *p, uint64_t new_brk) {
+    if (new_brk == 0) {
+        return (int64_t)p->brk_end;
+    }
+    if (new_brk < p->brk_start || new_brk >= USER_MMAP_BASE) {
+        return (int64_t)p->brk_end;
+    }
+
+    uint64_t old_pg = ALIGN_UP(p->brk_end, PAGE_SIZE);
+    uint64_t new_pg = ALIGN_UP(new_brk, PAGE_SIZE);
+
+    if (new_pg > old_pg) {
+        for (uint64_t va = old_pg; va < new_pg; va += PAGE_SIZE) {
+            void *pg = palloc_zero();
+            if (!pg) {
+                for (uint64_t u = old_pg; u < va; u += PAGE_SIZE) {
+                    mmu_unmap_user_page(p->pagetable, u);
+                }
+                return (int64_t)p->brk_end;
+            }
+            if (mmu_map_user_page(p->pagetable, va, VIRT_TO_PHYS(pg), MMU_USER_RW) < 0) {
+                pfree(pg);
+                for (uint64_t u = old_pg; u < va; u += PAGE_SIZE) {
+                    mmu_unmap_user_page(p->pagetable, u);
+                }
+                return (int64_t)p->brk_end;
+            }
+        }
+        tlb_flush_all();
+    } else if (new_pg < old_pg) {
+        for (uint64_t va = new_pg; va < old_pg; va += PAGE_SIZE) {
+            mmu_unmap_user_page(p->pagetable, va);
+        }
+    }
+
+    p->brk_end = new_brk;
+    return (int64_t)p->brk_end;
+}
+
+static int64_t sys_mmap(struct proc *p, uint64_t addr, uint64_t length,
+                        uint32_t prot, uint32_t flags) {
+    if (length == 0 || length > (USER_MMAP_LIMIT - USER_MMAP_BASE)) {
+        return -EINVAL;
+    }
+    uint64_t len = ALIGN_UP(length, PAGE_SIZE);
+    if (len == 0 || len > (USER_MMAP_LIMIT - USER_MMAP_BASE)) {
+        return -ENOMEM;
+    }
+
+    uint64_t va = 0;
+    if (addr != 0 && (flags & MAP_FIXED)) {
+        if ((addr & (PAGE_SIZE - 1UL)) != 0 ||
+            addr < USER_VA_MIN ||
+            addr + len < addr ||
+            addr + len > USER_STACK_GUARD) {
+            return -EINVAL;
+        }
+        va = addr;
+        for (uint64_t cur = va; cur < va + len; cur += PAGE_SIZE) {
+            mmu_unmap_user_page(p->pagetable, cur);
+        }
+        vma_remove_range(p, va, len);
+    } else {
+        if (p->mmap_next >= USER_MMAP_BASE &&
+            p->mmap_next + len >= p->mmap_next &&
+            p->mmap_next + len <= USER_MMAP_LIMIT &&
+            !vma_find_overlap(p, p->mmap_next, len, NULL)) {
+            va = p->mmap_next;
+        } else {
+            uint64_t cand = USER_MMAP_BASE;
+            while (cand + len >= cand && cand + len <= USER_MMAP_LIMIT) {
+                uint64_t next_end = 0;
+                if (!vma_find_overlap(p, cand, len, &next_end)) {
+                    va = cand;
+                    break;
+                }
+                cand = ALIGN_UP(next_end, PAGE_SIZE);
+            }
+        }
+        if (va == 0) {
+            return -ENOMEM;
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < MAX_VMAS; i++) {
+        if (p->vmas[i].len == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return -ENOMEM;
+    }
+
+    uint32_t mflags = (prot & PROT_WRITE) ? MMU_USER_RW : MMU_USER_RO;
+    if (prot & PROT_EXEC) {
+        mflags |= MMU_USER_X;
+    }
+
+    for (uint64_t cur = va; cur < va + len; cur += PAGE_SIZE) {
+        void *pg = palloc_zero();
+        if (!pg) {
+            for (uint64_t u = va; u < cur; u += PAGE_SIZE) {
+                mmu_unmap_user_page(p->pagetable, u);
+            }
+            return -ENOMEM;
+        }
+        if (mmu_map_user_page(p->pagetable, cur, VIRT_TO_PHYS(pg), mflags) < 0) {
+            pfree(pg);
+            for (uint64_t u = va; u < cur; u += PAGE_SIZE) {
+                mmu_unmap_user_page(p->pagetable, u);
+            }
+            return -ENOMEM;
+        }
+    }
+
+    p->vmas[slot].start = va;
+    p->vmas[slot].len   = len;
+    p->vmas[slot].prot  = prot;
+    if (va == p->mmap_next) {
+        p->mmap_next = va + len;
+    }
+
+    tlb_flush_all();
+    return (int64_t)va;
+}
+
+static int64_t sys_munmap(struct proc *p, uint64_t addr, uint64_t length) {
+    if ((addr & (PAGE_SIZE - 1UL)) != 0 || length == 0 ||
+        addr < USER_VA_MIN || addr >= USER_VA_LIMIT) {
+        return -EINVAL;
+    }
+    uint64_t len = ALIGN_UP(length, PAGE_SIZE);
+    if (len == 0 || addr + len < addr || addr + len > USER_VA_LIMIT) {
+        return -EINVAL;
+    }
+    if (addr <= USER_SIGTRAMP_VA && addr + len > USER_SIGTRAMP_VA) {
+        return -EINVAL;
+    }
+
+    for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
+        mmu_unmap_user_page(p->pagetable, va);
+    }
+    vma_remove_range(p, addr, len);
+    if (addr >= USER_MMAP_BASE && addr + len == p->mmap_next) {
+        p->mmap_next = addr;
+    }
+    return 0;
+}
+
 void syscall_dispatch(struct trap_frame *tf) {
     struct proc *p = proc_current();
     uint64_t num = tf->x[8];
     uint64_t a0  = tf->x[0];
     uint64_t a1  = tf->x[1];
     uint64_t a2  = tf->x[2];
+    uint64_t a3  = tf->x[3];
     int64_t  ret = -ENOSYS;
 
     switch (num) {
@@ -191,7 +394,7 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_WAITPID: {
         int status = 0;
-        pid_t r = proc_waitpid((pid_t)a0, a1 ? &status : NULL);
+        pid_t r = proc_waitpid((pid_t)a0, a1 ? &status : NULL, (int)a2);
         if (r > 0 && a1 != 0) {
             if (copy_to_user(p, a1, &status, sizeof(status)) < 0) {
                 ret = -EFAULT;
@@ -410,6 +613,44 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = 0;
         break;
     }
+
+    case SYS_BRK:
+        ret = sys_brk(p, a0);
+        break;
+
+    case SYS_MMAP:
+        ret = sys_mmap(p, a0, a1, (uint32_t)a2, (uint32_t)a3);
+        break;
+
+    case SYS_MUNMAP:
+        ret = sys_munmap(p, a0, a1);
+        break;
+
+    case SYS_KILL:
+        ret = proc_kill((pid_t)a0, (int)a1);
+        break;
+
+    case SYS_SIGACTION: {
+        int sig = (int)a0;
+        uint64_t handler = a1;
+        if (sig <= 0 || sig >= NSIG || sig == SIGKILL) {
+            ret = -EINVAL;
+            break;
+        }
+        uint64_t old = p->sig_handlers[sig];
+        p->sig_handlers[sig] = handler;
+        ret = (int64_t)old;
+        break;
+    }
+
+    case SYS_SIGRETURN:
+        proc_sigreturn(tf);
+        return;
+
+    case SYS_TCSETPGRP:
+        proc_set_fg_pid((pid_t)a0);
+        ret = 0;
+        break;
 
     case SYS_UNAME: {
         struct malix_utsname u;

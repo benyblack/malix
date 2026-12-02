@@ -493,6 +493,9 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
         if (p->writers == 0) {
             return 0; /* EOF */
         }
+        if (proc_current() && proc_current()->sig_pending != 0) {
+            return -EINTR;
+        }
         proc_sleep(p);
     }
     size_t n = 0;
@@ -512,6 +515,9 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count) {
             return n > 0 ? (ssize_t)n : -EPIPE;
         }
         if (p->wpos - p->rpos == PIPE_BUF_SIZE) {
+            if (proc_current() && proc_current()->sig_pending != 0) {
+                return n > 0 ? (ssize_t)n : -EINTR;
+            }
             proc_wakeup(p);
             proc_sleep(p);
             continue;
@@ -536,7 +542,11 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
             return 0;
         }
         char *d = (char *)buf;
-        d[0] = uart_getc();
+        int first = uart_getc();
+        if (first < 0) {
+            return first;
+        }
+        d[0] = (char)first;
         size_t n = 1;
         while (n < count) {
             int c = uart_getc_nonblock();

@@ -12,10 +12,12 @@
 #define PTE_AP_EL0_RW  (1UL << 6)
 #define PTE_AP_EL1_RO  (2UL << 6)
 #define PTE_AP_EL0_RO  (3UL << 6)
+#define PTE_AP_MASK    (3UL << 6)
 #define PTE_SH_INNER   (3UL << 8)
 #define PTE_AF         (1UL << 10)
 #define PTE_PXN        (1UL << 53)
 #define PTE_UXN        (1UL << 54)
+#define PTE_COW        (1UL << 55) /* Software Copy-on-Write bit */
 #define PTE_ADDR_MASK  0x0000FFFFFFFFF000UL
 
 #define ATTR_DEVICE    0U
@@ -25,71 +27,97 @@
 #define L2_INDEX(va)   (((va) >> 21) & 0x1FFUL)
 #define L3_INDEX(va)   (((va) >> 12) & 0x1FFUL)
 
+/* Number of L1 entries covered by [0, USER_VA_LIMIT) (2 GiB = L1[0..1]) */
+#define USER_L1_COUNT  2
+
+extern const uint8_t sigtramp_code[];
+extern const uint8_t sigtramp_code_end[];
+
 static uint64_t *kernel_l1;
+static void     *sigtramp_page;
 
-static void init_kernel_entries(uint64_t *l1) {
-    /* L1[0]: 0x0000_0000 - 0x3FFF_FFFF (1 GiB Device MMIO, EL1 RW only) */
-    l1[0] = 0x00000000UL | PTE_VALID | PTE_ATTR(ATTR_DEVICE) |
-            PTE_AP_EL1_RW | PTE_AF | PTE_PXN | PTE_UXN;
+static bool table_is_empty(const uint64_t *tbl) {
+    for (int i = 0; i < 512; i++) {
+        if (tbl[i] & PTE_VALID) {
+            return false;
+        }
+    }
+    return true;
+}
 
-    /* L1[1]: 0x4000_0000 - 0x7FFF_FFFF (1 GiB Normal WB RAM, EL1 RWX, EL0 none) */
-    l1[1] = 0x40000000UL | PTE_VALID | PTE_ATTR(ATTR_NORMAL) |
-            PTE_AP_EL1_RW | PTE_SH_INNER | PTE_AF | PTE_UXN;
+static uint64_t *walk_or_alloc_l3(uint64_t *l1, uint64_t i1, uint64_t i2) {
+    uint64_t *l2;
+    if (!(l1[i1] & PTE_VALID)) {
+        l2 = (uint64_t *)palloc_zero();
+        if (!l2) {
+            return NULL;
+        }
+        l1[i1] = (VIRT_TO_PHYS(l2) & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+    } else {
+        l2 = (uint64_t *)PHYS_TO_VIRT(l1[i1] & PTE_ADDR_MASK);
+    }
+
+    uint64_t *l3;
+    if (!(l2[i2] & PTE_VALID)) {
+        l3 = (uint64_t *)palloc_zero();
+        if (!l3) {
+            return NULL;
+        }
+        l2[i2] = (VIRT_TO_PHYS(l3) & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+    } else {
+        l3 = (uint64_t *)PHYS_TO_VIRT(l2[i2] & PTE_ADDR_MASK);
+    }
+
+    return l3;
+}
+
+static uint64_t *lookup_pte(uint64_t *l1, uint64_t va) {
+    if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
+        return NULL;
+    }
+    uint64_t e1 = l1[L1_INDEX(va)];
+    if (!(e1 & PTE_VALID)) {
+        return NULL;
+    }
+    uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(e1 & PTE_ADDR_MASK);
+    uint64_t e2 = l2[L2_INDEX(va)];
+    if (!(e2 & PTE_VALID)) {
+        return NULL;
+    }
+    uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(e2 & PTE_ADDR_MASK);
+    return &l3[L3_INDEX(va)];
 }
 
 void mmu_init(void) {
+    /* MMU is already active via boot.S (TTBR1_EL1 maps high-half kernel).
+     * Replace the temporary identity TTBR0_EL1 with an empty user L1 table. */
     kernel_l1 = (uint64_t *)palloc_zero();
     if (!kernel_l1) {
         kpanic("mmu_init: out of memory");
     }
-    init_kernel_entries(kernel_l1);
 
-    /* Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WB WA (0xFF) */
-    uint64_t mair = (0xFFUL << 8) | 0x00UL;
+    sigtramp_page = palloc_zero();
+    if (!sigtramp_page) {
+        kpanic("mmu_init: out of memory for sigtramp");
+    }
+    size_t tramp_len = (size_t)(sigtramp_code_end - sigtramp_code);
+    memcpy(sigtramp_page, sigtramp_code, tramp_len);
+    icache_flush_all();
 
-    /* 39-bit VA (T0SZ=25), 4 KiB granule (TG0=0), WB WA, Inner Shareable,
-     * TTBR1 disabled (EPD1=1), 40-bit PA (IPS=2) */
-    uint64_t tcr = (25UL << 0) |
-                   (1UL << 8)  |
-                   (1UL << 10) |
-                   (3UL << 12) |
-                   (0UL << 14) |
-                   (1UL << 23) |
-                   (2UL << 32);
-
-    __asm__ volatile(
-        "msr mair_el1, %0\n\t"
-        "msr tcr_el1, %1\n\t"
-        "msr ttbr0_el1, %2\n\t"
-        "isb\n\t"
-        "tlbi vmalle1\n\t"
-        "dsb ish\n\t"
-        "isb\n\t"
-        :: "r"(mair), "r"(tcr), "r"((uint64_t)kernel_l1) : "memory"
-    );
-
-    uint64_t sctlr;
-    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr |= (1UL << 0) | (1UL << 2) | (1UL << 12); /* M, C, I */
-    sctlr &= ~(1UL << 1);                           /* Clear A */
-    __asm__ volatile(
-        "msr sctlr_el1, %0\n\t"
-        "isb\n\t"
-        :: "r"(sctlr) : "memory"
-    );
+    write_ttbr0(VIRT_TO_PHYS(kernel_l1));
 }
 
 uint64_t *mmu_kernel_pt(void) {
     return kernel_l1;
 }
 
+void *mmu_sigtramp_page(void) {
+    return sigtramp_page;
+}
+
 uint64_t *mmu_create_user_pt(void) {
-    uint64_t *l1 = (uint64_t *)palloc_zero();
-    if (!l1) {
-        return NULL;
-    }
-    init_kernel_entries(l1);
-    return l1;
+    /* Pure EL0 TTBR0 table — kernel lives exclusively in TTBR1_EL1 */
+    return (uint64_t *)palloc_zero();
 }
 
 void mmu_destroy_user_pt(uint64_t *l1) {
@@ -97,17 +125,19 @@ void mmu_destroy_user_pt(uint64_t *l1) {
         return;
     }
 
-    /* User address space resides exclusively under L1[2] */
-    if (l1[2] & PTE_VALID) {
-        uint64_t *l2 = (uint64_t *)(l1[2] & PTE_ADDR_MASK);
-        for (int i = 0; i < 512; i++) {
-            if (!(l2[i] & PTE_VALID)) {
+    for (int i1 = 0; i1 < USER_L1_COUNT; i1++) {
+        if (!(l1[i1] & PTE_VALID)) {
+            continue;
+        }
+        uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l1[i1] & PTE_ADDR_MASK);
+        for (int i2 = 0; i2 < 512; i2++) {
+            if (!(l2[i2] & PTE_VALID)) {
                 continue;
             }
-            uint64_t *l3 = (uint64_t *)(l2[i] & PTE_ADDR_MASK);
-            for (int j = 0; j < 512; j++) {
-                if (l3[j] & PTE_VALID) {
-                    pfree((void *)(l3[j] & PTE_ADDR_MASK));
+            uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[i2] & PTE_ADDR_MASK);
+            for (int i3 = 0; i3 < 512; i3++) {
+                if (l3[i3] & PTE_VALID) {
+                    pfree((void *)PHYS_TO_VIRT(l3[i3] & PTE_ADDR_MASK));
                 }
             }
             pfree(l3);
@@ -118,108 +148,164 @@ void mmu_destroy_user_pt(uint64_t *l1) {
 }
 
 int mmu_map_user_page(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags) {
-    if (!l1 || va < USER_VA_BASE || va >= USER_VA_LIMIT) {
+    if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
         return -EINVAL;
     }
     va = ALIGN_DOWN(va, PAGE_SIZE);
     pa = ALIGN_DOWN(pa, PAGE_SIZE);
 
-    uint64_t i1 = L1_INDEX(va);
-    uint64_t i2 = L2_INDEX(va);
-    uint64_t i3 = L3_INDEX(va);
-
-    uint64_t *l2;
-    if (!(l1[i1] & PTE_VALID)) {
-        l2 = (uint64_t *)palloc_zero();
-        if (!l2) {
-            return -ENOMEM;
-        }
-        l1[i1] = ((uint64_t)l2 & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
-    } else {
-        l2 = (uint64_t *)(l1[i1] & PTE_ADDR_MASK);
-    }
-
-    uint64_t *l3;
-    if (!(l2[i2] & PTE_VALID)) {
-        l3 = (uint64_t *)palloc_zero();
-        if (!l3) {
-            return -ENOMEM;
-        }
-        l2[i2] = ((uint64_t)l3 & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
-    } else {
-        l3 = (uint64_t *)(l2[i2] & PTE_ADDR_MASK);
+    uint64_t *l3 = walk_or_alloc_l3(l1, L1_INDEX(va), L2_INDEX(va));
+    if (!l3) {
+        return -ENOMEM;
     }
 
     uint64_t ap  = (flags & MMU_USER_RW) ? PTE_AP_EL0_RW : PTE_AP_EL0_RO;
     uint64_t uxn = (flags & MMU_USER_X) ? 0UL : PTE_UXN;
 
-    l3[i3] = (pa & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE |
-             PTE_ATTR(ATTR_NORMAL) | PTE_SH_INNER | PTE_AF |
-             PTE_PXN | ap | uxn;
+    l3[L3_INDEX(va)] = (pa & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE |
+                       PTE_ATTR(ATTR_NORMAL) | PTE_SH_INNER | PTE_AF |
+                       PTE_PXN | ap | uxn;
     return 0;
 }
 
-int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
-    if (!(src_l1[2] & PTE_VALID)) {
+int mmu_unmap_user_page(uint64_t *l1, uint64_t va) {
+    if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
+        return 0;
+    }
+    uint64_t i1 = L1_INDEX(va);
+    if (!(l1[i1] & PTE_VALID)) {
+        return 0;
+    }
+    uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l1[i1] & PTE_ADDR_MASK);
+    uint64_t i2 = L2_INDEX(va);
+    if (!(l2[i2] & PTE_VALID)) {
+        return 0;
+    }
+    uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[i2] & PTE_ADDR_MASK);
+    uint64_t i3 = L3_INDEX(va);
+    if (!(l3[i3] & PTE_VALID)) {
         return 0;
     }
 
-    uint64_t *src_l2 = (uint64_t *)(src_l1[2] & PTE_ADDR_MASK);
-    for (int i = 0; i < 512; i++) {
-        if (!(src_l2[i] & PTE_VALID)) {
+    uint64_t pa = l3[i3] & PTE_ADDR_MASK;
+    l3[i3] = 0;
+    pfree((void *)PHYS_TO_VIRT(pa));
+
+    if (table_is_empty(l3)) {
+        l2[i2] = 0;
+        pfree(l3);
+        if (table_is_empty(l2)) {
+            l1[i1] = 0;
+            pfree(l2);
+        }
+    }
+
+    tlb_flush_all();
+    return 1;
+}
+
+int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
+    if (!dst_l1 || !src_l1) {
+        return -EINVAL;
+    }
+
+    for (int i1 = 0; i1 < USER_L1_COUNT; i1++) {
+        if (!(src_l1[i1] & PTE_VALID)) {
             continue;
         }
-        uint64_t *src_l3 = (uint64_t *)(src_l2[i] & PTE_ADDR_MASK);
-        for (int j = 0; j < 512; j++) {
-            uint64_t pte = src_l3[j];
-            if (!(pte & PTE_VALID)) {
+        uint64_t *src_l2 = (uint64_t *)PHYS_TO_VIRT(src_l1[i1] & PTE_ADDR_MASK);
+        for (int i2 = 0; i2 < 512; i2++) {
+            if (!(src_l2[i2] & PTE_VALID)) {
                 continue;
             }
-            void *src_page = (void *)(pte & PTE_ADDR_MASK);
-            void *dst_page = palloc();
-            if (!dst_page) {
-                return -ENOMEM;
-            }
-            memcpy(dst_page, src_page, PAGE_SIZE);
+            uint64_t *src_l3 = (uint64_t *)PHYS_TO_VIRT(src_l2[i2] & PTE_ADDR_MASK);
+            for (int i3 = 0; i3 < 512; i3++) {
+                uint64_t pte = src_l3[i3];
+                if (!(pte & PTE_VALID)) {
+                    continue;
+                }
 
-            uint64_t va = USER_VA_BASE + ((uint64_t)i << 21) + ((uint64_t)j << 12);
-            uint32_t flags = 0;
-            uint64_t ap = pte & (3UL << 6);
-            flags |= (ap == PTE_AP_EL0_RW) ? MMU_USER_RW : MMU_USER_RO;
-            if (!(pte & PTE_UXN)) {
-                flags |= MMU_USER_X;
-            }
-            int rc = mmu_map_user_page(dst_l1, va, (uint64_t)dst_page, flags);
-            if (rc < 0) {
-                pfree(dst_page);
-                return rc;
+                uint64_t *dst_l3 = walk_or_alloc_l3(dst_l1, (uint64_t)i1, (uint64_t)i2);
+                if (!dst_l3) {
+                    tlb_flush_all();
+                    return -ENOMEM;
+                }
+
+                /* True Copy-on-Write: demote writable pages to RO + PTE_COW */
+                if ((pte & PTE_AP_MASK) == PTE_AP_EL0_RW) {
+                    pte = (pte & ~PTE_AP_MASK) | PTE_AP_EL0_RO | PTE_COW;
+                    src_l3[i3] = pte;
+                }
+
+                dst_l3[i3] = pte;
+                page_ref_inc((void *)PHYS_TO_VIRT(pte & PTE_ADDR_MASK));
             }
         }
     }
+
+    tlb_flush_all();
+    return 0;
+}
+
+int mmu_handle_cow_fault(uint64_t *l1, uint64_t fault_va) {
+    uint64_t *ptep = lookup_pte(l1, fault_va);
+    if (!ptep) {
+        return -1;
+    }
+    uint64_t pte = *ptep;
+    if (!(pte & PTE_VALID) || !(pte & PTE_COW)) {
+        return -1;
+    }
+
+    uint64_t old_pa = pte & PTE_ADDR_MASK;
+    void    *old_va = (void *)PHYS_TO_VIRT(old_pa);
+
+    if (page_ref_get(old_va) == 1) {
+        /* Sole remaining reference: upgrade back to writable in place */
+        *ptep = (pte & ~(PTE_AP_MASK | PTE_COW)) | PTE_AP_EL0_RW;
+    } else {
+        void *new_va = palloc();
+        if (!new_va) {
+            return -ENOMEM;
+        }
+        memcpy(new_va, old_va, PAGE_SIZE);
+        uint64_t new_pa = VIRT_TO_PHYS(new_va);
+        *ptep = (pte & ~(PTE_ADDR_MASK | PTE_AP_MASK | PTE_COW)) |
+                (new_pa & PTE_ADDR_MASK) | PTE_AP_EL0_RW;
+        pfree(old_va);
+    }
+
+    tlb_flush_all();
     return 0;
 }
 
 uint64_t mmu_lookup_pa(uint64_t *l1, uint64_t va) {
-    if (!l1 || va < USER_VA_BASE || va >= USER_VA_LIMIT) {
+    uint64_t *ptep = lookup_pte(l1, va);
+    if (!ptep || !(*ptep & PTE_VALID)) {
         return 0;
     }
-    uint64_t e1 = l1[L1_INDEX(va)];
-    if (!(e1 & PTE_VALID)) {
+    return (*ptep & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
+}
+
+uint64_t mmu_lookup_pa_write(uint64_t *l1, uint64_t va) {
+    uint64_t *ptep = lookup_pte(l1, va);
+    if (!ptep || !(*ptep & PTE_VALID)) {
         return 0;
     }
-    uint64_t *l2 = (uint64_t *)(e1 & PTE_ADDR_MASK);
-    uint64_t e2 = l2[L2_INDEX(va)];
-    if (!(e2 & PTE_VALID)) {
-        return 0;
+    uint64_t pte = *ptep;
+    if ((pte & PTE_AP_MASK) == PTE_AP_EL0_RW) {
+        return (pte & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
     }
-    uint64_t *l3 = (uint64_t *)(e2 & PTE_ADDR_MASK);
-    uint64_t e3 = l3[L3_INDEX(va)];
-    if (!(e3 & PTE_VALID)) {
-        return 0;
+    if (pte & PTE_COW) {
+        if (mmu_handle_cow_fault(l1, va) < 0) {
+            return 0;
+        }
+        pte = *ptep;
+        return (pte & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
     }
-    return (e3 & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
+    return 0;
 }
 
 void mmu_switch(uint64_t *l1) {
-    write_ttbr0((uint64_t)(l1 ? l1 : kernel_l1));
+    write_ttbr0(VIRT_TO_PHYS(l1 ? l1 : kernel_l1));
 }
