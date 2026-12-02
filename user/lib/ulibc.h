@@ -38,6 +38,7 @@ int          munmap(void *addr, size_t length);
 int          kill(pid_t pid, int sig);
 sighandler_t signal(int sig, sighandler_t handler);
 int          tcsetpgrp(pid_t pid);
+int          ioctl(int fd, uint32_t req, uint64_t arg);
 
 int          uname(struct malix_utsname *u);
 int          ps(struct malix_procinfo *buf, int max_count);

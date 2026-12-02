@@ -31,6 +31,7 @@
 #define SYS_SIGACTION 26
 #define SYS_SIGRETURN 27
 #define SYS_TCSETPGRP 28
+#define SYS_IOCTL     29
 
 #define SYS_UNAME    30
 #define SYS_PS       31
