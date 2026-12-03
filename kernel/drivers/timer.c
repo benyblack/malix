@@ -1,5 +1,6 @@
 #include "timer.h"
 #include "arch.h"
+#include "board.h"
 #include "gic.h"
 #include "proc.h"
 #include "smp.h"
@@ -25,7 +26,7 @@ void timer_init_cpu(void) {
     write_cntp_tval(tick_interval);
     /* Enable EL1 physical timer, unmasked */
     write_cntp_ctl(1UL);
-    gic_enable_irq(IRQ_TIMER_PHYS);
+    gic_enable_irq(g_board.timer_irq);
 }
 
 void timer_init(void) {

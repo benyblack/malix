@@ -1,12 +1,13 @@
 #include "mm.h"
 #include "arch.h"
+#include "board.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "spinlock.h"
 
 extern char __kernel_end[];
 
-#define MAX_RAM_PAGES (RAM_SIZE / PAGE_SIZE)
+#define MM_MAX_RAM_SIZE   (512UL * 1024UL * 1024UL)
 #define PAGE_REF_RESERVED 0xFFFFU
 
 struct free_page {
@@ -15,7 +16,10 @@ struct free_page {
 
 static struct spinlock   mm_lock = SPINLOCK_INIT;
 static struct free_page *free_list;
-static uint16_t          page_ref[MAX_RAM_PAGES];
+static uintptr_t         mm_ram_base;
+static uintptr_t         mm_ram_end;
+static size_t            mm_ram_pages;
+static uint16_t         *page_ref;
 static size_t            alloc_start_idx;
 static uint64_t          total_pages;
 static uint64_t          free_pages;
@@ -23,28 +27,56 @@ static uint64_t          free_pages;
 static inline size_t page_to_idx(void *va) {
     uintptr_t addr = (uintptr_t)va;
     if ((addr & (PAGE_SIZE - 1UL)) != 0 ||
-        addr < PHYS_TO_VIRT(RAM_BASE) ||
-        addr >= PHYS_TO_VIRT(RAM_END)) {
+        addr < PHYS_TO_VIRT(mm_ram_base) ||
+        addr >= PHYS_TO_VIRT(mm_ram_end)) {
         kpanic("mm: invalid page va 0x%lx", addr);
     }
-    return (size_t)((VIRT_TO_PHYS(addr) - RAM_BASE) >> PAGE_SHIFT);
+    return (size_t)((VIRT_TO_PHYS(addr) - mm_ram_base) >> PAGE_SHIFT);
 }
 
 void mm_init(void) {
-    uintptr_t start_pa = ALIGN_UP(VIRT_TO_PHYS((uintptr_t)__kernel_end), PAGE_SIZE);
-    uintptr_t end_pa   = ALIGN_DOWN(RAM_END, PAGE_SIZE);
+    uintptr_t rbase = ALIGN_UP(g_board.ram_base, PAGE_SIZE);
+    uint64_t  rsize = g_board.ram_size;
+    if (rsize > MM_MAX_RAM_SIZE) {
+        rsize = MM_MAX_RAM_SIZE;
+    }
+    /* Keep physical RAM inside the 3 GiB TTBR1 Normal RAM window (0..0xC0000000) */
+    if (rbase < 0xC0000000UL && rsize > 0xC0000000UL - rbase) {
+        rsize = 0xC0000000UL - rbase;
+    }
 
-    if (start_pa < RAM_BASE || start_pa >= end_pa) {
-        kpanic("mm_init: invalid memory range 0x%lx..0x%lx", start_pa, end_pa);
+    uintptr_t end_pa = ALIGN_DOWN(rbase + rsize, PAGE_SIZE);
+    if (end_pa <= rbase) {
+        kpanic("mm_init: invalid RAM range 0x%lx..0x%lx", rbase, end_pa);
+    }
+
+    mm_ram_base  = rbase;
+    mm_ram_end   = end_pa;
+    mm_ram_pages = (size_t)((mm_ram_end - mm_ram_base) >> PAGE_SHIFT);
+
+    uintptr_t kernel_end_pa = ALIGN_UP(VIRT_TO_PHYS((uintptr_t)__kernel_end), PAGE_SIZE);
+    if (kernel_end_pa < mm_ram_base || kernel_end_pa >= mm_ram_end) {
+        kpanic("mm_init: kernel end 0x%lx outside RAM 0x%lx..0x%lx",
+               kernel_end_pa, mm_ram_base, mm_ram_end);
+    }
+
+    /* Reserve dynamic page_ref[] immediately after __kernel_end */
+    size_t    ref_bytes = mm_ram_pages * sizeof(uint16_t);
+    uintptr_t ref_pa    = kernel_end_pa;
+    uintptr_t start_pa  = ALIGN_UP(ref_pa + ref_bytes, PAGE_SIZE);
+    if (start_pa >= mm_ram_end) {
+        kpanic("mm_init: insufficient RAM for page_ref (%lu bytes)", (uint64_t)ref_bytes);
     }
 
     spin_init(&mm_lock);
-    free_list = NULL;
+    free_list   = NULL;
     total_pages = 0;
-    free_pages = 0;
-    memset(page_ref, 0, sizeof(page_ref));
+    free_pages  = 0;
 
-    alloc_start_idx = (size_t)((start_pa - RAM_BASE) >> PAGE_SHIFT);
+    page_ref = (uint16_t *)PHYS_TO_VIRT(ref_pa);
+    memset(page_ref, 0, ref_bytes);
+
+    alloc_start_idx = (size_t)((start_pa - mm_ram_base) >> PAGE_SHIFT);
     for (size_t i = 0; i < alloc_start_idx; i++) {
         page_ref[i] = PAGE_REF_RESERVED;
     }
@@ -102,7 +134,7 @@ void *palloc_contiguous(size_t npages) {
 
     size_t run = 0;
     size_t start_idx = 0;
-    for (size_t i = alloc_start_idx; i < MAX_RAM_PAGES; i++) {
+    for (size_t i = alloc_start_idx; i < mm_ram_pages; i++) {
         if (page_ref[i] == 0) {
             if (run == 0) {
                 start_idx = i;
@@ -121,7 +153,7 @@ void *palloc_contiguous(size_t npages) {
         return NULL;
     }
 
-    uintptr_t first_va = PHYS_TO_VIRT(RAM_BASE + ((uintptr_t)start_idx << PAGE_SHIFT));
+    uintptr_t first_va = PHYS_TO_VIRT(mm_ram_base + ((uintptr_t)start_idx << PAGE_SHIFT));
     uintptr_t last_va  = first_va + npages * PAGE_SIZE;
 
     size_t removed = 0;

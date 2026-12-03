@@ -1,15 +1,10 @@
 #include "virtio.h"
 #include "arch.h"
+#include "board.h"
 #include "gic.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
-
-/* Default QEMU virt VirtIO-MMIO slot geometry */
-#define QEMU_VIRTIO_BASE   0x0A000000UL
-#define QEMU_VIRTIO_STRIDE 0x00000200UL
-#define QEMU_VIRTIO_COUNT  32U
-#define QEMU_VIRTIO_IRQ0   48U
 
 static struct virtio_dev devs[VIRTIO_MAX_DEVS];
 static uint32_t          num_devs;
@@ -44,8 +39,11 @@ void virtio_probe_all(void) {
     memset(devs, 0, sizeof(devs));
     num_devs = 0;
 
-    for (uint32_t i = 0; i < QEMU_VIRTIO_COUNT && num_devs < VIRTIO_MAX_DEVS; i++) {
-        uint64_t pa = QEMU_VIRTIO_BASE + (uint64_t)i * QEMU_VIRTIO_STRIDE;
+    for (uint32_t i = 0; i < g_board.num_virtio && num_devs < VIRTIO_MAX_DEVS; i++) {
+        uint64_t pa = g_board.virtio[i].base;
+        if (pa == 0) {
+            continue;
+        }
         uintptr_t va = PHYS_TO_VIRT(pa);
 
         uint32_t magic = mmio_read32(va + VIRTIO_MMIO_MAGIC_VALUE);
@@ -61,7 +59,7 @@ void virtio_probe_all(void) {
         struct virtio_dev *d = &devs[num_devs++];
         d->base      = va;
         d->phys_base = pa;
-        d->irq       = QEMU_VIRTIO_IRQ0 + i;
+        d->irq       = g_board.virtio[i].irq;
         d->version   = ver;
         d->device_id = did;
         d->vendor_id = mmio_read32(va + VIRTIO_MMIO_VENDOR_ID);
@@ -70,6 +68,8 @@ void virtio_probe_all(void) {
 
     if (num_devs > 0) {
         kprintf("[virtio] discovered %u MMIO device(s)\n", num_devs);
+    } else {
+        kprintf("[virtio] no MMIO devices found\n");
     }
 }
 

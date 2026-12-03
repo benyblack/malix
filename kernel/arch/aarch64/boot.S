@@ -1,3 +1,5 @@
+#include "board.h"
+
 .section .text.boot
 .global _start
 .global _secondary_entry
@@ -84,9 +86,11 @@ _start_entry:
     /* Validate x19 (DTB PA) before reading: 4-byte aligned and inside RAM window */
     tst x19, #3
     b.ne .Ldtb_ok
-    ldr x1, =0x40000000
+#if BOARD_RAM_BASE != 0
+    ldr x1, =BOARD_RAM_BASE
     cmp x19, x1
     b.lo .Ldtb_ok
+#endif
     mov x1, #0xC0000000
     cmp x19, x1
     b.hs .Ldtb_ok
@@ -202,24 +206,40 @@ _start_entry:
     ldr x2, =0x0060000000000401
     ldr x3, =0x0040000000000705
 
-    /* Early identity map in TTBR0: L1[1] -> PA 0x40000000 (1 GiB Normal WB RAM) */
-    mov x4, #0x40000000
+    /* Early identity map in TTBR0: 1 GiB Normal WB RAM covering BOARD_KERNEL_BASE */
+    mov x4, #(BOARD_TTBR0_L1_SLOT << 30)
     orr x5, x4, x3
-    str x5, [x0, #(1 * 8)]
+    str x5, [x0, #(BOARD_TTBR0_L1_SLOT * 8)]
 
-    /* High-half kernel direct map in TTBR1:
-     * L1[0]: 0xFFFFFF80_00000000 -> PA 0x00000000 (1 GiB Device MMIO)
-     * L1[1]: 0xFFFFFF80_40000000 -> PA 0x40000000 (1 GiB Normal WB RAM)
-     * L1[2]: 0xFFFFFF80_80000000 -> PA 0x80000000 (1 GiB Normal WB RAM)
-     * L1[3]: 0xFFFFFF80_C0000000 -> PA 0xC0000000 (1 GiB Device MMIO)
-     */
+    /* High-half kernel direct map in TTBR1 (PA 0..4 GiB, per-board RAM vs Device layout) */
+#if BOARD_L1_0_IS_RAM
+    str x3, [x1, #(0 * 8)]
+#else
     str x2, [x1, #(0 * 8)]
-    str x5, [x1, #(1 * 8)]
-    mov x4, #0x80000000
+#endif
+
+    mov x4, #0x40000000
+#if BOARD_L1_1_IS_RAM
     orr x5, x4, x3
-    str x5, [x1, #(2 * 8)]
-    mov x4, #0xC0000000
+#else
     orr x5, x4, x2
+#endif
+    str x5, [x1, #(1 * 8)]
+
+    mov x4, #0x80000000
+#if BOARD_L1_2_IS_RAM
+    orr x5, x4, x3
+#else
+    orr x5, x4, x2
+#endif
+    str x5, [x1, #(2 * 8)]
+
+    mov x4, #0xC0000000
+#if BOARD_L1_3_IS_RAM
+    orr x5, x4, x3
+#else
+    orr x5, x4, x2
+#endif
     str x5, [x1, #(3 * 8)]
 
     /* MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WB WA) */

@@ -1,5 +1,18 @@
 DOCKER_IMAGE := malix-dev
-BUILD_DIR    := build
+BOARD        ?= virt
+
+ifeq ($(BOARD),virt)
+  BUILD_DIR        := build
+  BOARD_CFLAGS     := -DBOARD_VIRT
+  KERNEL_PHYS_BASE := 0x40200000
+else ifeq ($(BOARD),raspi4b)
+  BUILD_DIR        := build-raspi4b
+  BOARD_CFLAGS     := -DBOARD_RASPI4B
+  KERNEL_PHYS_BASE := 0x00080000
+else
+  $(error Unsupported BOARD=$(BOARD); expected virt or raspi4b)
+endif
+
 KERNEL_ELF   := $(BUILD_DIR)/malix.elf
 KERNEL_IMG   := $(BUILD_DIR)/malix.img
 INITRD_TAR   := $(BUILD_DIR)/initrd.tar
@@ -41,7 +54,7 @@ COMMON_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror \
                  -mgeneral-regs-only -mno-outline-atomics \
                  -fno-omit-frame-pointer -Iinclude
 
-KCFLAGS := $(COMMON_CFLAGS) -Ikernel/include
+KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include
 UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
 ASFLAGS := -Iinclude -Ikernel/include -I$(BUILD_DIR)
 
@@ -63,6 +76,7 @@ KERNEL_C_SRCS := \
 	kernel/drivers/virtio_input.c \
 	kernel/net.c \
 	kernel/kmain.c \
+	kernel/board.c \
 	kernel/kprintf.c \
 	kernel/kstring.c \
 	kernel/fdt.c \
@@ -92,7 +106,7 @@ USER_LIB_OBJS := \
 USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test smptest kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
-.PHONY: all build image run test test-ext2 test-smp clean docker-image docker-shell
+.PHONY: all build image raspi4b run test test-ext2 test-smp test-image test-raspi4 clean docker-image docker-shell
 .SECONDARY:
 
 all: build
@@ -109,13 +123,16 @@ docker-shell: docker-ensure
 ifeq ($(USE_DOCKER),1)
 
 build: docker-ensure
-	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) build
 
 image: docker-ensure
-	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make image
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) image
+
+raspi4b: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=raspi4b build
 
 run: build
-	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make run
+	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) run
 
 test: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test
@@ -126,6 +143,12 @@ test-ext2: build
 test-smp: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-smp
 
+test-image: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-image
+
+test-raspi4: raspi4b
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-raspi4
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -134,6 +157,9 @@ else
 build: $(KERNEL_ELF) $(KERNEL_IMG)
 
 image: $(KERNEL_IMG)
+
+raspi4b:
+	$(MAKE) BOARD=raspi4b build
 
 run: $(KERNEL_ELF)
 	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."
@@ -147,6 +173,13 @@ test-ext2: $(KERNEL_ELF) $(DISK_IMG)
 
 test-smp: $(KERNEL_ELF)
 	python3 scripts/test_smp.py $(KERNEL_ELF)
+
+test-image: $(KERNEL_IMG)
+	python3 scripts/test_image.py $(KERNEL_IMG)
+
+test-raspi4:
+	$(MAKE) BOARD=raspi4b build
+	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -203,7 +236,7 @@ $(BUILD_DIR)/obj/%.o: %.c
 
 $(KERNEL_ELF): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
-	$(CC) -nostdlib -static -no-pie -T kernel/linker.ld -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
+	$(CC) -nostdlib -static -no-pie -T kernel/linker.ld -Wl,--defsym=KERNEL_PHYS_BASE=$(KERNEL_PHYS_BASE) -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
 		$(KERNEL_OBJS) -o $@
 	@ls -lh $@
 
