@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""End-to-end native macOS Apple Silicon (Virtualization.framework) test for Malix."""
+
+import os
+import platform
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import time
+import tty
+
+
+class VmSession:
+    def __init__(self, launcher: str, kernel_img: str, cpus: int = 2, mem_mib: int = 128) -> None:
+        self.master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        cmd = [
+            launcher,
+            "--kernel", kernel_img,
+            "--cpus", str(cpus),
+            "--mem", str(mem_mib),
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        self.transcript: list[str] = []
+
+    def read_until(self, marker: str, timeout: float = 15.0) -> str:
+        buf = ""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            rlist, _, _ = select.select([self.master_fd], [], [], min(remaining, 0.2))
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                buf += text
+                self.transcript.append(text)
+                if marker in buf:
+                    return buf
+            elif self.proc.poll() is not None:
+                break
+        raise RuntimeError(
+            f"Timed out waiting for {marker!r}.\n--- Captured ---\n{buf}\n"
+            f"--- Full transcript ---\n{''.join(self.transcript)}"
+        )
+
+    def send(self, line: str) -> None:
+        os.write(self.master_fd, (line + "\n").encode("utf-8"))
+
+    def run_cmd(self, cmd: str, expect: list[str], prompt: str = "malix:/# ",
+                timeout: float = 15.0) -> str:
+        self.send(cmd)
+        out = self.read_until(prompt, timeout=timeout)
+        if "[KERNEL PANIC]" in out:
+            raise AssertionError(f"Kernel panic during {cmd!r}:\n{out}")
+        for needle in expect:
+            if needle not in out:
+                raise AssertionError(
+                    f"Command {cmd!r}: expected {needle!r} in output:\n{out}"
+                )
+        return out
+
+    def wait_exit(self, timeout: float = 10.0) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rc = self.proc.poll()
+            if rc is not None:
+                return rc
+            rlist, _, _ = select.select([self.master_fd], [], [], 0.1)
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                    if chunk:
+                        self.transcript.append(chunk.decode("utf-8", errors="replace"))
+                except OSError:
+                    pass
+        self.proc.kill()
+        raise RuntimeError("malix-vm did not exit after poweroff")
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        os.close(self.master_fd)
+
+
+def parse_free_pages(free_output: str) -> int:
+    m = re.search(r"Pages\(4K\):\s+(\d+)\s+(\d+)\s+(\d+)", free_output)
+    if not m:
+        raise AssertionError(f"Could not parse Pages(4K) from free output:\n{free_output}")
+    return int(m.group(3))
+
+
+def verify_image_header(img_path: str) -> None:
+    data = open(img_path, "rb").read()
+    assert len(data) >= 64, f"Image too small: {len(data)} bytes"
+    code0, code1, text_off, img_sz, flags, r2, r3, r4, magic, r5 = struct.unpack(
+        "<IIQQQQQQ4sI", data[:64]
+    )
+    assert (code0 >> 26) == 0x05, f"code0 is not an AArch64 B instruction: 0x{code0:08x}"
+    assert code1 == 0, f"expected code1=0, got 0x{code1:08x}"
+    assert text_off == 0, f"expected text_offset=0, got 0x{text_off:x}"
+    assert img_sz > len(data), f"image_size 0x{img_sz:x} must cover .bss (> 0x{len(data):x})"
+    assert flags == 0xA, f"expected flags=0xA (LE, 4 KiB pages, anywhere in RAM), got 0x{flags:x}"
+    assert magic == b"ARM\x64", f"bad Image magic: {magic!r}"
+    assert (r2, r3, r4, r5) == (0, 0, 0, 0), "non-zero reserved header fields"
+    print(f"[pass] ARM64 Image header verified (size=0x{len(data):x}, image_size=0x{img_sz:x}, flags=0x{flags:x})")
+
+
+def run_2cpu_suite(launcher: str, kernel_img: str) -> None:
+    sess = VmSession(launcher, kernel_img, cpus=2, mem_mib=128)
+    try:
+        print("[test-vm] Booting Malix natively on Apple Silicon (2 vCPUs, 128 MiB)...")
+        boot = sess.read_until("malix:/# ", timeout=15.0)
+        assert "[KERNEL PANIC]" not in boot, f"Kernel panic during boot:\n{boot}"
+        assert "[boot] Malix 0.1.0 (aarch64) starting at EL1" in boot, f"Missing boot banner:\n{boot}"
+        assert "load=0x70000000 link=0x70000000" in boot, f"Unexpected load/link addr:\n{boot}"
+        assert "[fdt]" in boot, f"Missing [fdt] line:\n{boot}"
+        assert "gicv3(d=0x10000000,r=0x10010000)" in boot, f"Missing GICv3 in [fdt]:\n{boot}"
+        assert "ram=0x70000000+0x8000000" in boot, f"Missing 128M RAM in [fdt]:\n{boot}"
+        assert "cpus=2" in boot, f"Missing cpus=2 in [fdt]:\n{boot}"
+        assert "psci=hvc" in boot, f"Missing psci=hvc in [fdt]:\n{boot}"
+        assert "(defaults)" not in boot, f"Expected live FDT, got defaults:\n{boot}"
+        assert "[irq]  GICv3 + VirtIO-PCI Console" in boot, f"Missing GICv3 + VirtIO-PCI IRQ line:\n{boot}"
+        assert "[smp]  CPU 1 online" in boot, f"CPU 1 failed to come online:\n{boot}"
+        assert "[smp]  2 CPUs online" in boot, f"Expected 2 CPUs online:\n{boot}"
+        assert "Welcome to Malix 0.1.0" in boot, f"Missing MOTD banner:\n{boot}"
+
+        for line in boot.splitlines():
+            if line.startswith("["):
+                print(f"  {line.strip()}")
+        print("[pass] Native Apple Silicon boot (EL1, L2 split TTBR1, live FDT, GICv3, VirtIO-PCI Console, 2 CPUs)")
+
+        free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+
+        uname_out = sess.run_cmd("uname -a", ["Malix", "SMP", "(2 CPUs)"])
+        uname_line = next((ln.strip() for ln in uname_out.splitlines() if "Malix" in ln), "")
+        print(f"[pass] uname -a: {uname_line}")
+
+        sess.run_cmd("ls /bin", ["init", "sh", "ls", "cat", "ps", "poweroff", "t1test", "smptest"])
+        sess.run_cmd("cat /etc/hostname", ["malix"])
+        sess.run_cmd("ps", ["PID", "PPID", "CPU", "STATE", "TICKS", "NAME", "init", "sh", "ps"])
+        sess.run_cmd("cat /proc/cpuinfo", [
+            "processor\t: 0",
+            "processor\t: 1",
+            "online_cpus\t: 2",
+        ])
+        print("[pass] Interactive VirtIO-PCI shell (ls /bin, /etc/hostname, ps CPU col, /proc/cpuinfo)")
+
+        sess.run_cmd("t1test", [
+            "[t1test] PASS heap_and_mmap",
+            "[t1test] PASS cow_fork",
+            "[t1test] PASS signals_and_wnohang",
+            "[t1test] ALL PASS",
+        ], timeout=15.0)
+        print("[pass] t1test (malloc/mmap, COW fork, signals+sigreturn, SIGKILL, WNOHANG)")
+
+        # Verify Ctrl-C interrupts a foreground process over VirtIO-PCI console RX IRQ
+        sess.send("t1test hang")
+        sess.read_until("[t1test] sleeping...", timeout=5.0)
+        os.write(sess.master_fd, b"\x03")
+        ctrlc_out = sess.read_until("malix:/# ", timeout=5.0)
+        assert "^C" in ctrlc_out, f"Expected ^C in output:\n{ctrlc_out}"
+        print("[pass] Ctrl-C foreground SIGINT over VirtIO-PCI console")
+
+        free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+        assert free_before == free_after, (
+            f"Memory leak detected on applevz (2 CPUs): before={free_before}, after={free_after}"
+        )
+        print(f"[pass] Zero leaked physical pages ({free_after} free pages)")
+
+        sess.send("poweroff")
+        rc = sess.wait_exit(timeout=10.0)
+        assert rc == 0, f"Expected malix-vm exit code 0, got {rc}"
+        full = "".join(sess.transcript)
+        assert "[KERNEL PANIC]" not in full, f"Kernel panic detected:\n{full}"
+        assert "Powering off Malix..." in full
+        print("[pass] PSCI HVC poweroff (clean malix-vm exit code 0)")
+    finally:
+        sess.close()
+
+
+def run_4cpu_smp_check(launcher: str, kernel_img: str) -> None:
+    sess = VmSession(launcher, kernel_img, cpus=4, mem_mib=128)
+    try:
+        print("\n[test-vm] Booting Malix natively on Apple Silicon (4 vCPUs, 128 MiB)...")
+        boot = sess.read_until("malix:/# ", timeout=15.0)
+        assert "[KERNEL PANIC]" not in boot, f"Kernel panic during 4-CPU boot:\n{boot}"
+        assert "cpus=4" in boot, f"Missing cpus=4 in [fdt]:\n{boot}"
+        assert "[smp]  CPU 1 online" in boot, f"CPU 1 failed:\n{boot}"
+        assert "[smp]  CPU 2 online" in boot, f"CPU 2 failed:\n{boot}"
+        assert "[smp]  CPU 3 online" in boot, f"CPU 3 failed:\n{boot}"
+        assert "[smp]  4 CPUs online" in boot, f"Expected 4 CPUs online:\n{boot}"
+        print("[pass] 4 native Apple Silicon vCPUs online via PSCI HVC + GICv3")
+
+        sess.run_cmd("uname -a", ["Malix", "SMP", "(4 CPUs)"])
+        sess.run_cmd("cat /proc/cpuinfo", [
+            "processor\t: 0",
+            "processor\t: 1",
+            "processor\t: 2",
+            "processor\t: 3",
+            "online_cpus\t: 4",
+        ])
+
+        free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+        smptest_out = sess.run_cmd("smptest", [
+            "[smptest] PASS parallel_cpu_burn",
+            "[smptest] PASS concurrent_stress",
+            "[smptest] ALL PASS",
+        ], timeout=25.0)
+        for line in smptest_out.splitlines():
+            if "[smptest]" in line:
+                print(f"  {line.strip()}")
+        free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+        assert free_before == free_after, (
+            f"Memory leak detected on applevz (4 CPUs): before={free_before}, after={free_after}"
+        )
+        print(f"[pass] 4-CPU smptest ALL PASS with zero leaked pages ({free_after} free pages)")
+
+        sess.send("poweroff")
+        rc = sess.wait_exit(timeout=10.0)
+        assert rc == 0, f"Expected malix-vm exit code 0, got {rc}"
+        full = "".join(sess.transcript)
+        assert "[KERNEL PANIC]" not in full, f"Kernel panic detected:\n{full}"
+        print("[pass] 4-CPU PSCI poweroff (clean exit code 0)")
+    finally:
+        sess.close()
+
+
+def main() -> int:
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        print("error: test_vm.py requires macOS on Apple Silicon (arm64)", file=sys.stderr)
+        return 2
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    launcher = sys.argv[1] if len(sys.argv) > 1 else os.path.join(repo_root, "build", "malix-vm")
+    kernel_img = sys.argv[2] if len(sys.argv) > 2 else os.path.join(repo_root, "build-applevz", "malix.img")
+
+    if not os.path.exists(launcher):
+        print(f"error: launcher not found: {launcher} (run 'make vm-build')", file=sys.stderr)
+        return 2
+    if not os.path.exists(kernel_img):
+        print(f"error: kernel image not found: {kernel_img} (run 'make vm-build')", file=sys.stderr)
+        return 2
+
+    verify_image_header(kernel_img)
+    run_2cpu_suite(launcher, kernel_img)
+    run_4cpu_smp_check(launcher, kernel_img)
+
+    print("\nAll Malix Apple Silicon Virtualization.framework tests passed!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
