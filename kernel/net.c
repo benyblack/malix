@@ -942,7 +942,7 @@ int net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out) {
             break;
         }
         struct proc *p = proc_current();
-        if (p && p->sig_pending != 0) {
+        if (p && sig_actionable_mask(p) != 0) {
             ping_waiting = false;
             return -EINTR;
         }
@@ -957,6 +957,11 @@ int net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out) {
         *rtt_ms_out = (uint32_t)(timer_uptime_ms() - t0);
     }
     return 0;
+}
+
+/* True when an address/lease was obtained (connect attempts can proceed) */
+bool net_has_link(void) {
+    return my_ip != 0;
 }
 
 struct socket *sock_create(int domain, int type, int proto) {
@@ -1068,7 +1073,7 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
             return child;
         }
         struct proc *p = proc_current();
-        if (p && p->sig_pending != 0) {
+        if (p && sig_actionable_mask(p) != 0) {
             spin_unlock(&net_lock);
             if (err_out) *err_out = -EINTR;
             return NULL;
@@ -1115,7 +1120,7 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
             break;
         }
         struct proc *p = proc_current();
-        if (p && p->sig_pending != 0) {
+        if (p && sig_actionable_mask(p) != 0) {
             return -EINTR;
         }
         proc_sleep_ticks(1);
@@ -1195,7 +1200,7 @@ ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
             return 0; /* EOF */
         }
         struct proc *p = proc_current();
-        if (p && p->sig_pending != 0) {
+        if (p && sig_actionable_mask(p) != 0) {
             spin_unlock(&net_lock);
             return -EINTR;
         }

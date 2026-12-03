@@ -10,14 +10,24 @@ typedef int64_t  off_t;
 typedef int32_t  pid_t;
 typedef uint32_t mode_t;
 
-/* File open flags */
-#define O_RDONLY   0x0000
-#define O_WRONLY   0x0001
-#define O_RDWR     0x0002
-#define O_ACCMODE  0x0003
-#define O_CREAT    0x0040
-#define O_TRUNC    0x0200
-#define O_APPEND   0x0400
+/* File open flags (Linux AArch64-compatible values, measured from glibc 2.41:
+ * O_CREAT 0x40 O_EXCL 0x80 O_NOCTTY 0x100 O_TRUNC 0x200 O_APPEND 0x400
+ * O_NONBLOCK 0x800 O_DIRECTORY 0x4000 O_NOFOLLOW 0x8000 O_CLOEXEC 0x80000) */
+#define O_RDONLY     0x0000
+#define O_WRONLY     0x0001
+#define O_RDWR       0x0002
+#define O_ACCMODE    0x0003
+#define O_CREAT      0x0040
+#define O_EXCL       0x0080
+#define O_NOCTTY     0x0100
+#define O_TRUNC      0x0200
+#define O_APPEND     0x0400
+#define O_NONBLOCK   0x0800
+#define O_DIRECTORY  0x4000
+#define O_NOFOLLOW   0x8000
+#define O_CLOEXEC    0x80000
+
+#define FD_CLOEXEC   1
 
 /* File types */
 #define FT_NONE    0
@@ -26,6 +36,7 @@ typedef uint32_t mode_t;
 #define FT_DEV     3
 #define FT_PIPE    4
 #define FT_SOCK    5
+#define FT_LNK     6
 
 /* Reboot commands */
 #define MALIX_REBOOT_POWEROFF 1
@@ -77,7 +88,7 @@ typedef uint32_t mode_t;
 #define SIGTTIN       21
 #define SIGTTOU       22
 #define SIGCHLD       17
-#define NSIG          32
+#define NSIG          64  /* room for Linux SIGRTMIN..SIGRTMAX (34..64) */
 
 typedef void (*sighandler_t)(int);
 #define SIG_DFL       ((sighandler_t)0)
@@ -107,6 +118,17 @@ typedef void (*sighandler_t)(int);
 #define ENODEV     19
 #define ENOTTY     25
 #define EACCES     13
+#define E2BIG      7
+#define ENAMETOOLONG 36
+#define ELOOP      40
+#define ENOTSOCK   88
+#define ENOTCONN   107
+#define EAFNOSUPPORT 47
+#define ENETUNREACH 101
+#define ECONNREFUSED 111
+#define EPROTONOSUPPORT 93
+#define ESOCKTNOSUPPORT 94
+#define EPFNOSUPPORT 96
 
 /* msync flags */
 #define MS_SYNC      0x04

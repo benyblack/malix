@@ -46,7 +46,7 @@ struct vfs_mount {
 
 struct inode {
     uint32_t          ino;
-    uint32_t          type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV */
+    uint32_t          type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV, FT_LNK */
     uint32_t          size;
     uint32_t          refcnt;
     bool              unlinked;
@@ -59,6 +59,7 @@ struct inode {
     char             *relpath;    /* Relative path within mount */
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
+    uint64_t          mtime_s;    /* last modification (wall seconds) */
 };
 
 struct pipe {
@@ -90,6 +91,9 @@ struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
 void          fs_inode_put(struct inode *in);
 struct inode *fs_resolve(struct inode *cwd, const char *path);
+/* Like fs_resolve but a symlink is not followed (ELOOP is not returned;
+ * the FT_LNK inode itself is returned). */
+struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path);
 struct vfs_mount *vfs_get_mount(const char *mountpoint);
 int           fs_get_path(struct inode *dir, char *buf, size_t size);
 
@@ -105,6 +109,9 @@ int           fs_stat_path(struct inode *cwd, const char *path, struct malix_sta
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);
 int           fs_mkdir(struct inode *cwd, const char *path);
 int           fs_unlink(struct inode *cwd, const char *path);
+int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
+int           fs_truncate_inode(struct inode *in, uint32_t size);
+uint64_t      inode_mtime_s(struct inode *in);
 int           fs_pipe_create(struct file **rf_out, struct file **wf_out);
 struct file  *fs_file_from_socket(struct socket *sock);
 ssize_t       fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len);

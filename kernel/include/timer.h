@@ -11,4 +11,13 @@ void     timer_handle_irq(void);
 uint64_t timer_ticks(void);
 uint64_t timer_uptime_ms(void);
 
+/* Nanosecond monotonic clock from cntpct_el0/cntfrq_el0 */
+uint64_t timer_mono_ns(void);
+/* Wall-clock seconds: BUILD_EPOCH + uptime (kernel-chosen epoch) */
+uint64_t timer_walltime_s(void);
+
+/* Fast non-blocking PRNG (xorshift64, seeded from cntpct_el0) */
+uint64_t rand64(void);
+void     rand_bytes(void *buf, size_t n);
+
 #endif /* MALIX_TIMER_H */

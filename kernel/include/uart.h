@@ -15,6 +15,7 @@ void uart_putc(char c);
 void uart_puts(const char *s);
 void uart_write_buf(const char *buf, size_t len);
 int  uart_getc_nonblock(void);
+int  uart_rx_available(void);
 int  uart_getc(void);
 void uart_handle_irq(void);
 void uart_poll_rx(void);

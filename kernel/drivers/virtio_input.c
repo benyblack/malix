@@ -84,7 +84,7 @@ static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
             break;
         }
         struct proc *p = proc_current();
-        if (p && p->sig_pending != 0) {
+        if (p && sig_actionable_mask(p) != 0) {
             spin_unlock(&inp_lock);
             return -EINTR;
         }

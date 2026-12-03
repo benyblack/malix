@@ -59,7 +59,8 @@ COMMON_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror \
                  -mgeneral-regs-only -mno-outline-atomics \
                  -fno-omit-frame-pointer -Iinclude
 
-KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include
+BUILD_EPOCH ?= $(shell date +%s)
+KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUILD_EPOCH)
 UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
 ASFLAGS := -Iinclude -Ikernel/include -I$(BUILD_DIR)
 
@@ -118,7 +119,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
-        test test-ext2 test-net test-gpu test-smp test-busybox test-mcc \
+        test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
         test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
@@ -186,6 +187,9 @@ test-smp: build
 
 test-busybox: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-busybox
+
+test-dyn: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-dyn
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -263,6 +267,9 @@ test-smp: $(KERNEL_ELF)
 test-busybox: $(KERNEL_ELF)
 	python3 scripts/test_busybox.py $(KERNEL_ELF)
 
+test-dyn: $(KERNEL_ELF)
+	python3 scripts/test_dyn.py $(KERNEL_ELF)
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -276,7 +283,7 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-fdt test-image test-raspi4
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-fdt test-image test-raspi4
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -314,10 +321,22 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 
 # --- Initrd ---
 
+# Debian's dynamic loader (PT_INTERP target of every Debian binary) ships in
+# the initrd at the exact interp path when the build environment provides it;
+# libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
+LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+
 $(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname
 	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
 	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
 	cp rootfs/etc/hostname $(BUILD_DIR)/rootfs/etc/hostname
+	@if [ -f "$(LD_LINUX_SRC)" ]; then \
+		mkdir -p $(BUILD_DIR)/rootfs/lib && \
+		cp $(LD_LINUX_SRC) $(BUILD_DIR)/rootfs/lib/ld-linux-aarch64.so.1 && \
+		echo "initrd: /lib/ld-linux-aarch64.so.1 included (dynamic ELF exec enabled)"; \
+	else \
+		echo "initrd: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
+	fi
 	tar --format=ustar --owner=0 --group=0 -C $(BUILD_DIR)/rootfs -cf $@ .
 
 # --- Kernel ---

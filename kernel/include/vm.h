@@ -3,7 +3,10 @@
 
 #include <malix/types.h>
 
-#define MAX_VMAS 32
+/* VMA slot capacity: dynamic linker + libc + program maps need dozens of
+ * regions; 256 leaves ample headroom without bloating struct proc. */
+#define VMAS_MAX  256
+#define VMAS_INIT 64
 
 struct inode;
 
@@ -37,6 +40,9 @@ struct proc;
 void      vm_init(void);
 /* Find the VMA covering va (or NULL) */
 struct vma *vm_find_vma(struct proc *p, uint64_t va);
+/* Ensure p->vmas can hold at least n slots (kmalloc'd, grows up to VMAS_MAX).
+ * Returns 0 or -ENOMEM. */
+int       vm_ensure_vmas(struct proc *p, uint32_t n);
 
 /* Create an anonymous mapping (backing VMA_BACK_ZERO) or file mapping
  * (VMA_BACK_FILE, inode ref transferred in).  Handles MAP_FIXED + hole scan.
@@ -47,6 +53,15 @@ int64_t   vm_munmap(struct proc *p, uint64_t addr, uint64_t length);
 /* Drop (sync+release for shared file pages) all pages in range, keeping VMAs */
 int64_t   vm_madvise_dontneed(struct proc *p, uint64_t addr, uint64_t length);
 int64_t   vm_msync(struct proc *p, uint64_t addr, uint64_t length);
+/* mprotect: split VMAs as needed, update prot, rewrite live PTEs */
+int64_t   vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot);
+/* mremap: grow in place, shrink, or move (MREMAP_MAYMOVE / MREMAP_FIXED) */
+int64_t   vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
+                    uint64_t new_len, uint32_t flags, uint64_t new_addr);
+/* mincore: fill kvec[i] (one byte per page) with 1=present / 0=not.
+ * Returns 0 or -ENOMEM when the range has unmapped holes. */
+int       vm_mincore(struct proc *p, uint64_t addr, uint64_t length,
+                     uint8_t *kvec);
 
 /* brk support: grow/shrink the anonymous heap VMA [brk_pg_start, new_pg) */
 int64_t   vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg);

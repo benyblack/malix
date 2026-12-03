@@ -9,9 +9,16 @@
 #include "vm.h"
 
 #define NPROC           32
-#define NOFILE          16
+#define NOFILE          64
 #define KSTACK_PAGES    4
 #define KSTACK_SIZE     (KSTACK_PAGES * 4096UL)
+
+/* rt_sigaction flags (Linux values) */
+#define SA_NOCLDSTOP    0x00000001UL
+#define SA_NOCLDWAIT    0x00000002UL
+#define SA_SIGINFO      0x00000004UL
+#define SA_RESTART      0x10000000UL
+#define SA_RESTORER     0x04000000UL
 
 /* Callee-saved kernel context (must match arch/aarch64/swtch.S) */
 struct context {
@@ -65,16 +72,30 @@ struct proc {
     uint64_t           brk_start;
     uint64_t           brk_end;
     uint64_t           mmap_next;
-    struct vma         vmas[MAX_VMAS];
+    struct vma        *vmas;       /* kmalloc'd array of vma_cap slots */
+    uint32_t           vma_cap;    /* slots available in vmas[] */
     struct inode      *exec_inode; /* held ref on the executable (lazy ELF) */
+    uint64_t           fd_cloexec; /* FD_CLOEXEC bit per fd (bit i = fd i) */
 
     uintptr_t          kstack_top;
     struct trap_frame *tf;
     struct context     ctx;
     struct fp_state    fp;
 
-    uint32_t           sig_pending;
+    uint64_t           sig_pending;
+    uint64_t           sig_blocked; /* signals blocked from delivery */
     uint64_t           sig_handlers[NSIG];
+    uint64_t           sig_act_flags[NSIG];
+    uint64_t           sig_sa_mask[NSIG]; /* mask added while handler runs */
+    uint64_t           sig_restorer[NSIG];
+    uint64_t           sig_saved_blocked; /* mask saved across rt_sigsuspend */
+    bool               sig_in_sigsuspend;
+    uint64_t           sig_alt_sp;        /* sigaltstack registration (not used
+                                           * for actual stack switching) */
+    uint32_t           sig_alt_size;
+    int32_t            sig_alt_flags;
+    uint64_t           robust_head;
+    uint32_t           robust_len;
 
     struct inode      *cwd;
     struct file       *ofile[NOFILE];
@@ -103,6 +124,14 @@ int          proc_kill(pid_t pid, int sig);
 int          proc_kill_pgrp(pid_t pgrp, int sig);
 void         proc_check_signals(struct trap_frame *tf);
 int          proc_sigreturn(struct trap_frame *tf);
+/* Signals currently actionable: pending, not blocked, not SIG_IGN'd */
+uint64_t     sig_actionable_mask(struct proc *p);
+/* True when SIGPIPE still has the default disposition and is unblocked */
+bool         proc_sigpipe_default(struct proc *p);
+/* Change the blocked set: how = 0 BLOCK, 1 UNBLOCK, 2 SETMASK */
+void         sig_set_blocked(struct proc *p, uint64_t mask, int how);
+/* Close every fd with FD_CLOEXEC set; returns how many were closed */
+int          proc_close_cloexec_fds(struct proc *p);
 int          proc_list(struct malix_procinfo *out, int max_count);
 
 /* POSIX job control: process groups, sessions, controlling terminal */

@@ -174,7 +174,14 @@ static int set_pte_raw(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags, b
         return -ENOMEM;
     }
 
-    uint64_t ap  = (flags & MMU_USER_RW) ? PTE_AP_EL0_RW : PTE_AP_EL0_RO;
+    uint64_t ap;
+    if (flags & MMU_USER_RW) {
+        ap = PTE_AP_EL0_RW;
+    } else if (flags & MMU_USER_RO) {
+        ap = PTE_AP_EL0_RO;
+    } else {
+        ap = 0; /* PROT_NONE: no access from EL0 or EL1 */
+    }
     uint64_t uxn = (flags & MMU_USER_X) ? 0UL : PTE_UXN;
     uint64_t cow_bit = cow ? PTE_COW : 0UL;
 
