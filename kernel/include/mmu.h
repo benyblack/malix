@@ -3,6 +3,8 @@
 
 #include <malix/types.h>
 
+struct mm;
+
 /* User page mapping flags */
 #define MMU_USER_RO  (1U << 0)
 #define MMU_USER_RW  (1U << 1)
@@ -23,7 +25,12 @@ uint64_t *mmu_create_user_pt(void);
 void      mmu_destroy_user_pt(uint64_t *l1); /* ref-aware per-PTE release */
 int       mmu_map_user_page(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags);
 int       mmu_set_pte(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags, bool cow);
-uint64_t  mmu_zap_user_page(uint64_t *l1, uint64_t va); /* returns PA, clears PTE */
+/* Clear the PTE at va and return the mapped PA (0 when unmapped).  Table
+ * pages left empty are unlinked and parked on the mm; the caller must run
+ * tlb_flush_all() and then mmu_free_parked_tables().  Caller serializes on
+ * the mm (m->lock, or the last reference in teardown). */
+uint64_t  mmu_zap_user_page(struct mm *m, uint64_t *l1, uint64_t va);
+void      mmu_free_parked_tables(struct mm *m);
 uint64_t  mmu_get_user_pte(uint64_t *l1, uint64_t va);  /* raw PTE or 0 */
 int       mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1);
 uint64_t  mmu_lookup_pa(uint64_t *l1, uint64_t va);

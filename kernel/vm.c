@@ -132,17 +132,19 @@ static void release_mapped_page(uint64_t pa, const struct vma *vma) {
     }
 }
 
-/* Zap (clear) the PTEs in [addr, addr+len) and release the pages.  mm lock
- * is not needed (PTEs are per-mm; caller holds it when mutating VMAs). */
+/* Zap (clear) the PTEs in [addr, addr+len) and release the pages.  PTEs are
+ * per-mm: the caller holds mm->lock, or owns the last reference (teardown). */
 static void zap_range(struct mm *m, uint64_t addr, uint64_t len,
                       const struct vma *vma) {
     for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
-        uint64_t pa = mmu_zap_user_page(m->pagetable, va);
+        uint64_t pa = mmu_zap_user_page(m, m->pagetable, va);
         if (pa) {
             release_mapped_page(pa, vma);
         }
     }
+    /* Only now may the table pages emptied above return to the allocator */
     tlb_flush_all();
+    mmu_free_parked_tables(m);
 }
 
 static bool vma_find_overlap(struct mm *m, uint64_t start, uint64_t len, uint64_t *end_out) {
@@ -1267,7 +1269,7 @@ void vm_mm_release(struct mm *m) {
             struct vma *v = &vmas[i];
             if (v->len > 0) {
                 for (uint64_t va = v->start; va < v->start + v->len; va += PAGE_SIZE) {
-                    uint64_t pa = mmu_zap_user_page(pt, va);
+                    uint64_t pa = mmu_zap_user_page(m, pt, va);
                     if (pa) {
                         release_mapped_page(pa, v);
                     }
@@ -1286,6 +1288,7 @@ void vm_mm_release(struct mm *m) {
             }
         }
         tlb_flush_all();
+        mmu_free_parked_tables(m);
         mmu_destroy_user_pt(pt);
         if (vmas) {
             kfree(vmas);

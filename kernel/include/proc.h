@@ -106,21 +106,6 @@ struct fp_state {
 #define ABI_MALIX       0U
 #define ABI_LINUX       1U
 
-/* Shared address space (CLONE_VM): pagetable + VMA table + heap/mmap cursors.
- * The VMA table is mutated only under `lock` (concurrent mmap/munmap from
- * sibling threads); faults read it under the same lock briefly. */
-struct mm {
-    uint64_t          *pagetable;
-    struct vma        *vmas;       /* kmalloc'd array of vma_cap slots */
-    uint32_t           vma_cap;
-    uint64_t           brk_start;
-    uint64_t           brk_end;
-    uint64_t           mmap_next;
-    struct inode      *exec_inode; /* held ref on the executable (lazy ELF) */
-    int                refcnt;
-    struct spinlock    lock;
-};
-
 /* Shared open-file table (CLONE_FILES) */
 struct fdtable {
     struct file       *ofile[NOFILE];

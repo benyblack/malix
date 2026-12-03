@@ -12,6 +12,7 @@
 #include "proc.h"
 #include "psci.h"
 #include "smp.h"
+#include "pagecache.h"
 #include "spinlock.h"
 #include "timer.h"
 #include "vm.h"
@@ -58,6 +59,11 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
             if (!pa) {
                 return -EFAULT;
             }
+        }
+        if (pagecache_owns_pa(pa)) {
+            /* A kernel write into a MAP_SHARED file page bypasses the
+             * fault-time dirty marking: record it so writeback keeps it */
+            pagecache_mark_dirty((void *)PHYS_TO_VIRT(pa & ~PAGE_MASK));
         }
         size_t chunk = PAGE_SIZE - ((uva + done) & (PAGE_SIZE - 1UL));
         if (chunk > len - done) {

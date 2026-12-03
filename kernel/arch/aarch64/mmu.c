@@ -4,6 +4,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "pagecache.h"
+#include "vm.h"
 
 /* AArch64 Stage-1 4 KiB granule descriptor bits */
 #define PTE_VALID      (1UL << 0)
@@ -213,9 +214,32 @@ uint64_t mmu_get_user_pte(uint64_t *l1, uint64_t va) {
     return ptep ? *ptep : 0;
 }
 
+/* Park table pages emptied by a zap.  Until the TLB flush that retires every
+ * CPU's cached walk through them, another CPU may still read the page as a
+ * table, so it must stay all-zero: it is freed by mmu_free_parked_tables()
+ * after the flush.  A full park flushes and frees on the spot (always safe). */
+static void park_tables(struct mm *m, void *t1, void *t2) {
+    if (m->nparked + (t2 ? 2U : 1U) > MM_PARKED_TABLES) {
+        tlb_flush_all();
+        mmu_free_parked_tables(m);
+    }
+    m->parked_tbl[m->nparked++] = t1;
+    if (t2) {
+        m->parked_tbl[m->nparked++] = t2;
+    }
+}
+
+void mmu_free_parked_tables(struct mm *m) {
+    for (uint32_t i = 0; i < m->nparked; i++) {
+        pfree(m->parked_tbl[i]);
+        m->parked_tbl[i] = NULL;
+    }
+    m->nparked = 0;
+}
+
 /* Clear the PTE at va (pruning empty tables) and return the mapped PA so the
  * caller can release the page according to its kind.  0 when unmapped. */
-uint64_t mmu_zap_user_page(uint64_t *l1, uint64_t va) {
+uint64_t mmu_zap_user_page(struct mm *m, uint64_t *l1, uint64_t va) {
     if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
         return 0;
     }
@@ -239,11 +263,12 @@ uint64_t mmu_zap_user_page(uint64_t *l1, uint64_t va) {
 
     if (table_is_empty(l3)) {
         l2[i2] = 0;
-        pfree(l3);
+        void *l2_free = NULL;
         if (table_is_empty(l2)) {
             l1[i1] = 0;
-            pfree(l2);
+            l2_free = l2;
         }
+        park_tables(m, l3, l2_free);
     }
     return pa;
 }
