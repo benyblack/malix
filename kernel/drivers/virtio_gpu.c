@@ -146,6 +146,7 @@ static int gpu_send_cmd(const void *req, uint32_t req_len, void *resp, uint32_t 
         __asm__ volatile("yield" ::: "memory");
     }
 
+    (void)virtio_ack_irq(gpu_dev);
     virtq_free_chain(&gpu_ctrlq, (uint16_t)d0);
     memcpy(resp, resp_dma, resp_len);
     return 0;

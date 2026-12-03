@@ -55,6 +55,12 @@
 
 #define VIRTQ_SIZE                64U
 #define VIRTIO_MAX_DEVS           32U
+#define VIRTIO_MAX_QUEUES         8U
+
+enum virtio_transport {
+    VIRTIO_TRANSPORT_MMIO = 0,
+    VIRTIO_TRANSPORT_PCI  = 1,
+};
 
 struct virtq_desc {
     uint64_t addr;
@@ -98,21 +104,30 @@ struct virtqueue {
 typedef void (*virtio_irq_fn)(void *ctx);
 
 struct virtio_dev {
-    uintptr_t     base;       /* Kernel virtual MMIO base */
-    uint64_t      phys_base;
-    uint32_t      irq;
-    uint32_t      version;    /* 1 or 2 */
-    uint32_t      device_id;
-    uint32_t      vendor_id;
-    bool          claimed;
-    virtio_irq_fn irq_handler;
-    void         *irq_ctx;
+    enum virtio_transport transport;
+    uintptr_t             base;       /* Kernel VA: MMIO base or PCI common_cfg */
+    uint64_t              phys_base;
+    uint32_t              irq;
+    uint32_t              version;    /* 1 (legacy MMIO) or 2 (modern MMIO / PCI 1.x) */
+    uint32_t              device_id;
+    uint32_t              vendor_id;
+    uint32_t              pci_dev;    /* PCI bus 0 device number (PCI transport) */
+    uintptr_t             common_cfg;
+    uintptr_t             notify_base;
+    uint32_t              notify_mult;
+    uintptr_t             isr_cfg;
+    uintptr_t             device_cfg;
+    uintptr_t             queue_notify[VIRTIO_MAX_QUEUES];
+    bool                  claimed;
+    virtio_irq_fn         irq_handler;
+    void                 *irq_ctx;
 };
 
-/* Probe VirtIO-MMIO slots (default QEMU virt 0x0a000000..0x0a003e00 or from FDT) */
+/* Probe VirtIO-MMIO slots and (when mapped) VirtIO-PCI Modern devices on bus 0 */
 void               virtio_probe_all(void);
 struct virtio_dev *virtio_find_device(uint32_t device_id);
 void               virtio_register_irq(struct virtio_dev *dev, virtio_irq_fn fn, void *ctx);
+uint32_t           virtio_ack_irq(struct virtio_dev *dev);
 bool               virtio_handle_irq(uint32_t irq);
 
 /* Device initialization helpers */
@@ -130,7 +145,8 @@ bool virtq_poll_used(struct virtqueue *vq, uint16_t *id_out, uint32_t *len_out);
 /* MMIO config helpers */
 uint32_t virtio_read32(struct virtio_dev *dev, uintptr_t off);
 void     virtio_write32(struct virtio_dev *dev, uintptr_t off, uint32_t val);
-uint8_t  virtio_cfg_read8(struct virtio_dev *dev, uintptr_t off);
+uint8_t virtio_cfg_read8(struct virtio_dev *dev, uintptr_t off);
+uint16_t virtio_cfg_read16(struct virtio_dev *dev, uintptr_t off);
 uint32_t virtio_cfg_read32(struct virtio_dev *dev, uintptr_t off);
 uint64_t virtio_cfg_read64(struct virtio_dev *dev, uintptr_t off);
 
