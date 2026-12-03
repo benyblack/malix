@@ -2119,12 +2119,24 @@ void proc_exec_becomes_leader(void) {
 pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
     struct proc *cur = proc_current();
     spin_lock(&proc_lock);
+    /* Like Linux, a parent that ignores SIGCHLD or sets SA_NOCLDWAIT never
+     * gets zombies (thread_exit_impl reaps such children on the spot), so
+     * wait reports ECHILD even while they are alive */
+    struct sighand *csh = group_sighand_locked(cur);
+    if (!csh || csh->sig_handlers[SIGCHLD] == (uint64_t)(uintptr_t)SIG_IGN ||
+        (csh->sig_act_flags[SIGCHLD] & SA_NOCLDWAIT) != 0) {
+        spin_unlock(&proc_lock);
+        return -ECHILD;
+    }
     for (;;) {
         bool has_child = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *c = &procs[i];
-            if (!slot_live(c) || c->leader != c ||
-                c->ppid != cur->tgid) {
+            /* A child caught mid-exit (sub-objects already being released)
+             * is still a child: it has no status yet, but reporting ECHILD
+             * here would tell the parent its child never existed */
+            if ((!slot_live(c) && c->state != PSTATE_EXITING) ||
+                c->leader != c || c->ppid != cur->tgid) {
                 continue;
             }
             if (pid > 0 && c->tgid != pid) {

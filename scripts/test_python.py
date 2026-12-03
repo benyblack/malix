@@ -179,6 +179,10 @@ def image_source_stamp() -> str:
             h.update(f"{lib}:{st.st_size}".encode())
         except OSError:
             pass
+    # The test programs are baked into the image too
+    for body in (THREADS_PY, JSON_PY, IO_PY, OUTBOUND_PY, INBOUND_PY, SUBPROC_PY,
+                 STRESS_PY, PTY_PY):
+        h.update(body.encode())
     return h.hexdigest()[:16]
 
 
