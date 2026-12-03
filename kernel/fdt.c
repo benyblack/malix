@@ -41,6 +41,11 @@ struct fdt_node_ctx {
     /* Properties collected for current node (applied before descending or on END_NODE) */
     bool             processed;
     char             device_type[32];
+    char             status[16];
+    char             method[16];
+    char             enable_method[32];
+    bool             has_release_addr;
+    uint64_t         release_addr;
     const uint8_t   *compat;
     uint32_t         compat_len;
     const uint8_t   *reg;
@@ -136,9 +141,48 @@ static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board
     uint32_t p_sc = (depth > 0) ? stack[depth - 1].size_cells : 1U;
     uint32_t entry_bytes = (p_ac + p_sc) * 4U;
 
-    /* CPU count */
+    /* Skip explicitly disabled nodes */
+    if (node->status[0] != '\0' &&
+        strcmp(node->status, "okay") != 0 &&
+        strcmp(node->status, "ok") != 0) {
+        return;
+    }
+
+    /* CPU count and spin-table release addresses */
     if (strcmp(node->device_type, "cpu") == 0) {
+        uint32_t cpu_idx = out->num_cpus;
+        if (node->reg && p_ac > 0 && node->reg_len >= p_ac * 4U) {
+            uint64_t mpidr = read_cells(node->reg, p_ac);
+            cpu_idx = (uint32_t)(mpidr & 0xFFU);
+        }
+        if (strcmp(node->enable_method, "spin-table") == 0) {
+            out->has_spin_table = true;
+            if (node->has_release_addr && cpu_idx < FDT_MAX_CPUS) {
+                out->cpu_release_addr[cpu_idx] = node->release_addr;
+            }
+        }
         out->num_cpus++;
+        return;
+    }
+
+    /* PSCI conduit (hvc vs smc) */
+    if ((node->compat && compat_contains(node->compat, node->compat_len, "arm,psci")) ||
+        strcmp(node->name, "psci") == 0) {
+        if (strcmp(node->method, "hvc") == 0) {
+            out->psci_method = FDT_PSCI_HVC;
+        } else if (strcmp(node->method, "smc") == 0) {
+            out->psci_method = FDT_PSCI_SMC;
+        }
+        return;
+    }
+
+    /* ARM generic architected timer (2nd entry = non-secure EL1 physical timer PPI) */
+    if (node->compat &&
+        (compat_contains(node->compat, node->compat_len, "arm,armv8-timer") ||
+         compat_contains(node->compat, node->compat_len, "arm,armv7-timer"))) {
+        if (node->interrupts && node->interrupts_len >= 24U) {
+            out->timer_irq = parse_gic_irq(node->interrupts + 12U, node->interrupts_len - 12U);
+        }
         return;
     }
 
@@ -333,6 +377,21 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
                 size_t copy = plen < sizeof(ctx->device_type) - 1 ? plen : sizeof(ctx->device_type) - 1;
                 memcpy(ctx->device_type, val, copy);
                 ctx->device_type[copy] = '\0';
+            } else if (strcmp(pname, "status") == 0 && plen > 0) {
+                size_t copy = plen < sizeof(ctx->status) - 1 ? plen : sizeof(ctx->status) - 1;
+                memcpy(ctx->status, val, copy);
+                ctx->status[copy] = '\0';
+            } else if (strcmp(pname, "method") == 0 && plen > 0) {
+                size_t copy = plen < sizeof(ctx->method) - 1 ? plen : sizeof(ctx->method) - 1;
+                memcpy(ctx->method, val, copy);
+                ctx->method[copy] = '\0';
+            } else if (strcmp(pname, "enable-method") == 0 && plen > 0) {
+                size_t copy = plen < sizeof(ctx->enable_method) - 1 ? plen : sizeof(ctx->enable_method) - 1;
+                memcpy(ctx->enable_method, val, copy);
+                ctx->enable_method[copy] = '\0';
+            } else if (strcmp(pname, "cpu-release-addr") == 0 && (plen == 8 || plen == 4)) {
+                ctx->has_release_addr = true;
+                ctx->release_addr = (plen == 8) ? read_cells(val, 2U) : read_cells(val, 1U);
             } else if (strcmp(pname, "compatible") == 0) {
                 ctx->compat = val;
                 ctx->compat_len = plen;
