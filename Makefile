@@ -1,6 +1,7 @@
 DOCKER_IMAGE := malix-dev
 BUILD_DIR    := build
 KERNEL_ELF   := $(BUILD_DIR)/malix.elf
+KERNEL_IMG   := $(BUILD_DIR)/malix.img
 INITRD_TAR   := $(BUILD_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
 
@@ -91,7 +92,7 @@ USER_LIB_OBJS := \
 USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test smptest kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
-.PHONY: all build run test test-ext2 test-smp clean docker-image docker-shell
+.PHONY: all build image run test test-ext2 test-smp clean docker-image docker-shell
 .SECONDARY:
 
 all: build
@@ -110,6 +111,9 @@ ifeq ($(USE_DOCKER),1)
 build: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make build
 
+image: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make image
+
 run: build
 	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make run
 
@@ -127,7 +131,9 @@ clean:
 
 else
 
-build: $(KERNEL_ELF)
+build: $(KERNEL_ELF) $(KERNEL_IMG)
+
+image: $(KERNEL_IMG)
 
 run: $(KERNEL_ELF)
 	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."
@@ -199,6 +205,10 @@ $(KERNEL_ELF): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
 	$(CC) -nostdlib -static -no-pie -T kernel/linker.ld -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
 		$(KERNEL_OBJS) -o $@
+	@ls -lh $@
+
+$(KERNEL_IMG): $(KERNEL_ELF)
+	$(OBJCOPY) -O binary $< $@
 	@ls -lh $@
 
 endif

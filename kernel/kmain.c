@@ -21,12 +21,20 @@
 
 extern const uint8_t __initrd_start[];
 extern const uint8_t __initrd_end[];
+extern char __kernel_start[];
+extern char __progbits_end[];
 
-void kmain(uint64_t dtb_pa) {
+void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     smp_init_boot_cpu();
     uart_init();
-    kprintf("[boot] Malix 0.1.0 (aarch64) starting at EL%lu (dtb=0x%lx)\n",
-            read_current_el(), dtb_pa);
+    uint64_t link_pa = VIRT_TO_PHYS((uintptr_t)__kernel_start);
+    kprintf("[boot] Malix 0.1.0 (aarch64) starting at EL%lu (entry=EL%lu load=0x%lx link=0x%lx dtb=0x%lx)\n",
+            read_current_el(), entry_el, load_pa, link_pa, dtb_pa);
+    if (load_pa != link_pa) {
+        uint64_t progbits_sz = (uint64_t)((uintptr_t)__progbits_end - (uintptr_t)__kernel_start);
+        kprintf("[boot] relocated image 0x%lx -> 0x%lx (%lu bytes)\n",
+                load_pa, link_pa, progbits_sz);
+    }
 
     uint32_t num_cpus = 1U;
     uint64_t fdt_pa = 0;
