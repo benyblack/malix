@@ -3,9 +3,14 @@
 
 #include <malix/types.h>
 
-/* VMA slot capacity: dynamic linker + libc + program maps need dozens of
- * regions; 256 leaves ample headroom without bloating struct proc. */
-#define VMAS_MAX  256
+#include "mmu.h"
+#include "spinlock.h"
+
+/* VMA slot capacity.  A threaded glibc program maps a stack per thread and
+ * grows/shrinks malloc arenas with mprotect, so the table is kmalloc'd per
+ * process and doubles on demand (adjacent equal mappings are merged, which
+ * keeps arena churn bounded). */
+#define VMAS_MAX  2048
 #define VMAS_INIT 64
 
 struct inode;
@@ -19,6 +24,7 @@ struct inode;
 #define VMA_MAP_SHARED 0x01U  /* writes hit the shared page cache page */
 #define VMA_MAP_PRIVATE 0x02U /* writes break COW into a private anon page */
 #define VMA_STACK 0x04U       /* grows on demand; guard page below start */
+#define VMA_HEAP  0x08U       /* the brk heap: never merged with neighbours */
 
 /* A VM area.  Areas are owned by their process and are only touched from that
  * process's own thread (syscall or its page faults), so no extra lock beyond

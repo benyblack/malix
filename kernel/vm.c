@@ -210,6 +210,55 @@ static struct vma *vma_split(struct mm *m, struct vma *v, uint64_t split_va) {
     return tail;
 }
 
+/* Merge the VMA ending at `addr` into the one starting at `addr` when they
+ * are the same kind of mapping.  glibc grows and shrinks its malloc arenas
+ * with mprotect, which splits a mapping each time; without merging the VMA
+ * table would fill up for good.  Special regions (stack, brk heap) carry
+ * their own flag and never merge.  mm->lock held. */
+static void vma_merge_at(struct mm *m, uint64_t addr) {
+    struct vma *left = NULL, *right = NULL;
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *v = &m->vmas[i];
+        if (v->len == 0) {
+            continue;
+        }
+        if (v->start + v->len == addr) {
+            left = v;
+        } else if (v->start == addr) {
+            right = v;
+        }
+    }
+    if (!left || !right) {
+        return;
+    }
+    if (left->prot != right->prot || left->flags != right->flags ||
+        left->backing != right->backing || left->file != right->file) {
+        return;
+    }
+    uint64_t llen = left->len;
+    uint64_t lfl  = left->file_len;
+    uint64_t rfl  = right->file_len;
+    if (left->file) {
+        /* Same inode at contiguous offsets; the data window must be
+         * contiguous too (a tail beyond EOF may only be followed by more
+         * of the same) */
+        if (left->file_off + llen != right->file_off) {
+            return;
+        }
+        if (lfl < llen && rfl != 0) {
+            return;
+        }
+        left->file_len = (lfl >= llen) ? llen + rfl : lfl;
+    }
+    left->len = llen + right->len;
+    /* Both slots hold their own inode reference: the right one goes away */
+    if (right->file) {
+        fs_inode_put(right->file);
+    }
+    right->file = NULL;
+    right->len  = 0;
+}
+
 /* Remove/shrink every VMA overlapping [start, start+len), releasing pages.
  * mm->lock held. */
 static void vma_remove_range(struct mm *m, uint64_t start, uint64_t len) {
@@ -259,11 +308,9 @@ static void vma_remove_range(struct mm *m, uint64_t start, uint64_t len) {
             struct inode *file = v->file;
             uint64_t tail_len = ve - end;
             uint64_t foff     = file ? v->file_off + (end - vs) : 0;
-            uint64_t flen     = 0;
-            v->file_len = v->file_len > (left_off - vs) ? v->file_len - (left_off - vs) : 0;
-            if (file) {
-                flen = v->file_len > (end - vs) ? (end - vs) : v->file_len;
-            }
+            uint64_t flen0    = v->file_len;
+            uint64_t flen     = flen0 > (end - vs) ? flen0 - (end - vs) : 0;
+            v->file_len = flen0 > (left_off - vs) ? flen0 - (left_off - vs) : 0;
             v->len = left_off - vs;
             int j = vma_find_free_slot(m);
             if (j < 0) {
@@ -418,6 +465,8 @@ static int64_t vm_mmap_locked(struct mm *m, struct fdtable *ft, uint64_t addr,
     if (va == m->mmap_next) {
         m->mmap_next = va + len;
     }
+    vma_merge_at(m, va);
+    vma_merge_at(m, va + len);
     return (int64_t)va;
 }
 
@@ -625,6 +674,8 @@ int64_t vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t pro
         }
         mmu_set_pte(m->pagetable, va, pa, mprotect_pte_flags(v, prot, pa), false);
     }
+    vma_merge_at(m, addr);
+    vma_merge_at(m, end);
     tlb_flush_all();
     spin_unlock_irqrestore(&m->lock, daif);
     return 0;
@@ -669,14 +720,21 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
         return -EFAULT;
     }
 
+    if (new_pg == old_pg) {
+        return (int64_t)old_addr; /* same size: the range stays as it is */
+    }
+
     /* Reserve slots up front (two splits + the moved clone) so VMA pointers
      * below stay valid even when the array grows */
     if (vma_reserve(m, 3) < 0) {
         return -ENOMEM;
     }
 
-    /* Trim the containing VMA to exactly [old_addr, old_end) */
-    bool own_tail = false;
+    /* Trim the containing VMA down to exactly [old_addr, old_end).  Whatever
+     * follows at old_end -- a tail of the VMA just split off, or a foreign
+     * mapping -- may hold live pages of a different allocation: adjacent
+     * equal mappings are merged into one VMA, so "same VMA" does not mean
+     * "same allocation".  Nothing beyond old_end is ever absorbed below. */
     if (v->start < old_addr) {
         v = vma_split(m, v, old_addr);
         if (!v) {
@@ -687,14 +745,6 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
         if (!vma_split(m, v, old_end)) {
             return -ENOMEM;
         }
-        own_tail = true; /* the tail at old_end is our own split */
-    }
-    /* `own_tail`: the following VMA is a tail we split off ourselves (same
-     * mapping); only then may grow-in-place absorb it.  A foreign adjacent
-     * VMA must never be trimmed: its already-faulted head pages would fall
-     * outside any VMA and a later mmap could reuse that VA range. */
-    if (new_pg == old_pg) {
-        return (int64_t)old_addr;
     }
 
     /* Shrink: zap the tail and trim */
@@ -709,44 +759,23 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
             fs_inode_put(v->file);
             v->file = NULL;
         }
+        vma_merge_at(m, old_addr);
+        vma_merge_at(m, old_addr + new_pg);
         return (int64_t)old_addr;
     }
 
     uint64_t delta = new_pg - old_pg;
 
-    /* Grow in place: merge the following VMA when it is a continuation of the
-     * same mapping (attributes identical; happens right after the split), or
-     * when the following region is entirely free */
-    struct vma *next = NULL;
-    for (uint32_t i = 0; i < m->vma_cap; i++) {
-        struct vma *c = &m->vmas[i];
-        if (c->len > 0 && c->start == old_end) {
-            next = c;
-            break;
-        }
-    }
-    bool attrs_match = next && own_tail && next->prot == v->prot &&
-                       next->flags == v->flags && next->backing == v->backing &&
-                       next->file == v->file;
-    if (attrs_match && next->file &&
-        next->file_off != v->file_off + old_pg) {
-        attrs_match = false;
-    }
-    if (attrs_match && delta <= next->len) {
-        uint64_t trim = delta;
-        if (next->file) {
-            next->file_off += trim;
-            next->file_len = next->file_len > trim ? next->file_len - trim : 0;
-        }
-        next->start += trim;
-        next->len -= trim;
-        v->len += delta;
-        return (int64_t)old_addr;
-    }
-    if ((!next || old_end + delta <= next->start) &&
+    /* Grow in place, and only into free address space.  Like Linux, which
+     * expands a mapping only at the very end of its VMA and otherwise moves
+     * the pages: the range was trimmed to [old_addr, old_end) above, so any
+     * VMA found at old_end owns pages that must not change hands. */
+    if (old_end + delta >= old_end &&
         old_end + delta <= USER_STACK_GUARD &&
         !vma_find_overlap(m, old_end, delta, NULL)) {
         v->len += delta;
+        vma_merge_at(m, old_addr);
+        vma_merge_at(m, old_end + delta);
         return (int64_t)old_addr;
     }
 
@@ -835,6 +864,8 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
     if (dest == m->mmap_next) {
         m->mmap_next = dest + new_pg;
     }
+    vma_merge_at(m, dest);
+    vma_merge_at(m, dest + new_pg);
     return (int64_t)dest;
 }
 
@@ -892,7 +923,10 @@ int64_t vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg) {
     if (new_pg > heap_start) {
         for (uint32_t i = 0; i < m->vma_cap; i++) {
             struct vma *v = &m->vmas[i];
-            if (v->len > 0 && v->backing == VMA_BACK_ZERO && v->start == heap_start) {
+            /* The flag, not just the address: a merged anonymous mapping
+             * could otherwise pass for the heap once brk was trimmed back */
+            if (v->len > 0 && (v->flags & VMA_HEAP) &&
+                v->backing == VMA_BACK_ZERO && v->start == heap_start) {
                 heap = v;
                 break;
             }
@@ -911,7 +945,7 @@ int64_t vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg) {
             heap->start    = heap_start;
             heap->len      = 0;
             heap->prot     = PROT_READ | PROT_WRITE;
-            heap->flags    = VMA_MAP_PRIVATE;
+            heap->flags    = VMA_MAP_PRIVATE | VMA_HEAP;
             heap->backing  = VMA_BACK_ZERO;
             heap->file     = NULL;
             heap->file_off = 0;

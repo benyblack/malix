@@ -28,8 +28,9 @@
 #define L2_INDEX(va)   (((va) >> 21) & 0x1FFUL)
 #define L3_INDEX(va)   (((va) >> 12) & 0x1FFUL)
 
-/* Number of L1 entries covered by [0, USER_VA_LIMIT) (2 GiB = L1[0..1]) */
-#define USER_L1_COUNT 2
+/* Number of L1 entries covered by [0, USER_VA_LIMIT): every 1 GiB slot of
+ * the 39-bit user range (the walk loops skip invalid entries) */
+#define USER_L1_COUNT ((int)(USER_VA_LIMIT >> 30))
 
 extern const uint8_t sigtramp_code[];
 extern const uint8_t sigtramp_code_end[];

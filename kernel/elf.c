@@ -243,9 +243,14 @@ static int exec_vec_from_kernel(char *const *arr, int count, struct exec_vec *ou
     return 0;
 }
 
+/* Slots in the loader's VMA table: the executable's and the interpreter's
+ * PT_LOADs (64 phdrs each at most) plus the stack.  The new mm starts with
+ * this capacity and grows on demand (see VMAS_MAX). */
+#define EXEC_VMAS_MAX 160
+
 /* Release the file references held by a partially-built VMA table */
 static void tmp_vmas_release(struct vma *vmas) {
-    for (int i = 0; i < VMAS_MAX; i++) {
+    for (int i = 0; i < EXEC_VMAS_MAX; i++) {
         if (vmas[i].len > 0 && vmas[i].file) {
             fs_inode_put(vmas[i].file);
             vmas[i].file = NULL;
@@ -287,7 +292,7 @@ static int add_load_vma(struct vma *tmp, int *count, struct inode *in,
     if ((ph->p_vaddr & (PAGE_SIZE - 1UL)) != (ph->p_offset & (PAGE_SIZE - 1UL))) {
         return -ENOEXEC;
     }
-    if (*count + 1 > VMAS_MAX) {
+    if (*count + 1 > EXEC_VMAS_MAX) {
         return -ENOMEM;
     }
     uint64_t va_start = ALIGN_DOWN(seg_va, PAGE_SIZE);
@@ -411,7 +416,7 @@ static int parse_shebang(const uint8_t *buf, size_t buflen, char *interp,
 }
 
 /* Finalize an exec: commit the new address space + trap frame.  `new_vmas`
- * (VMAS_MAX-sized kmalloc'd table with all refs held) becomes the basis of a
+ * (EXEC_VMAS_MAX-sized kmalloc'd table with all refs held) becomes the basis of a
  * FRESH mm (exec drops CLONE_VM sharing); the old mm is released here. */
 static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
                        struct vma *new_vmas, uint64_t entry_va, uint64_t init_x0,
@@ -443,7 +448,7 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
 
     new_mm->pagetable = new_pt;
     new_mm->vmas      = new_vmas;
-    new_mm->vma_cap   = VMAS_MAX;
+    new_mm->vma_cap   = EXEC_VMAS_MAX;
     new_mm->refcnt    = 1;
     new_mm->brk_start = ALIGN_UP(max_elf_vaddr, PAGE_SIZE);
     new_mm->brk_end   = new_mm->brk_start;
@@ -629,12 +634,12 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
         return -ENOEXEC;
     }
 
-    struct vma *tmp = (struct vma *)kmalloc(VMAS_MAX * sizeof(struct vma));
+    struct vma *tmp = (struct vma *)kmalloc(EXEC_VMAS_MAX * sizeof(struct vma));
     if (!tmp) {
         fs_inode_put(in);
         return -ENOMEM;
     }
-    memset(tmp, 0, VMAS_MAX * sizeof(struct vma));
+    memset(tmp, 0, EXEC_VMAS_MAX * sizeof(struct vma));
     int tmp_count = 0;
 
     uint64_t max_elf_vaddr = USER_VA_MIN;
@@ -739,7 +744,7 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
     }
 
     /* --- Stack: whole 8 MiB region lazily; guard page below is unmapped --- */
-    if (tmp_count + 1 > VMAS_MAX) {
+    if (tmp_count + 1 > EXEC_VMAS_MAX) {
         tmp_vmas_release(tmp);
         fs_inode_put(in);
         return -ENOEXEC;
