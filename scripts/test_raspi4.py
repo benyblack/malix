@@ -234,7 +234,7 @@ def assert_raspi4_boot(boot: str, expect_live_fdt: bool) -> None:
     assert "smp=spin-table" in boot, f"Missing smp=spin-table:\n{boot}"
     if expect_live_fdt:
         assert "(defaults)" not in boot, f"Expected live FDT, got defaults:\n{boot}"
-    assert "[virtio] no MMIO devices found" in boot, f"Missing graceful no-virtio message:\n{boot}"
+    assert "[virtio] no VirtIO devices found" in boot, f"Missing graceful no-virtio message:\n{boot}"
     assert "[ext2] no virtio-blk device" in boot, f"Missing graceful no-ext2 message:\n{boot}"
     assert "[smp]  CPU 1 online" in boot, f"CPU 1 failed to come online:\n{boot}"
     assert "[smp]  CPU 2 online" in boot, f"CPU 2 failed to come online:\n{boot}"
