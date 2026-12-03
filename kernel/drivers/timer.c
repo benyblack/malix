@@ -3,7 +3,9 @@
 #include "board.h"
 #include "gic.h"
 #include "proc.h"
+#include "kstring.h"
 #include "smp.h"
+#include "spinlock.h"
 #include "uart.h"
 
 static uint64_t tick_interval;
@@ -58,4 +60,61 @@ uint64_t timer_ticks(void) {
 
 uint64_t timer_uptime_ms(void) {
     return (g_ticks * 1000UL) / TIMER_HZ;
+}
+
+/* --- Nanosecond clocks & fast PRNG --- */
+
+#ifndef BUILD_EPOCH
+#define BUILD_EPOCH 1700000000UL
+#endif
+
+static inline uint64_t read_cntpct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
+uint64_t timer_mono_ns(void) {
+    uint64_t pct = read_cntpct();
+    uint64_t frq = read_cntfrq();
+    /* split to avoid u64 overflow: pct * 1e9 would wrap after minutes */
+    return (pct / frq) * 1000000000UL + (pct % frq) * 1000000000UL / frq;
+}
+
+uint64_t timer_walltime_s(void) {
+    return BUILD_EPOCH + timer_uptime_ms() / 1000UL;
+}
+
+static struct spinlock rand_lock = SPINLOCK_INIT;
+static uint64_t rand_state;
+static bool rand_seeded;
+
+uint64_t rand64(void) {
+    uint64_t daif = spin_lock_irqsave(&rand_lock);
+    if (!rand_seeded) {
+        rand_state = read_cntpct() ^ 0x9E3779B97F4A7C15UL;
+        rand_state ^= (uint64_t)(uintptr_t)&rand_state;
+        if (!rand_state) {
+            rand_state = 0xD1B54A32D192ED03UL;
+        }
+        rand_seeded = true;
+    }
+    uint64_t x = rand_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rand_state = x;
+    spin_unlock_irqrestore(&rand_lock, daif);
+    return x;
+}
+
+void rand_bytes(void *buf, size_t n) {
+    uint8_t *d = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        uint64_t v = rand64();
+        size_t c = (n - done < 8) ? (n - done) : 8;
+        memcpy(d + done, &v, c);
+        done += c;
+    }
 }

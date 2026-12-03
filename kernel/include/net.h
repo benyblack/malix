@@ -16,6 +16,7 @@ struct socket;
 void    net_init(void);
 void    net_rx_frame(const uint8_t *frame, size_t len);
 int     net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out);
+bool    net_has_link(void);
 
 /* Socket operations */
 struct socket *sock_create(int domain, int type, int proto);

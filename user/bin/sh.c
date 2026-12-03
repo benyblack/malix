@@ -531,6 +531,27 @@ static int run_builtin(struct simple_cmd *cmd) {
     if (cmd->argc == 0) {
         return 0;
     }
+    if (strcmp(cmd->argv[0], "exec") == 0) {
+        /* Replace the shell process via the exec syscall: keeps pid, pgrp,
+         * session and controlling terminal.  /bin/init respawns the shell
+         * when the replacement exits. */
+        if (cmd->argc < 2) {
+            dprintf(STDERR_FILENO, "exec: missing command\n");
+            return 1;
+        }
+        char path[PATH_MAX];
+        if (strchr(cmd->argv[1], '/') != NULL) {
+            strncpy(path, cmd->argv[1], sizeof(path) - 1);
+            path[sizeof(path) - 1] = '\0';
+        } else {
+            strcpy(path, "/bin/");
+            strncpy(path + 5, cmd->argv[1], sizeof(path) - 6);
+            path[sizeof(path) - 1] = '\0';
+        }
+        exec(path, &cmd->argv[1]);
+        dprintf(STDERR_FILENO, "exec: %s: command not found\n", cmd->argv[1]);
+        return 127;
+    }
     if (strcmp(cmd->argv[0], "cd") == 0) {
         const char *target = cmd->argc > 1 ? cmd->argv[1] : "/";
         if (chdir(target) < 0) {
@@ -557,7 +578,7 @@ static int run_builtin(struct simple_cmd *cmd) {
         return builtin_bg(cmd->argc > 1 ? cmd->argv[1] : "%1");
     }
     if (strcmp(cmd->argv[0], "help") == 0) {
-        puts("Malix shell builtins: cd, pwd, jobs, fg, bg, help, exit");
+        puts("Malix shell builtins: cd, pwd, jobs, fg, bg, exec, help, exit");
         puts("Supports pipes (|), redirects (<, >, >>), chains (&&, ;), background (&)");
         puts("Job control: Ctrl-Z stops, 'jobs', 'fg %n', 'bg %n', 'kill -9 %n'");
         puts("Run 'ls /bin' to see installed commands.");

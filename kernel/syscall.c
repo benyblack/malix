@@ -1,6 +1,7 @@
 #include "syscall.h"
 #include "arch.h"
 #include "elf.h"
+#include "kmalloc.h"
 #include "fs.h"
 #include "kstring.h"
 #include "mm.h"
@@ -92,12 +93,14 @@ int64_t sys_exec_impl(struct proc *p, uint64_t path_va, uint64_t argv_va) {
         return -EFAULT;
     }
 
-    char argbuf[16][128];
-    char *kargv[17];
+    /* Build the argv on the heap (kernel stack is 16 KiB; strings do not
+     * belong there).  The Malix exec syscall carries no envp: Linux-ABI
+     * binaries receive the kernel default environment. */
+    char *kargv[EXEC_MAX_ARGC + 1];
     int argc = 0;
 
     if (argv_va != 0) {
-        for (; argc < 16; argc++) {
+        for (; argc < EXEC_MAX_ARGC; argc++) {
             uint64_t ptr = 0;
             if (copy_from_user(p, &ptr, argv_va + (uint64_t)argc * sizeof(uint64_t), sizeof(ptr)) < 0) {
                 return -EFAULT;
@@ -105,20 +108,29 @@ int64_t sys_exec_impl(struct proc *p, uint64_t path_va, uint64_t argv_va) {
             if (ptr == 0) {
                 break;
             }
-            if (copy_str_from_user(p, argbuf[argc], ptr, sizeof(argbuf[argc])) < 0) {
+            char *s = (char *)kmalloc(PATH_MAX);
+            if (!s) {
+                return -ENOMEM;
+            }
+            if (copy_str_from_user(p, s, ptr, PATH_MAX) < 0) {
+                kfree(s);
                 return -EFAULT;
             }
-            kargv[argc] = argbuf[argc];
+            kargv[argc] = s;
         }
     } else {
-        strncpy(argbuf[0], path, sizeof(argbuf[0]) - 1);
-        argbuf[0][sizeof(argbuf[0]) - 1] = '\0';
-        kargv[0] = argbuf[0];
+        kargv[0] = (char *)path;
         argc = 1;
     }
     kargv[argc] = NULL;
 
-    return elf_exec(p, path, kargv, argc);
+    int64_t rc = elf_exec(p, path, kargv, argc, NULL, 0);
+    for (int i = 0; i < argc; i++) {
+        if (kargv[i] != path) {
+            kfree(kargv[i]);
+        }
+    }
+    return rc;
 }
 
 int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {

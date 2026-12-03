@@ -253,6 +253,19 @@ void uart_poll_rx(void) {
     }
 }
 
+/* Bytes currently buffered in the RX ring (for FIONREAD / O_NONBLOCK) */
+int uart_rx_available(void) {
+    uint64_t daif = spin_lock_irqsave(&uart_rx_lock);
+    int n;
+    if (rx_head >= rx_tail) {
+        n = (int)(rx_head - rx_tail);
+    } else {
+        n = (int)(RX_BUF_SIZE - rx_tail + rx_head);
+    }
+    spin_unlock_irqrestore(&uart_rx_lock, daif);
+    return n;
+}
+
 int uart_getc_nonblock(void) {
     bool ctrlc = false;
     bool ctrlz = false;
@@ -304,7 +317,7 @@ int uart_getc(void) {
         }
         struct proc *p = proc_current();
         if (p) {
-            if (p->sig_pending != 0) {
+            if (sig_actionable_mask(p) != 0) {
                 spin_unlock(&uart_rx_lock);
                 return -EINTR;
             }

@@ -8,6 +8,7 @@
 #include "pagecache.h"
 #include "proc.h"
 #include "spinlock.h"
+#include "timer.h"
 #include "uart.h"
 
 static struct spinlock  fs_lock   = SPINLOCK_INIT;
@@ -48,6 +49,7 @@ static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *
     in->ino = next_ino++;
     in->type = type;
     in->refcnt = 1;
+    in->mtime_s = timer_walltime_s();
     strncpy(in->name, name, NAME_MAX - 1);
     in->name[NAME_MAX - 1] = '\0';
     in->parent = parent ? parent : in;
@@ -415,7 +417,44 @@ static struct inode *ramfs_resolve_parent_canon(const char *canon, char *leaf_ou
     return parent;
 }
 
-static struct inode *resolve_locked(struct inode *cwd, const char *path) {
+#define SYMLINK_MAX_DEPTH 8
+
+static struct inode *resolve_locked(struct inode *cwd, const char *path, int depth);
+
+/* Read the target string of a ramfs symlink (content lives in the page cache) */
+static ssize_t symlink_target_locked(struct inode *in, char *buf, size_t bufsz) {
+    if (!in || in->type != FT_LNK || in->mount) {
+        return -EINVAL;
+    }
+    if (in->size == 0) {
+        return -EINVAL;
+    }
+    size_t len = in->size < bufsz - 1 ? in->size : bufsz - 1;
+    struct pc_key key = { NULL, in->ino };
+    uint8_t *d = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        uint32_t pos = (uint32_t)done;
+        uint32_t pIdx = pos / PAGE_SIZE;
+        uint32_t pOff = pos % PAGE_SIZE;
+        size_t chunk = PAGE_SIZE - pOff;
+        if (chunk > len - done) {
+            chunk = len - done;
+        }
+        void *pg = pagecache_get_page(key, pIdx, false);
+        if (pg) {
+            memcpy(d + done, (uint8_t *)pg + pOff, chunk);
+            pagecache_put_page(pg);
+        } else {
+            memset(d + done, 0, chunk);
+        }
+        done += chunk;
+    }
+    buf[len] = '\0';
+    return (ssize_t)len;
+}
+
+static struct inode *resolve_locked(struct inode *cwd, const char *path, int depth) {
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
         return NULL;
@@ -435,12 +474,37 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path) {
     }
 
     struct inode *in = ramfs_resolve_canon(canon);
-    return inode_get_locked(in);
+    in = inode_get_locked(in);
+    if (in && in->type == FT_LNK) {
+        if (depth <= 0) {
+            inode_put_locked(in);
+            return NULL; /* ELOOP equivalent */
+        }
+        char target[PATH_MAX];
+        if (symlink_target_locked(in, target, sizeof(target)) < 0) {
+            inode_put_locked(in);
+            return NULL;
+        }
+        struct inode *base = (target[0] == '/') ? root_inode : in->parent;
+        inode_put_locked(in);
+        if (!base) {
+            return NULL;
+        }
+        return resolve_locked(base, target, depth - 1);
+    }
+    return in;
 }
 
 struct inode *fs_resolve(struct inode *cwd, const char *path) {
     spin_lock(&fs_lock);
-    struct inode *in = resolve_locked(cwd, path);
+    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
+    spin_unlock(&fs_lock);
+    return in;
+}
+
+struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
+    spin_lock(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path, 0);
     spin_unlock(&fs_lock);
     return in;
 }
@@ -473,6 +537,7 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
     if (off + (uint32_t)written > in->size) {
         in->size = off + (uint32_t)written;
     }
+    in->mtime_s = timer_walltime_s();
     return (ssize_t)written;
 }
 
@@ -692,6 +757,13 @@ static ssize_t zero_dev_write(void *priv, uint32_t off, const void *src, size_t 
     return (ssize_t)len;
 }
 
+static ssize_t urandom_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
+    (void)priv;
+    (void)off;
+    rand_bytes(dst, len);
+    return (ssize_t)len;
+}
+
 static uint64_t parse_octal(const char *s, size_t n) {
     uint64_t val = 0;
     for (size_t i = 0; i < n && s[i]; i++) {
@@ -818,8 +890,11 @@ void fs_init(const void *initrd_start, size_t initrd_size) {
     alloc_inode(FT_DIR, "tmp", root_inode);
 
     if (vfs_register_dev("console", console_dev_read, console_dev_write, NULL, NULL) < 0 ||
+        vfs_register_dev("tty", console_dev_read, console_dev_write, NULL, NULL) < 0 ||
         vfs_register_dev("null", null_dev_read, null_dev_write, NULL, NULL) < 0 ||
-        vfs_register_dev("zero", zero_dev_read, zero_dev_write, NULL, NULL) < 0) {
+        vfs_register_dev("zero", zero_dev_read, zero_dev_write, NULL, NULL) < 0 ||
+        vfs_register_dev("urandom", urandom_dev_read, null_dev_write, NULL, NULL) < 0 ||
+        vfs_register_dev("random", urandom_dev_read, null_dev_write, NULL, NULL) < 0) {
         kpanic("fs: failed to register core devices");
     }
 
@@ -830,7 +905,7 @@ void fs_init(const void *initrd_start, size_t initrd_size) {
 
 struct file *fs_open_console(uint32_t flags) {
     spin_lock(&fs_lock);
-    struct inode *in = resolve_locked(root_inode, "/dev/console");
+    struct inode *in = resolve_locked(root_inode, "/dev/console", SYMLINK_MAX_DEPTH);
     if (!in) {
         spin_unlock(&fs_lock);
         return NULL;
@@ -846,6 +921,63 @@ struct file *fs_open_console(uint32_t flags) {
     f->inode = in;
     spin_unlock(&fs_lock);
     return f;
+}
+
+
+/* Follow a resolved symlink inode to its final target for open().
+ * Consumes the passed reference; returns a ref'd final inode or NULL
+ * (*err_out set to -ELOOP/-ENOENT). */
+static struct inode *open_follow_locked(struct inode *in, const char *canon,
+                                        uint32_t flags, int *err_out) {
+    int depth = SYMLINK_MAX_DEPTH;
+    while (in && in->type == FT_LNK) {
+        if ((flags & O_NOFOLLOW) || depth <= 0) {
+            inode_put_locked(in);
+            if (err_out) *err_out = -ELOOP;
+            return NULL;
+        }
+        depth--;
+        char target[PATH_MAX];
+        if (symlink_target_locked(in, target, sizeof(target)) < 0) {
+            inode_put_locked(in);
+            if (err_out) *err_out = -ELOOP;
+            return NULL;
+        }
+        inode_put_locked(in);
+        in = NULL;
+        if (target[0] == '/') {
+            in = resolve_locked(root_inode, target, depth);
+        } else {
+            /* Relative target: re-resolve the link's directory, then the
+             * target beneath it */
+            char dirc[PATH_MAX];
+            const char *last = NULL;
+            for (const char *q = canon; *q; q++) {
+                if (*q == '/') last = q;
+            }
+            if (!last || last == canon) {
+                in = resolve_locked(root_inode, target, depth);
+            } else {
+                size_t dl = (size_t)(last - canon);
+                if (dl >= sizeof(dirc)) {
+                    if (err_out) *err_out = -ENAMETOOLONG;
+                    return NULL;
+                }
+                memcpy(dirc, canon, dl);
+                dirc[dl] = '\0';
+                struct inode *dir = resolve_locked(root_inode, dirc, depth);
+                if (dir) {
+                    in = resolve_locked(dir, target, depth);
+                    inode_put_locked(dir);
+                }
+            }
+        }
+        if (!in) {
+            if (err_out) *err_out = -ENOENT;
+            return NULL;
+        }
+    }
+    return in;
 }
 
 struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out) {
@@ -890,6 +1022,15 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
             spin_unlock(&fs_lock);
             if (err_out) *err_out = -ENOMEM;
             return NULL;
+        }
+        /* ext2 symlinks surface as regular files here; ramfs links may still
+         * reach into a mount, so follow through open_follow_locked as well */
+        if (in->type == FT_LNK) {
+            in = open_follow_locked(in, canon, flags, err_out);
+            if (!in) {
+                spin_unlock(&fs_lock);
+                return NULL;
+            }
         }
         if (in->type == FT_DIR && acc != O_RDONLY) {
             inode_put_locked(in);
@@ -941,6 +1082,13 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
         }
         inode_get_locked(in);
 
+        if (in->type == FT_LNK) {
+            in = open_follow_locked(in, canon, flags, err_out);
+            if (!in) {
+                spin_unlock(&fs_lock);
+                return NULL;
+            }
+        }
         if (in->type == FT_DIR && acc != O_RDONLY) {
             inode_put_locked(in);
             spin_unlock(&fs_lock);
@@ -1051,7 +1199,7 @@ struct file *fs_file_from_socket(struct socket *sock) {
     return f;
 }
 
-static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
+static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock) {
     uint8_t *d = (uint8_t *)buf;
     if (count == 0) {
         return 0;
@@ -1062,7 +1210,11 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
             spin_unlock(&pipe_lock);
             return 0; /* EOF */
         }
-        if (proc_current() && proc_current()->sig_pending != 0) {
+        if (nonblock) {
+            spin_unlock(&pipe_lock);
+            return -EAGAIN;
+        }
+        if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
             spin_unlock(&pipe_lock);
             return -EINTR;
         }
@@ -1078,7 +1230,7 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count) {
     return (ssize_t)n;
 }
 
-static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count) {
+static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool nonblock) {
     const uint8_t *s = (const uint8_t *)buf;
     size_t n = 0;
     spin_lock(&pipe_lock);
@@ -1088,7 +1240,11 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count) {
             return n > 0 ? (ssize_t)n : -EPIPE;
         }
         if (p->wpos - p->rpos == PIPE_BUF_SIZE) {
-            if (proc_current() && proc_current()->sig_pending != 0) {
+            if (nonblock) {
+                spin_unlock(&pipe_lock);
+                return n > 0 ? (ssize_t)n : -EAGAIN;
+            }
+            if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
                 spin_unlock(&pipe_lock);
                 return n > 0 ? (ssize_t)n : -EINTR;
             }
@@ -1116,6 +1272,12 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         if (!f->inode || !f->inode->dev || !f->inode->dev->read) {
             return -EIO;
         }
+        /* O_NONBLOCK console/tty: empty rx queue reports EAGAIN instead of
+         * parking the reader */
+        if ((f->flags & O_NONBLOCK) && f->inode->dev->read == console_dev_read &&
+            uart_rx_available() == 0) {
+            return -EAGAIN;
+        }
         ssize_t n = f->inode->dev->read(f->inode->dev->priv, f->offset, buf, count);
         if (n > 0) {
             f->offset += (uint32_t)n;
@@ -1123,7 +1285,7 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         return n;
     }
     if (f->type == FT_PIPE) {
-        return pipe_read(f->pipe, buf, count);
+        return pipe_read(f->pipe, buf, count, (f->flags & O_NONBLOCK) != 0);
     }
     if (f->type == FT_SOCK) {
         return sock_recv(f->sock, buf, count);
@@ -1159,7 +1321,7 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         return n;
     }
     if (f->type == FT_PIPE) {
-        return pipe_write(f->pipe, buf, count);
+        return pipe_write(f->pipe, buf, count, (f->flags & O_NONBLOCK) != 0);
     }
     if (f->type == FT_SOCK) {
         return sock_send(f->sock, buf, count);
@@ -1210,7 +1372,7 @@ int fs_ioctl(struct file *f, uint32_t req, uint64_t arg) {
 
 int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
     spin_lock(&fs_lock);
-    struct inode *in = resolve_locked(cwd, path);
+    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
     if (!in) {
         spin_unlock(&fs_lock);
         return -ENOENT;
@@ -1418,4 +1580,90 @@ int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
     *rf_out = rf;
     *wf_out = wf;
     return 0;
+}
+
+/* Create a ramfs symlink storing `target` as its content.  ext2 symlinks are
+ * not provided (optional per the track scope). */
+int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
+    spin_lock(&fs_lock);
+    char canon[PATH_MAX];
+    if (vfs_normalize_path_locked(cwd, linkpath, canon, sizeof(canon)) < 0) {
+        spin_unlock(&fs_lock);
+        return -EINVAL;
+    }
+    if (vfs_find_mount(canon, NULL)) {
+        spin_unlock(&fs_lock);
+        return -EPERM; /* persistent mounts do not support symlinks yet */
+    }
+    size_t tlen = strlen(target);
+    if (tlen == 0 || tlen >= PATH_MAX) {
+        spin_unlock(&fs_lock);
+        return -EINVAL;
+    }
+
+    char leaf[NAME_MAX];
+    struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
+    if (!parent || parent->type != FT_DIR) {
+        spin_unlock(&fs_lock);
+        return -ENOENT;
+    }
+    if (find_child(parent, leaf) != NULL) {
+        spin_unlock(&fs_lock);
+        return -EEXIST;
+    }
+    struct inode *in = alloc_inode(FT_LNK, leaf, parent);
+    if (!in) {
+        spin_unlock(&fs_lock);
+        return -ENOMEM;
+    }
+    ssize_t w = inode_write_bytes(in, 0, target, tlen);
+    if (w != (ssize_t)tlen) {
+        /* Remove the half-made link from the tree and free it */
+        struct inode **pp = &parent->first_child;
+        while (*pp && *pp != in) {
+            pp = &(*pp)->next_sibling;
+        }
+        if (*pp) {
+            *pp = in->next_sibling;
+        }
+        in->unlinked = true;
+        in->parent = NULL;
+        in->next_sibling = NULL;
+        inode_put_locked(in);
+        spin_unlock(&fs_lock);
+        return -ENOMEM;
+    }
+    /* alloc ref is the tree reference (same convention as fs_mkdir) */
+    spin_unlock(&fs_lock);
+    return 0;
+}
+
+int fs_truncate_inode(struct inode *in, uint32_t size) {
+    if (!in || in->type != FT_FILE) {
+        return -EINVAL;
+    }
+    spin_lock(&fs_lock);
+    if (in->mount) {
+        if (!in->mount->ops || !in->mount->ops->truncate) {
+            spin_unlock(&fs_lock);
+            return -EPERM;
+        }
+        int rc = in->mount->ops->truncate(in, size);
+        if (rc == 0) {
+            in->mtime_s = timer_walltime_s();
+        }
+        spin_unlock(&fs_lock);
+        return rc;
+    }
+    if (size < in->size) {
+        free_inode_pages(in);
+    }
+    in->size = size;
+    in->mtime_s = timer_walltime_s();
+    spin_unlock(&fs_lock);
+    return 0;
+}
+
+uint64_t inode_mtime_s(struct inode *in) {
+    return in ? in->mtime_s : 0;
 }
