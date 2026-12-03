@@ -8,6 +8,10 @@
 #define MMU_USER_RW  (1U << 1)
 #define MMU_USER_X   (1U << 2)
 
+/* Table pages emptied by a zap are parked on the mm until the caller's TLB
+ * flush has retired every CPU's cached walk through them (see mmu_zap_user_page) */
+#define MM_PARKED_TABLES 32
+
 /* Address mask of a valid user PTE value */
 #define MMU_PTE_ADDR_MASK 0x0000FFFFFFFFF000UL
 
@@ -25,5 +29,6 @@ int       mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1);
 uint64_t  mmu_lookup_pa(uint64_t *l1, uint64_t va);
 uint64_t  mmu_lookup_pa_write(uint64_t *l1, uint64_t va); /* writable pages only */
 void      mmu_switch(uint64_t *l1);
+bool      mmu_pte_permits(uint64_t pte, bool instr); /* present PTE allows EL0 read/fetch */
 
 #endif /* MALIX_MMU_H */

@@ -1117,9 +1117,14 @@ static int vm_handle_fault_locked(struct mm *m, uint64_t fault_va, bool write,
         if (write) {
             return break_cow(m, v, va, pte);
         }
-        /* read/execute permission fault on a present page: for a COW text
-         * page this means the page-table page itself is corrupt (observed
-         * under pthread stack churn) */
+        /* Read/execute fault on a present page: sibling threads (CLONE_VM)
+         * fault on the same lazily-mapped page at the same time, and whoever
+         * loses the race for mm->lock finds the PTE already valid.  The VMA
+         * check above passed, so retry the access when the mapping permits
+         * it (Linux "spurious fault"); anything else is a real fault. */
+        if (mmu_pte_permits(pte, instr)) {
+            return 0;
+        }
         kprintf("[vm] fatal: present pte is unusable va=%lx pte=%lx\n", va, pte);
         return -1;
     }

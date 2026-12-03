@@ -307,6 +307,20 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
     return 0;
 }
 
+/* True when a present PTE already permits an EL0 read (and an instruction
+ * fetch when `instr`).  A fault on such a PTE was resolved concurrently by a
+ * sibling thread of the same mm and only needs to be retried. */
+bool mmu_pte_permits(uint64_t pte, bool instr) {
+    if (!(pte & PTE_VALID)) {
+        return false;
+    }
+    uint64_t ap = pte & PTE_AP_MASK;
+    if (ap != PTE_AP_EL0_RO && ap != PTE_AP_EL0_RW) {
+        return false; /* PROT_NONE: no EL0 access at all */
+    }
+    return !(instr && (pte & PTE_UXN));
+}
+
 uint64_t mmu_lookup_pa(uint64_t *l1, uint64_t va) {
     uint64_t *ptep = lookup_pte(l1, va);
     if (!ptep || !(*ptep & PTE_VALID)) {
