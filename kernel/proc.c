@@ -22,6 +22,34 @@ static pid_t           next_pid = 1;
 static int             rr_cursor = 0;
 static int             dead_count = 0; /* PSTATE_DEAD slots awaiting reuse */
 
+/* The kernel stacks sit back to back in one array, so a thread that runs off
+ * the bottom of its own stack lands in the top of the previous slot -- the
+ * next thread's saved trap frame -- and corrupts it without a trace.  The
+ * lowest words of a stack in use carry a pattern; a thread whose pattern is
+ * gone when it is about to leave the kernel is the one that overflowed. */
+#define KSTACK_GUARD_WORDS 16
+#define KSTACK_GUARD       0x4d414c49584b5347UL /* "MALIXKSG" */
+
+static void kstack_guard_arm(const struct proc *p) {
+    uint64_t *guard = (uint64_t *)(p->kstack_top - KSTACK_SIZE);
+    for (int i = 0; i < KSTACK_GUARD_WORDS; i++) {
+        guard[i] = KSTACK_GUARD;
+    }
+}
+
+void proc_check_kstack(const struct proc *p) {
+    if (!p) {
+        return;
+    }
+    const uint64_t *guard = (const uint64_t *)(p->kstack_top - KSTACK_SIZE);
+    for (int i = 0; i < KSTACK_GUARD_WORDS; i++) {
+        if (guard[i] != KSTACK_GUARD) {
+            kpanic("kernel stack overflow: pid %d (%s) wrote past the bottom of "
+                   "its %lu KiB stack", p->pid, p->name, KSTACK_SIZE / 1024UL);
+        }
+    }
+}
+
 /* A slot that takes part in process-table lookups: neither free nor being
  * built, and not torn down (DEAD) or tearing itself down (EXITING). */
 static bool slot_live(const struct proc *q) {
@@ -59,6 +87,7 @@ static struct proc *alloc_proc(void) {
             p->state = PSTATE_EMBRYO;
             p->pid = next_pid++;
             p->kstack_top = (uintptr_t)&kstacks[i][KSTACK_SIZE];
+            kstack_guard_arm(p);
             p->tf = (struct trap_frame *)(p->kstack_top - sizeof(struct trap_frame));
             spin_unlock_irqrestore(&proc_lock, daif);
             return p;
@@ -2199,6 +2228,20 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
     }
 }
 
+/* Fill the listing record of one thread-group leader.  proc_lock held. */
+static void proc_fill_info(const struct proc *p, struct malix_procinfo *out) {
+    out->pid    = p->tgid;
+    out->ppid   = p->ppid;
+    out->pgrp   = p->pgrp;
+    out->sid    = p->sid;
+    /* LIMBO anchors are alive-but-unscheduled: show them as sleeping */
+    out->state  = (p->state == PSTATE_LIMBO) ? PSTATE_SLEEPING : p->state;
+    out->cpu_id = p->cpu_id;
+    out->ticks  = p->ticks;
+    strncpy(out->name, p->name, PROC_NAME_MAX - 1);
+    out->name[PROC_NAME_MAX - 1] = '\0';
+}
+
 int proc_list(struct malix_procinfo *out, int max_count) {
     int count = 0;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
@@ -2207,18 +2250,46 @@ int proc_list(struct malix_procinfo *out, int max_count) {
         if (!slot_live(p) || p->leader != p) {
             continue; /* thread-group leaders only */
         }
-        out[count].pid    = p->tgid;
-        out[count].ppid   = p->ppid;
-        out[count].pgrp   = p->pgrp;
-        out[count].sid    = p->sid;
-        /* LIMBO anchors are alive-but-unscheduled: show them as sleeping */
-        out[count].state  = (p->state == PSTATE_LIMBO) ? PSTATE_SLEEPING : p->state;
-        out[count].cpu_id = p->cpu_id;
-        out[count].ticks  = p->ticks;
-        strncpy(out[count].name, p->name, PROC_NAME_MAX - 1);
-        out[count].name[PROC_NAME_MAX - 1] = '\0';
+        proc_fill_info(p, &out[count]);
         count++;
     }
     spin_unlock_irqrestore(&proc_lock, daif);
     return count;
+}
+
+/* Record of one listed process (the same set proc_list reports), so callers
+ * never need an NPROC-entry copy of the whole table. */
+int proc_get_info(pid_t pid, struct malix_procinfo *out) {
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    int rc = -ESRCH;
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &procs[i];
+        if (slot_live(p) && p->leader == p && p->tgid == pid) {
+            if (out) {
+                proc_fill_info(p, out);
+            }
+            rc = 0;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return rc;
+}
+
+/* pid of the index-th process in proc_list order, 0 when the listing is
+ * shorter than that */
+pid_t proc_listed_pid(int index) {
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    pid_t pid = 0;
+    for (int i = 0; i < NPROC && index >= 0; i++) {
+        struct proc *p = &procs[i];
+        if (!slot_live(p) || p->leader != p) {
+            continue;
+        }
+        if (index-- == 0) {
+            pid = p->tgid;
+        }
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return pid;
 }

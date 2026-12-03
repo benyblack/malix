@@ -47,6 +47,7 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
             syscall_dispatch(tf);
         }
         proc_check_signals(tf);
+        proc_check_kstack(p);
         return;
     }
 

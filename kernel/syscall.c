@@ -675,13 +675,18 @@ void syscall_dispatch(struct trap_frame *tf) {
         if (max > NPROC) {
             max = NPROC;
         }
-        struct malix_procinfo info[NPROC];
-        int count = proc_list(info, max);
-        if (count > 0 && copy_to_user(p, a0, info, (size_t)count * sizeof(info[0])) < 0) {
-            ret = -EFAULT;
+        /* NPROC entries no longer fit a 16 KiB kernel stack */
+        struct malix_procinfo *info = kmalloc((size_t)max * sizeof(*info));
+        if (!info) {
+            ret = -ENOMEM;
             break;
         }
+        int count = proc_list(info, max);
         ret = count;
+        if (count > 0 && copy_to_user(p, a0, info, (size_t)count * sizeof(*info)) < 0) {
+            ret = -EFAULT;
+        }
+        kfree(info);
         break;
     }
 

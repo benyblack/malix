@@ -261,6 +261,9 @@ void         sig_set_blocked(struct proc *p, uint64_t mask, int how);
 int          proc_close_cloexec_fds(struct proc *p);
 int          proc_alloc_fd(struct file *f);
 int          proc_list(struct malix_procinfo *out, int max_count);
+int          proc_get_info(pid_t pid, struct malix_procinfo *out);
+pid_t        proc_listed_pid(int index);
+void         proc_check_kstack(const struct proc *p);
 /* fd accessors on the (possibly shared) file table; NULL when fd is bad */
 struct file *proc_get_file(struct proc *p, int fd);
 void         proc_set_file(struct proc *p, int fd, struct file *f);

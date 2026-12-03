@@ -115,17 +115,7 @@ static bool parse_pid_str(const char *s, size_t len, pid_t *out) {
 }
 
 static bool find_proc_info(pid_t pid, struct malix_procinfo *out) {
-    struct malix_procinfo list[NPROC];
-    int n = proc_list(list, NPROC);
-    for (int i = 0; i < n; i++) {
-        if (list[i].pid == pid) {
-            if (out) {
-                *out = list[i];
-            }
-            return true;
-        }
-    }
-    return false;
+    return proc_get_info(pid, out) == 0;
 }
 
 static size_t procfs_generate(const struct procfs_node *pn, char *buf, size_t cap) {
@@ -376,14 +366,13 @@ static int procfs_readdir(struct inode *dir, uint32_t index, struct malix_dirent
             strcpy(de->name, "cpuinfo");
             return 1;
         }
-        struct malix_procinfo list[NPROC];
-        int n = proc_list(list, NPROC);
         uint32_t pidx = index - 4U;
-        if ((int)pidx < n) {
+        pid_t pid = proc_listed_pid((int)pidx);
+        if (pid > 0) {
             struct sbuf sb;
             sb_init(&sb, de->name, NAME_MAX);
-            sb_int(&sb, list[pidx].pid);
-            de->ino = 100U + (uint32_t)list[pidx].pid * 4U;
+            sb_int(&sb, pid);
+            de->ino = 100U + (uint32_t)pid * 4U;
             de->type = FT_DIR;
             de->size = 0;
             return 1;
