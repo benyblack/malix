@@ -71,8 +71,9 @@ KERNEL_ASM_SRCS := \
 KERNEL_C_SRCS := \
 	kernel/arch/aarch64/mmu.c \
 	kernel/arch/aarch64/psci.c \
-	kernel/drivers/uart.c \
-	kernel/drivers/virtio_console.c \
+		kernel/drivers/uart.c \
+		kernel/drivers/pci.c \
+		kernel/drivers/virtio_console.c \
 	kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
 	kernel/drivers/virtio.c \
@@ -114,9 +115,9 @@ USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
-.PHONY: all build image raspi4b applevz vm-build vm-run run \
+.PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc \
-        test-fdt test-image test-raspi4 test-vm test-all \
+        test-fdt test-image test-raspi4 test-vm test-vm-full test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -151,8 +152,14 @@ vm-build: applevz
 vm-run: vm-build
 	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
 
+vm-gui: vm-build
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
+
 test-vm: vm-build
 	python3 scripts/test_vm.py
+
+test-vm-full: vm-build
+	python3 scripts/test_vm_full.py
 
 run: build
 	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) run
@@ -190,7 +197,7 @@ test-raspi4: raspi4b
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
-		$(MAKE) test-vm; \
+		$(MAKE) test-vm test-vm-full; \
 	fi
 
 clean:
@@ -217,8 +224,14 @@ vm-build: applevz
 vm-run:
 	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
 
+vm-gui:
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
+
 test-vm:
 	python3 scripts/test_vm.py
+
+test-vm-full:
+	python3 scripts/test_vm_full.py
 
 run: $(KERNEL_ELF)
 	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."

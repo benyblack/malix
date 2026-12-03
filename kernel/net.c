@@ -1,8 +1,10 @@
 #include "net.h"
 #include "arch.h"
+#include "board.h"
 #include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
+#include "pci.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "timer.h"
@@ -10,10 +12,10 @@
 
 static struct spinlock net_lock = SPINLOCK_INIT;
 
-/* Default QEMU user-mode SLIRP IPv4 config */
-#define NET_LOCAL_IP   IPV4_ADDR(10, 0, 2, 15)
-#define NET_NETMASK    IPV4_ADDR(255, 255, 255, 0)
-#define NET_GATEWAY_IP IPV4_ADDR(10, 0, 2, 2)
+/* Default QEMU user-mode SLIRP IPv4 config (fallback when DHCP is unavailable) */
+#define NET_LOCAL_IP    IPV4_ADDR(10, 0, 2, 15)
+#define NET_NETMASK_IP  IPV4_ADDR(255, 255, 255, 0)
+#define NET_GATEWAY_IPV IPV4_ADDR(10, 0, 2, 2)
 
 #define ETH_TYPE_IPV4  0x0800U
 #define ETH_TYPE_ARP   0x0806U
@@ -21,6 +23,25 @@ static struct spinlock net_lock = SPINLOCK_INIT;
 #define IP_PROTO_ICMP  1U
 #define IP_PROTO_TCP   6U
 #define IP_PROTO_UDP   17U
+
+#define DHCP_SERVER_PORT 67U
+#define DHCP_CLIENT_PORT 68U
+#define DHCP_MAGIC_COOKIE 0x63825363U
+
+#define DHCP_MSG_DISCOVER 1U
+#define DHCP_MSG_OFFER    2U
+#define DHCP_MSG_REQUEST  3U
+#define DHCP_MSG_ACK      5U
+
+#define DHCP_OPT_SUBNET    1U
+#define DHCP_OPT_ROUTER    3U
+#define DHCP_OPT_MSG_TYPE  53U
+#define DHCP_OPT_REQ_IP    50U
+#define DHCP_OPT_SERVER_ID 54U
+#define DHCP_OPT_PARAM_REQ 55U
+#define DHCP_OPT_END       255U
+
+#define DHCP_TIMEOUT_MS 1500U
 
 #define TCP_FIN        0x01U
 #define TCP_SYN        0x02U
@@ -79,6 +100,25 @@ struct udp_hdr {
     uint16_t checksum;
 } __attribute__((packed));
 
+struct dhcp_pkt {
+    uint8_t  op;
+    uint8_t  htype;
+    uint8_t  hlen;
+    uint8_t  hops;
+    uint32_t xid;
+    uint16_t secs;
+    uint16_t flags;
+    uint32_t ciaddr;
+    uint32_t yiaddr;
+    uint32_t siaddr;
+    uint32_t giaddr;
+    uint8_t  chaddr[16];
+    uint8_t  sname[64];
+    uint8_t  file[128];
+    uint32_t magic;
+    uint8_t  opts[64];
+} __attribute__((packed));
+
 struct tcp_hdr {
     uint16_t src_port;
     uint16_t dst_port;
@@ -133,11 +173,29 @@ struct arp_entry {
 
 static uint8_t          my_mac[6];
 static uint32_t         my_ip = NET_LOCAL_IP;
+static uint32_t         net_netmask = NET_NETMASK_IP;
+static uint32_t         net_gateway = NET_GATEWAY_IPV;
 static struct arp_entry arp_cache[ARP_CACHE_CAP];
 static struct socket    sockets[MAX_SOCKETS];
 static uint16_t         ip_ident = 1;
 static uint16_t         ephemeral_port = 49152;
 static uint32_t         tcp_isn = 0x10203040U;
+
+/* Pending DHCP replies (filled from RX path, consumed by the DHCP client) */
+static uint8_t  dhcp_rx_buf[384];
+static uint32_t dhcp_rx_len;
+static int      dhcp_chan;
+static bool     dhcp_active;
+
+static uint64_t net_now_ms(void) {
+    uint64_t freq = 0, cnt = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq >= 1000UL) {
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+        return cnt / (freq / 1000UL);
+    }
+    return timer_uptime_ms();
+}
 
 /* Ping wait state */
 static bool     ping_waiting;
@@ -247,12 +305,17 @@ static void send_arp(uint16_t oper, uint32_t target_ip, const uint8_t target_mac
 }
 
 static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
-    uint32_t hop_ip = ((dst_ip & NET_NETMASK) == (my_ip & NET_NETMASK)) ? dst_ip : NET_GATEWAY_IP;
+    static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    if (dst_ip == 0xFFFFFFFFU) {
+        memcpy(mac_out, bcast, 6);
+        return true;
+    }
+
+    uint32_t hop_ip = ((dst_ip & net_netmask) == (my_ip & net_netmask)) ? dst_ip : net_gateway;
     if (arp_lookup(hop_ip, mac_out)) {
         return true;
     }
 
-    static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     for (int attempt = 0; attempt < 4; attempt++) {
         send_arp(1, hop_ip, bcast);
         uint64_t deadline = timer_ticks() + 25; /* 250 ms */
@@ -410,6 +473,16 @@ static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
     }
     const uint8_t *payload = pkt + sizeof(struct udp_hdr);
     size_t plen = ulen - sizeof(struct udp_hdr);
+
+    /* DHCP replies are consumed by the built-in DHCP client */
+    if (dport == DHCP_CLIENT_PORT) {
+        if (plen <= sizeof(dhcp_rx_buf)) {
+            memcpy(dhcp_rx_buf, payload, plen);
+            dhcp_rx_len = (uint32_t)plen;
+            proc_wakeup(&dhcp_chan);
+        }
+        return;
+    }
 
     for (int i = 0; i < MAX_SOCKETS; i++) {
         struct socket *s = &sockets[i];
@@ -579,7 +652,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     uint32_t dst_ip = ntohl(ip->dst_ip);
     arp_learn(src_ip, eth->src);
 
-    if (dst_ip != my_ip && dst_ip != 0xFFFFFFFFU) {
+    if (dst_ip != my_ip && dst_ip != 0xFFFFFFFFU && !dhcp_active) {
         spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
@@ -597,6 +670,214 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     spin_unlock_irqrestore(&net_lock, daif);
 }
 
+/* Parse a DHCP reply; returns the message type (0 on malformed/xid mismatch) */
+static uint32_t dhcp_parse_reply(const uint8_t *pkt, size_t len, uint32_t xid,
+                                 uint32_t *yiaddr, uint32_t *subnet, uint32_t *router,
+                                 uint32_t *server_id) {
+    if (len < sizeof(struct dhcp_pkt) - sizeof(((struct dhcp_pkt *)0)->opts)) {
+        return 0;
+    }
+    const struct dhcp_pkt *dp = (const struct dhcp_pkt *)pkt;
+    if (dp->op != 2U || ntohl(dp->xid) != xid || ntohl(dp->magic) != DHCP_MAGIC_COOKIE) {
+        return 0;
+    }
+
+    *yiaddr = ntohl(dp->yiaddr);
+    *subnet = 0;
+    *router = 0;
+    *server_id = 0;
+
+    const uint8_t *o = dp->opts;
+    size_t olen = len - (sizeof(struct dhcp_pkt) - sizeof(((struct dhcp_pkt *)0)->opts));
+    size_t i = 0;
+    uint32_t msg_type = 0;
+    while (i < olen) {
+        uint8_t opt = o[i];
+        if (opt == DHCP_OPT_END) {
+            break;
+        }
+        if (opt == 0) { /* pad */
+            i++;
+            continue;
+        }
+        if (i + 1 >= olen) {
+            break;
+        }
+        uint8_t olen_opt = o[i + 1];
+        if (i + 2U + olen_opt > olen) {
+            break;
+        }
+        const uint8_t *v = o + i + 2;
+        if (opt == DHCP_OPT_MSG_TYPE && olen_opt >= 1) {
+            msg_type = v[0];
+        } else if (opt == DHCP_OPT_SUBNET && olen_opt == 4) {
+            *subnet = ntohl(*(const uint32_t *)(const void *)v);
+        } else if (opt == DHCP_OPT_ROUTER && olen_opt >= 4) {
+            *router = ntohl(*(const uint32_t *)(const void *)v);
+        } else if (opt == DHCP_OPT_SERVER_ID && olen_opt == 4) {
+            *server_id = ntohl(*(const uint32_t *)(const void *)v);
+        }
+        i += 2U + olen_opt;
+    }
+    return msg_type;
+}
+
+static int dhcp_send_msg(uint8_t op_type, uint32_t xid, uint32_t req_ip, uint32_t server_id) {
+    struct dhcp_pkt dp;
+    memset(&dp, 0, sizeof(dp));
+    dp.op    = 1U; /* BOOTREQUEST */
+    dp.htype = 1U; /* Ethernet */
+    dp.hlen  = 6U;
+    dp.xid   = htonl(xid);
+    dp.flags = htons(0x8000U); /* broadcast reply requested */
+    memcpy(dp.chaddr, my_mac, 6);
+    dp.magic = htonl(DHCP_MAGIC_COOKIE);
+
+    uint8_t *o = dp.opts;
+    size_t   n = 0;
+    o[n++] = DHCP_OPT_MSG_TYPE;  o[n++] = 1; o[n++] = op_type;
+    /* Option 61: Client Identifier (type 1 = Ethernet + 6-byte MAC) */
+    o[n++] = 61; o[n++] = 7; o[n++] = 1;
+    memcpy(o + n, my_mac, 6); n += 6;
+    if (req_ip != 0) {
+        uint32_t rip = htonl(req_ip);
+        o[n++] = DHCP_OPT_REQ_IP; o[n++] = 4;
+        memcpy(o + n, &rip, 4); n += 4;
+    }
+    if (server_id != 0) {
+        uint32_t sid = htonl(server_id);
+        o[n++] = DHCP_OPT_SERVER_ID; o[n++] = 4;
+        memcpy(o + n, &sid, 4); n += 4;
+    }
+    o[n++] = DHCP_OPT_PARAM_REQ; o[n++] = 3;
+    o[n++] = DHCP_OPT_SUBNET; o[n++] = DHCP_OPT_ROUTER; o[n++] = 6; /* dns, unused */
+    o[n++] = DHCP_OPT_END;
+    /* Zero-pad to 4-byte alignment for cleanliness */
+    while (n & 3U) {
+        o[n++] = 0;
+    }
+
+    struct udp_hdr uh;
+    memset(&uh, 0, sizeof(uh));
+    uh.src_port = htons(DHCP_CLIENT_PORT);
+    uh.dst_port = htons(DHCP_SERVER_PORT);
+    uh.len      = htons((uint16_t)(sizeof(uh) + sizeof(dp) - sizeof(dp.opts) + n));
+    uh.checksum = 0;
+
+    uint8_t pkt[sizeof(uh) + sizeof(dp) - sizeof(dp.opts) + 64];
+    memset(pkt, 0, sizeof(pkt));
+    memcpy(pkt, &uh, sizeof(uh));
+    memcpy(pkt + sizeof(uh), &dp, sizeof(dp) - sizeof(dp.opts) + n);
+    size_t total = sizeof(uh) + sizeof(dp) - sizeof(dp.opts) + n;
+
+    struct udp_hdr *uh_out = (struct udp_hdr *)pkt;
+    uint16_t csum = transport_checksum(my_ip, 0xFFFFFFFFU, IP_PROTO_UDP, pkt, total);
+    uh_out->checksum = htons(csum ? csum : 0xFFFFU);
+
+    return send_ipv4(0xFFFFFFFFU, IP_PROTO_UDP, pkt, total);
+}
+
+static bool dhcp_wait(uint32_t xid, uint8_t want_type, uint32_t *yiaddr, uint32_t *subnet,
+                      uint32_t *router, uint32_t *server_id, uint64_t deadline_ms) {
+    while (net_now_ms() < deadline_ms) {
+        virtio_net_poll();
+        if (dhcp_rx_len != 0) {
+            uint32_t y = 0, s = 0, r = 0, sid = 0;
+            uint32_t type = dhcp_parse_reply(dhcp_rx_buf, dhcp_rx_len, xid,
+                                             &y, &s, &r, &sid);
+            dhcp_rx_len = 0;
+            if (type == want_type) {
+                *yiaddr = y;
+                *subnet = s;
+                *router = r;
+                *server_id = sid;
+                return true;
+            }
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+    dhcp_rx_len = 0;
+    return false;
+}
+
+/* Run DISCOVER/OFFER/REQUEST/ACK against the local NAT gateway (Apple vmnet).
+ * Returns true and updates my_ip/net_netmask/net_gateway on success. */
+static bool net_dhcp_discover(void) {
+    static uint32_t xid = 0x4D414C49U; /* "MALI" + rotating salt */
+    xid += (uint32_t)net_now_ms() | 1U;
+
+    uint32_t yiaddr = 0, subnet = 0, router = 0, server_id = 0;
+
+    /* DHCP DISCOVER is sent from 0.0.0.0; allow unicast replies during handshake */
+    my_ip = 0;
+    dhcp_active = true;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        dhcp_rx_len = 0;
+        if (dhcp_send_msg(DHCP_MSG_DISCOVER, xid, 0, 0) < 0) {
+            continue;
+        }
+        uint64_t deadline = net_now_ms() + DHCP_TIMEOUT_MS;
+        if (!dhcp_wait(xid, DHCP_MSG_OFFER, &yiaddr, &subnet, &router, &server_id, deadline)) {
+            continue;
+        }
+
+        if (dhcp_send_msg(DHCP_MSG_REQUEST, xid, yiaddr, server_id) < 0) {
+            continue;
+        }
+        deadline = net_now_ms() + DHCP_TIMEOUT_MS;
+        if (!dhcp_wait(xid, DHCP_MSG_ACK, &yiaddr, &subnet, &router, &server_id, deadline)) {
+            continue;
+        }
+
+        if (yiaddr == 0) {
+            break;
+        }
+        my_ip = yiaddr;
+        if (subnet != 0) {
+            net_netmask = subnet;
+        }
+        if (router != 0) {
+            net_gateway = router;
+        }
+        dhcp_active = false;
+        return true;
+    }
+    dhcp_active = false;
+    my_ip = NET_LOCAL_IP;
+    return false;
+}
+
+static void format_ipv4(char *out, uint32_t ip) {
+    /* "%u.%u.%u.%u" worst case: 3+1+3+1+3+1+3 + NUL = 16 bytes */
+    size_t n = 0;
+    for (int i = 3; i >= 0; i--) {
+        uint32_t byte = (ip >> (i * 8)) & 0xFFU;
+        char tmp[4];
+        size_t t = 0;
+        if (byte == 0) {
+            tmp[t++] = '0';
+        } else {
+            char digits[4];
+            size_t d = 0;
+            while (byte > 0) {
+                digits[d++] = (char)('0' + (byte % 10U));
+                byte /= 10U;
+            }
+            while (d > 0) {
+                tmp[t++] = digits[--d];
+            }
+        }
+        for (size_t j = 0; j < t; j++) {
+            out[n++] = tmp[j];
+        }
+        if (i > 0) {
+            out[n++] = '.';
+        }
+    }
+    out[n] = '\0';
+}
+
 void net_init(void) {
     spin_init(&net_lock);
     memset(arp_cache, 0, sizeof(arp_cache));
@@ -605,7 +886,24 @@ void net_init(void) {
         return;
     }
     virtio_net_get_mac(my_mac);
-    kprintf("[net]  IPv4 stack initialized (ip=10.0.2.15/24 gw=10.0.2.2)\n");
+
+    my_ip      = NET_LOCAL_IP;
+    net_netmask = NET_NETMASK_IP;
+    net_gateway = NET_GATEWAY_IPV;
+
+    char ip_s[16], nm_s[16], gw_s[16];
+    if (pci_has_ecam() && net_dhcp_discover()) {
+        format_ipv4(ip_s, my_ip);
+        format_ipv4(nm_s, net_netmask);
+        format_ipv4(gw_s, net_gateway);
+        kprintf("[net]  DHCP lease %s/%s gw %s\n", ip_s, nm_s, gw_s);
+        kprintf("[net]  IPv4 stack initialized (ip=%s gw=%s)\n", ip_s, gw_s);
+    } else {
+        format_ipv4(ip_s, my_ip);
+        format_ipv4(nm_s, net_netmask);
+        format_ipv4(gw_s, net_gateway);
+        kprintf("[net]  IPv4 stack initialized (ip=%s/24 gw=%s)\n", ip_s, gw_s);
+    }
 }
 
 int net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out) {

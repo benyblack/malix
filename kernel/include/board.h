@@ -163,6 +163,7 @@ struct board {
     uint64_t               pci_ecam_pa;
     uint64_t               pci_mmio32_pa;
     uint64_t               pci_mmio64_pa;
+    uint32_t               pci_irq_map[32];
 };
 
 extern struct board g_board;

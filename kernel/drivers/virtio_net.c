@@ -6,7 +6,9 @@
 #include "net.h"
 #include "virtio.h"
 
-#define VIRTIO_NET_F_MAC  (1UL << 5)
+#define VIRTIO_NET_F_MTU    (1UL << 3)
+#define VIRTIO_NET_F_MAC    (1UL << 5)
+#define VIRTIO_NET_F_STATUS (1UL << 16)
 
 #define NET_RX_SLOTS      32U
 #define NET_BUF_STRIDE    2048U
@@ -32,6 +34,18 @@ static uint8_t            net_mac[6];
 static uint32_t           net_hdr_len;
 static bool               net_ready;
 
+static inline uint64_t net_read_cntpct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t net_read_cntfrq(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+
 static void net_rx_post(uint16_t desc_id) {
     if (desc_id >= NET_RX_SLOTS) {
         return;
@@ -50,12 +64,18 @@ void virtio_net_poll(void) {
     }
     uint16_t id = 0;
     uint32_t len = 0;
+    uint32_t guard = 0;
     while (virtq_poll_used(&net_rxq, &id, &len)) {
         if (id < NET_RX_SLOTS && len > net_hdr_len) {
             uint8_t *slot = net_rx_pool + (size_t)id * NET_BUF_STRIDE;
             net_rx_frame(slot + net_hdr_len, (size_t)(len - net_hdr_len));
         }
-        net_rx_post(id);
+        if (id < NET_RX_SLOTS) {
+            net_rx_post(id);
+        }
+        if (++guard >= 64U) {
+            break;
+        }
     }
 }
 
@@ -71,8 +91,9 @@ int virtio_net_init(void) {
         return -ENOENT;
     }
 
+    uint64_t req = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU;
     uint64_t accepted = 0;
-    if (virtio_dev_reset_and_negotiate(net_dev, VIRTIO_NET_F_MAC, &accepted) < 0) {
+    if (virtio_dev_reset_and_negotiate(net_dev, req, &accepted) < 0) {
         kprintf("[net]  virtio-net feature negotiation failed\n");
         return -EIO;
     }
@@ -155,12 +176,25 @@ int virtio_net_tx(const void *frame, size_t len) {
 
     virtq_submit(net_dev, &net_txq, (uint16_t)d);
 
-    for (uint32_t spin = 0; spin < 5000000U; spin++) {
-        if (virtq_poll_used(&net_txq, &id, &ulen)) {
-            virtq_free_chain(&net_txq, id);
-            return 0;
+    uint64_t freq = net_read_cntfrq();
+    if (freq > 0) {
+        uint64_t timeout = freq / 2UL; /* 500 ms */
+        uint64_t start = net_read_cntpct();
+        while ((net_read_cntpct() - start) < timeout) {
+            if (virtq_poll_used(&net_txq, &id, &ulen)) {
+                virtq_free_chain(&net_txq, id);
+                return 0;
+            }
+            __asm__ volatile("yield" ::: "memory");
         }
-        __asm__ volatile("yield" ::: "memory");
+    } else {
+        for (uint32_t spin = 0; spin < 5000000U; spin++) {
+            if (virtq_poll_used(&net_txq, &id, &ulen)) {
+                virtq_free_chain(&net_txq, id);
+                return 0;
+            }
+            __asm__ volatile("yield" ::: "memory");
+        }
     }
 
     virtq_free_chain(&net_txq, (uint16_t)d);

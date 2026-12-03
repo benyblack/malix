@@ -10,6 +10,28 @@
 
 #define FDT_MAX_DEPTH   12
 #define FDT_MAX_RANGES  8
+#define FDT_MAX_PHANDLES 16
+
+struct fdt_phandle_info {
+    uint32_t phandle;
+    uint32_t addr_cells; /* explicit #address-cells on node, else 0 per DT spec 2.4.3 */
+    uint32_t irq_cells;  /* #interrupt-cells on node, else 0 */
+};
+
+struct fdt_pci_imap_ctx {
+    const uint8_t *imap;
+    uint32_t       imap_len;
+    const uint8_t *imask;
+    uint32_t       imask_len;
+    uint32_t       addr_cells;
+    uint32_t       irq_cells;
+};
+
+struct fdt_parse_state {
+    struct fdt_phandle_info phandles[FDT_MAX_PHANDLES];
+    uint32_t                num_phandles;
+    struct fdt_pci_imap_ctx pci_imap;
+};
 
 struct fdt_header {
     uint32_t magic;
@@ -34,6 +56,9 @@ struct fdt_node_ctx {
     char             name[64];
     uint32_t         addr_cells;
     uint32_t         size_cells;
+    bool             has_addr_cells;
+    uint32_t         irq_cells;
+    uint32_t         phandle;
     bool             has_ranges;
     uint32_t         num_ranges;
     struct fdt_range ranges[FDT_MAX_RANGES];
@@ -54,6 +79,10 @@ struct fdt_node_ctx {
     uint32_t         interrupts_len;
     const uint8_t   *ranges_prop;
     uint32_t         ranges_len;
+    const uint8_t   *imap_prop;
+    uint32_t         imap_len;
+    const uint8_t   *imask_prop;
+    uint32_t         imask_len;
 };
 
 static uint32_t be32(const uint8_t *p) {
@@ -132,12 +161,79 @@ static uint32_t parse_gic_irq(const uint8_t *prop, uint32_t len) {
     return 0;
 }
 
-static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board_info *out) {
+static void record_phandle(struct fdt_parse_state *st, const struct fdt_node_ctx *node) {
+    if (!st || node->phandle == 0 || st->num_phandles >= FDT_MAX_PHANDLES) {
+        return;
+    }
+    struct fdt_phandle_info *pi = &st->phandles[st->num_phandles++];
+    pi->phandle    = node->phandle;
+    pi->addr_cells = node->has_addr_cells ? node->addr_cells : 0U;
+    pi->irq_cells  = node->irq_cells;
+}
+
+static void parse_pci_interrupt_map(const struct fdt_parse_state *st, struct fdt_board_info *out) {
+    const struct fdt_pci_imap_ctx *im = &st->pci_imap;
+    if (!im->imap || im->imap_len == 0 || !im->imask) {
+        return;
+    }
+    uint32_t c_ac = im->addr_cells;
+    uint32_t c_ic = (im->irq_cells > 0U) ? im->irq_cells : 1U;
+    if (c_ac != 3U || im->imask_len < (c_ac + c_ic) * 4U) {
+        return;
+    }
+
+    uint32_t mask_hi  = be32(im->imask);
+    uint32_t mask_mid = be32(im->imask + 4U);
+    uint32_t mask_lo  = be32(im->imask + 8U);
+    uint32_t mask_pin = be32(im->imask + c_ac * 4U);
+
+    uint32_t off = 0;
+    while (off + (c_ac + c_ic + 1U) * 4U <= im->imap_len) {
+        uint32_t parent_ph = be32(im->imap + off + (c_ac + c_ic) * 4U);
+        uint32_t p_ac = 0U;
+        uint32_t p_ic = 3U;
+        for (uint32_t i = 0; i < st->num_phandles; i++) {
+            if (st->phandles[i].phandle == parent_ph) {
+                p_ac = st->phandles[i].addr_cells;
+                p_ic = (st->phandles[i].irq_cells > 0U) ? st->phandles[i].irq_cells : 3U;
+                break;
+            }
+        }
+
+        uint32_t row_bytes = (c_ac + c_ic + 1U + p_ac + p_ic) * 4U;
+        if (row_bytes == 0U || off + row_bytes > im->imap_len) {
+            break;
+        }
+
+        uint32_t e_hi  = be32(im->imap + off);
+        uint32_t e_mid = be32(im->imap + off + 4U);
+        uint32_t e_lo  = be32(im->imap + off + 8U);
+        uint32_t e_pin = be32(im->imap + off + c_ac * 4U);
+
+        uint32_t irq = parse_gic_irq(im->imap + off + (c_ac + c_ic + 1U + p_ac) * 4U, p_ic * 4U);
+        if (irq != 0U &&
+            (e_mid & mask_mid) == 0U &&
+            (e_lo & mask_lo) == 0U &&
+            (e_pin & mask_pin) == (1U & mask_pin)) {
+            for (uint32_t dev = 0; dev < 32U; dev++) {
+                if (out->pci_irq_map[dev] == 0U &&
+                    (((dev << 11) & mask_hi) == (e_hi & mask_hi))) {
+                    out->pci_irq_map[dev] = irq;
+                }
+            }
+        }
+        off += row_bytes;
+    }
+}
+
+static void process_node(struct fdt_node_ctx *stack, int depth,
+                         struct fdt_parse_state *st, struct fdt_board_info *out) {
     struct fdt_node_ctx *node = &stack[depth];
     if (node->processed) {
         return;
     }
     node->processed = true;
+    record_phandle(st, node);
 
     uint32_t p_ac = (depth > 0) ? stack[depth - 1].addr_cells : 2U;
     uint32_t p_sc = (depth > 0) ? stack[depth - 1].size_cells : 1U;
@@ -286,6 +382,14 @@ static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board
                 }
             }
         }
+        if (node->imap_prop && node->imap_len > 0 && node->imask_prop && node->imask_len > 0) {
+            st->pci_imap.imap       = node->imap_prop;
+            st->pci_imap.imap_len   = node->imap_len;
+            st->pci_imap.imask      = node->imask_prop;
+            st->pci_imap.imask_len  = node->imask_len;
+            st->pci_imap.addr_cells = node->addr_cells;
+            st->pci_imap.irq_cells  = node->irq_cells;
+        }
     }
 }
 
@@ -333,6 +437,8 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
     const char *strings = (const char *)(base + off_strings);
 
     static struct fdt_node_ctx stack[FDT_MAX_DEPTH];
+    struct fdt_parse_state st;
+    memset(&st, 0, sizeof(st));
     int depth = -1;
 
     while (p + 4 <= end) {
@@ -348,7 +454,7 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
         if (tok == FDT_BEGIN_NODE) {
             /* Finalize parent before descending into children */
             if (depth >= 0 && depth < FDT_MAX_DEPTH) {
-                process_node(stack, depth, out);
+                process_node(stack, depth, &st, out);
             }
             const char *name = (const char *)p;
             size_t nlen = strnlen(name, (size_t)(end - p));
@@ -366,7 +472,7 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
         }
         if (tok == FDT_END_NODE) {
             if (depth >= 0 && depth < FDT_MAX_DEPTH) {
-                process_node(stack, depth, out);
+                process_node(stack, depth, &st, out);
             }
             if (depth >= 0) {
                 depth--;
@@ -398,8 +504,19 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
                 out->model[copy] = '\0';
             } else if (strcmp(pname, "#address-cells") == 0 && plen == 4) {
                 ctx->addr_cells = be32(val);
+                ctx->has_addr_cells = true;
             } else if (strcmp(pname, "#size-cells") == 0 && plen == 4) {
                 ctx->size_cells = be32(val);
+            } else if (strcmp(pname, "#interrupt-cells") == 0 && plen == 4) {
+                ctx->irq_cells = be32(val);
+            } else if ((strcmp(pname, "phandle") == 0 || strcmp(pname, "linux,phandle") == 0) && plen == 4) {
+                ctx->phandle = be32(val);
+            } else if (strcmp(pname, "interrupt-map") == 0) {
+                ctx->imap_prop = val;
+                ctx->imap_len  = plen;
+            } else if (strcmp(pname, "interrupt-map-mask") == 0) {
+                ctx->imask_prop = val;
+                ctx->imask_len  = plen;
             } else if (strcmp(pname, "ranges") == 0) {
                 ctx->ranges_prop = val;
                 ctx->ranges_len  = plen;
@@ -453,6 +570,7 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
         return -EINVAL;
     }
 
+    parse_pci_interrupt_map(&st, out);
     out->valid = true;
     return 0;
 }

@@ -2,7 +2,7 @@ TARGET       := ../../build/malix-vm
 SRC          := main.swift
 ENTITLEMENTS := entitlements.plist
 SWIFTC       := xcrun swiftc
-SWIFT_FLAGS  := -O -framework Virtualization -framework Foundation
+SWIFT_FLAGS  := -O -framework Virtualization -framework Foundation -framework AppKit
 
 .PHONY: all clean
 

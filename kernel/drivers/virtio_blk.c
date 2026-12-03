@@ -137,10 +137,7 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
         }
     }
 
-    uint32_t isr = virtio_read32(blk_dev, VIRTIO_MMIO_INTERRUPT_STATUS);
-    if (isr != 0) {
-        virtio_write32(blk_dev, VIRTIO_MMIO_INTERRUPT_ACK, isr);
-    }
+    (void)virtio_ack_irq(blk_dev);
 
     virtq_free_chain(&blk_vq, (uint16_t)d0);
 
