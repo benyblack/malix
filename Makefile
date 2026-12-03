@@ -276,8 +276,11 @@ test-busybox: $(KERNEL_ELF)
 test-dyn: $(KERNEL_ELF)
 	python3 scripts/test_dyn.py $(KERNEL_ELF)
 
+# The threading stages only reveal their races with real parallelism: the
+# suite runs on one vCPU and again on four.
 test-python: $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF)
+	python3 scripts/test_python.py $(KERNEL_ELF) --smp4
 
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
