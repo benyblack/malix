@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "net.h"
 #include "pagecache.h"
+#include "poll.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "timer.h"
@@ -1144,10 +1145,15 @@ void fs_close(struct file *f) {
     struct pipe   *pipe       = f->pipe;
     bool           pipe_write = f->pipe_write;
     struct socket *sock       = f->sock;
+    void          *epoll_obj  = f->epoll;
     struct inode  *inode      = f->inode;
     uint32_t       acc        = f->flags & O_ACCMODE;
     memset(f, 0, sizeof(*f));
     spin_unlock(&fs_lock);
+
+    if (type == FT_EPOLL && epoll_obj) {
+        kfree(epoll_obj);
+    }
 
     if (type == FT_FILE && inode && inode->mount) {
         /* Close of a persistent file: write back dirty page-cache pages
@@ -1180,6 +1186,20 @@ void fs_close(struct file *f) {
     if (inode) {
         fs_inode_put(inode);
     }
+}
+
+struct file *fs_file_alloc_epoll(void *epoll_obj) {
+    spin_lock(&fs_lock);
+    struct file *f = alloc_file();
+    if (!f) {
+        spin_unlock(&fs_lock);
+        return NULL;
+    }
+    f->type  = FT_EPOLL;
+    f->flags = O_RDWR;
+    f->epoll = epoll_obj;
+    spin_unlock(&fs_lock);
+    return f;
 }
 
 struct file *fs_file_from_socket(struct socket *sock) {
@@ -1226,6 +1246,7 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock)
         p->rpos++;
     }
     proc_wakeup(p);
+    poll_wake(); /* write space freed */
     spin_unlock(&pipe_lock);
     return (ssize_t)n;
 }
@@ -1256,6 +1277,7 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool no
         p->wpos++;
     }
     proc_wakeup(p);
+    poll_wake(); /* data arrived for readers */
     spin_unlock(&pipe_lock);
     return (ssize_t)n;
 }
@@ -1288,6 +1310,9 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         return pipe_read(f->pipe, buf, count, (f->flags & O_NONBLOCK) != 0);
     }
     if (f->type == FT_SOCK) {
+        if (f->flags & O_NONBLOCK) {
+            return sock_recv_nb(f->sock, buf, count);
+        }
         return sock_recv(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
@@ -1324,6 +1349,9 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         return pipe_write(f->pipe, buf, count, (f->flags & O_NONBLOCK) != 0);
     }
     if (f->type == FT_SOCK) {
+        if (f->flags & O_NONBLOCK) {
+            return sock_send_nb(f->sock, buf, count);
+        }
         return sock_send(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
@@ -1666,4 +1694,12 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
 
 uint64_t inode_mtime_s(struct inode *in) {
     return in ? in->mtime_s : 0;
+}
+
+/* tty readiness hook (replaced by kernel/tty.c when ttys land) */
+uint32_t fs_tty_poll_events(struct file *f) {
+    if (f->type == FT_DEV && f->inode && uart_rx_available() > 0) {
+        return 0x0001U | 0x0040U; /* POLLIN | POLLRDNORM */
+    }
+    return 0x0004U | 0x0100U; /* POLLOUT | POLLWRNORM */
 }

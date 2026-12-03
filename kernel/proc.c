@@ -908,7 +908,10 @@ void proc_sleep_unlock(void *chan, struct spinlock *lk) {
     if (lk != &proc_lock) {
         spin_lock(&proc_lock);
         if (lk) {
-            spin_unlock(lk);
+            /* lk may be held under either IRQ discipline (spin_lock or
+             * spin_lock_irqsave); release it raw so the push_off/pop_off
+             * accounting stays balanced and IRQ state is untouched. */
+            spin_unlock_raw(lk);
         }
     }
 
@@ -920,7 +923,7 @@ void proc_sleep_unlock(void *chan, struct spinlock *lk) {
     if (lk != &proc_lock) {
         spin_unlock(&proc_lock);
         if (lk) {
-            spin_lock(lk);
+            spin_lock_raw(lk);
         }
     }
 }
@@ -942,7 +945,7 @@ void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
         spin_lock(&proc_lock);
         /* A signal actionable now must not be lost inside the sleep */
         if (lk) {
-            spin_unlock(lk);
+            spin_unlock_raw(lk);
         }
     }
 
@@ -958,9 +961,30 @@ void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
     if (lk != &proc_lock) {
         spin_unlock(&proc_lock);
         if (lk) {
-            spin_lock(lk);
+            spin_lock_raw(lk);
         }
     }
+}
+
+void proc_lock_take(void) {
+    spin_lock(&proc_lock);
+}
+
+void proc_lock_give(void) {
+    spin_unlock(&proc_lock);
+}
+
+void proc_sleep_registered(void *chan, uint64_t deadline_tick) {
+    struct proc *p = proc_current();
+    p->sleep_chan = chan;
+    if (deadline_tick > 0) {
+        p->wake_tick = deadline_tick;
+    }
+    p->state = PSTATE_SLEEPING;
+    swtch(&p->ctx, &smp_cpu()->sched_ctx);
+    /* Resumed: proc_lock handed to us per the scheduler convention */
+    p->sleep_chan = NULL;
+    p->wake_tick = 0;
 }
 
 void proc_sleep_ticks(uint64_t ticks) {

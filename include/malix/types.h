@@ -131,6 +131,7 @@ typedef void (*sighandler_t)(int);
 #define EPROTONOSUPPORT 93
 #define ESOCKTNOSUPPORT 94
 #define EPFNOSUPPORT 96
+#define EOPNOTSUPP 95
 
 /* msync flags */
 #define MS_SYNC      0x04

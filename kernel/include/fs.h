@@ -73,13 +73,14 @@ struct pipe {
 
 struct file {
     uint32_t       refcnt;
-    uint32_t       type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV, FT_PIPE, FT_SOCK */
+    uint32_t       type;       /* FT_* (see types.h) */
     uint32_t       flags;
     uint32_t       offset;
     struct inode  *inode;
     struct pipe   *pipe;
     bool           pipe_write;
     struct socket *sock;
+    void          *epoll;      /* FT_EPOLL: kernel epoll interest list */
 };
 
 void          fs_init(const void *initrd_start, size_t initrd_size);
@@ -114,6 +115,8 @@ int           fs_truncate_inode(struct inode *in, uint32_t size);
 uint64_t      inode_mtime_s(struct inode *in);
 int           fs_pipe_create(struct file **rf_out, struct file **wf_out);
 struct file  *fs_file_from_socket(struct socket *sock);
+/* FT_EPOLL file owning a kernel epoll interest-list object (freed at close) */
+struct file  *fs_file_alloc_epoll(void *epoll_obj);
 ssize_t       fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len);
 
 #endif /* MALIX_FS_H */

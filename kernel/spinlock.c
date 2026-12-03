@@ -84,3 +84,13 @@ void spin_unlock(struct spinlock *lk) {
     spin_release_raw(&lk->locked);
     pop_off();
 }
+
+void spin_lock_raw(struct spinlock *lk) {
+    spin_acquire_raw(&lk->locked);
+    lk->owner_cpu = (int)smp_cpu_id();
+}
+
+void spin_unlock_raw(struct spinlock *lk) {
+    lk->owner_cpu = -1;
+    spin_release_raw(&lk->locked);
+}

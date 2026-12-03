@@ -746,7 +746,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         uint32_t pip = 0;
         uint16_t pport = 0;
         int err = 0;
-        struct socket *cs = sock_accept(proc_get_file(p, fd)->sock, &pip, &pport, &err);
+        struct socket *cs = sock_accept(proc_get_file(p, fd)->sock, &pip, &pport, &err, (proc_get_file(p, fd)->flags & O_NONBLOCK) != 0);
         if (!cs) {
             ret = err < 0 ? err : -EIO;
             break;

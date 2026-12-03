@@ -190,25 +190,42 @@ static int64_t futex_do_wait(struct proc *p, uint64_t uaddr, uint32_t val,
         spin_unlock_irqrestore(&futex_lk, daif);
         return -EAGAIN;
     }
-    /* Enqueue, then sleep with futex_lk released under proc_lock */
+    /* Enqueue under the futex lock */
     uint32_t b = futex_hash_of(key);
     p->futex_key = key;
     p->futex_bits = bits;
     p->futex_on_list = true;
     p->futex_next = futex_hash[b];
     futex_hash[b] = p;
-    proc_sleep_timeout((void *)(uintptr_t)key, &futex_lk, deadline_ticks);
-    /* Resumed: futex_lk re-acquired (proc_sleep_timeout re-locks it) */
+    spin_unlock_irqrestore(&futex_lk, daif);
+
+    /* Register as sleeping under proc_lock (taken with IRQs enabled: the
+     * swtch handoff needs intena).  A FUTEX_WAKE that raced ahead of our
+     * registration already removed us from the list (futex_lk) and its
+     * proc_wake_one blocked on proc_lock until we got here, so checking
+     * on_list under proc_lock closes the race. */
+    proc_lock_take();
+    if (!p->futex_on_list) {
+        proc_lock_give();
+        return 0; /* woken before we slept */
+    }
+    uint64_t deadline_abs = 0;
+    if (deadline_ticks > 0) {
+        deadline_abs = timer_ticks() + deadline_ticks;
+    }
+    proc_sleep_registered((void *)(uintptr_t)key, deadline_abs);
+    proc_lock_give();
+
     if (p->futex_on_list) {
         /* Not woken by a futex op: timeout or signal */
+        uint64_t d2 = spin_lock_irqsave(&futex_lk);
         futex_unlink_locked(p);
-        spin_unlock_irqrestore(&futex_lk, daif);
+        spin_unlock_irqrestore(&futex_lk, d2);
         if (deadline_ticks > 0 && timer_ticks() - start >= deadline_ticks) {
             return -ETIMEDOUT;
         }
         return -EINTR;
     }
-    spin_unlock_irqrestore(&futex_lk, daif);
     return 0;
 }
 

@@ -12,6 +12,7 @@
 #include "pagecache.h"
 #include "proc.h"
 #include "futex.h"
+#include "poll.h"
 #include "procfs.h"
 #include "smp.h"
 #include "timer.h"
@@ -119,6 +120,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
 
     proc_init();
     futex_init();
+    poll_init();
     procfs_init();
     virtio_probe_all();
     virtio_blk_init();

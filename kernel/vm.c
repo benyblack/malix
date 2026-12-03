@@ -1207,6 +1207,13 @@ void vm_mm_release(struct mm *m) {
                 }
             }
             if (v->file) {
+                /* Evict the clean cache-only pages of this mapping now so
+                 * teardown does not wait for the periodic flush (MemFree
+                 * returns to its pre-exec value promptly) */
+                if (v->file->mount) {
+                    struct pc_key key = { v->file->mount, v->file->ino };
+                    pagecache_evict_clean(key);
+                }
                 fs_inode_put(v->file);
                 v->file = NULL;
             }

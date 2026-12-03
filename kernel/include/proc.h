@@ -227,6 +227,14 @@ void         proc_tick(void);
  * calling proc_wakeup, so the wakeup can never land between the condition
  * check and the sleep itself. */
 void         proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks);
+/* proc_lock discipline for sleep paths that must re-check state under the
+ * scheduler lock: take/give MUST run with interrupts enabled (the swtch
+ * handoff relies on intena to restore them). */
+void         proc_lock_take(void);
+void         proc_lock_give(void);
+/* Sleep on chan with the scheduler lock held (proc_lock_take); absolute
+ * deadline tick or 0 = forever.  Returns with proc_lock still held. */
+void         proc_sleep_registered(void *chan, uint64_t deadline_tick);
 /* Wake one specific sleeper (futex); proc_lock must be held */
 void         proc_wake_one_locked(struct proc *w);
 /* Keep the per-CPU TTBR0 cache in sync after this proc's page table changed

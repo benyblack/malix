@@ -3,6 +3,8 @@
 #include "board.h"
 #include "gic.h"
 #include "kstring.h"
+#include "poll.h"
+#include "kprintf.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "virtio_console.h"
@@ -197,6 +199,7 @@ static bool uart_drain_hw_locked(bool *ctrlc_out, bool *ctrlz_out) {
 
     if (ctx.got) {
         proc_wakeup(&uart_rx_chan);
+        poll_wake(); /* console input readiness for poll/select/epoll */
     }
     return ctx.got;
 }

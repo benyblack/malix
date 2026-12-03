@@ -5,6 +5,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "pci.h"
+#include "poll.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "timer.h"
@@ -143,12 +144,16 @@ enum tcp_state {
 
 struct socket {
     bool           used;
-    int            type; /* SOCK_STREAM or SOCK_DGRAM */
+    int            type; /* SOCK_STREAM, SOCK_DGRAM or SOCK_UNIX */
     enum tcp_state state;
     uint32_t       local_ip;
     uint16_t       local_port;
     uint32_t       remote_ip;
     uint16_t       remote_port;
+
+    /* AF_UNIX socketpair: bidirectional byte channel to the peer */
+    struct socket *unix_peer;
+    bool           peer_dead; /* peer closed its end */
 
     uint32_t       snd_nxt;
     uint32_t       rcv_nxt;
@@ -391,6 +396,15 @@ static int tcp_send_seg(uint32_t dst_ip, uint16_t sport, uint16_t dport,
     return send_ipv4(dst_ip, IP_PROTO_TCP, seg, total);
 }
 
+#define SOCK_UNIX 3
+
+static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
+                                  bool nonblock);
+static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
+                                  bool nonblock);
+
+#define SOCK_UNIX 3
+
 static struct socket *alloc_sock(int type) {
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (!sockets[i].used) {
@@ -418,6 +432,7 @@ static void sock_rx_push(struct socket *s, const uint8_t *data, size_t len) {
         s->rx_wpos++;
     }
     proc_wakeup(s);
+    sock_notify_poll();
 }
 
 static void handle_arp(const uint8_t *pkt, size_t len) {
@@ -560,6 +575,7 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
         listener->accept_q[listener->accept_tail % ACCEPT_Q_CAP] = child;
         listener->accept_tail++;
         proc_wakeup(listener);
+        poll_wake();
         return;
     }
 
@@ -575,6 +591,7 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
         match->peer_closed = true;
         match->state = TCP_CLOSED;
         proc_wakeup(match);
+        poll_wake();
         return;
     }
 
@@ -584,6 +601,7 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
             match->state = TCP_ESTABLISHED;
             tcp_send_seg(src_ip, dport, sport, match->snd_nxt, match->rcv_nxt, TCP_ACK, NULL, 0);
             proc_wakeup(match);
+            poll_wake();
         }
         return;
     }
@@ -609,6 +627,7 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
             }
             need_ack = true;
             proc_wakeup(match);
+            poll_wake();
         }
         if (need_ack) {
             tcp_send_seg(src_ip, dport, sport, match->snd_nxt, match->rcv_nxt, TCP_ACK, NULL, 0);
@@ -966,7 +985,11 @@ bool net_has_link(void) {
 
 struct socket *sock_create(int domain, int type, int proto) {
     (void)proto;
-    if (domain != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM)) {
+    bool unix_dom = (domain < 0); /* AF_UNIX: socketpair-style objects */
+    if (!unix_dom && domain != AF_INET) {
+        return NULL;
+    }
+    if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         return NULL;
     }
     uint64_t daif = spin_lock_irqsave(&net_lock);
@@ -998,11 +1021,20 @@ void sock_close(struct socket *s) {
         rcv_nxt = s->rcv_nxt;
         s->snd_nxt += 1U;
     }
+    struct socket *peer = (s->type == SOCK_UNIX) ? s->unix_peer : NULL;
+    if (peer) {
+        peer->peer_dead = true;
+        s->unix_peer = NULL;
+    }
     uint8_t *rx_buf = s->rx_buf;
     s->rx_buf = NULL;
     s->used = false;
     s->state = TCP_CLOSED;
     spin_unlock_irqrestore(&net_lock, daif);
+    if (peer) {
+        proc_wakeup(peer);
+        poll_wake();
+    }
 
     if (send_fin) {
         tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
@@ -1010,6 +1042,86 @@ void sock_close(struct socket *s) {
     if (rx_buf) {
         kfree(rx_buf);
     }
+}
+
+/* AF_UNIX SOCK_STREAM socketpair: both ends share a bidirectional pipe
+ * implemented with each end's rx buffer (send pushes into the peer). */
+int sock_pair_create(struct socket **a_out, struct socket **b_out) {
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    struct socket *a = alloc_sock(SOCK_UNIX);
+    struct socket *b = alloc_sock(SOCK_UNIX);
+    if (!a || !b) {
+        if (a) {
+            a->used = false;
+            kfree(a->rx_buf);
+        }
+        if (b) {
+            b->used = false;
+            kfree(b->rx_buf);
+        }
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -ENOMEM;
+    }
+    a->unix_peer = b;
+    b->unix_peer = a;
+    a->type = SOCK_UNIX;
+    b->type = SOCK_UNIX;
+    a->state = TCP_ESTABLISHED;
+    b->state = TCP_ESTABLISHED;
+    spin_unlock_irqrestore(&net_lock, daif);
+    *a_out = a;
+    *b_out = b;
+    return 0;
+}
+
+void sock_notify_poll(void) {
+    poll_wake();
+}
+
+/* Readiness for poll/epoll/select */
+uint32_t sock_poll_events(struct socket *s) {
+    if (!s || !s->used) {
+        return POLLHUP | POLLERR;
+    }
+    uint32_t ev = 0;
+    if (s->type == SOCK_UNIX) {
+        if (s->rx_rpos != s->rx_wpos) {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        if (!s->unix_peer || s->unix_peer->peer_dead) {
+            /* peer closed: readable EOF; writes fail */
+            ev |= POLLIN | POLLRDHUP | POLLERR;
+            if (s->rx_rpos == s->rx_wpos) {
+                ev |= POLLHUP;
+            }
+        } else if (s->unix_peer->rx_wpos - s->unix_peer->rx_rpos < SOCK_RX_CAP) {
+            ev |= POLLOUT | POLLWRNORM;
+        }
+        return ev;
+    }
+    if (s->state == TCP_LISTEN) {
+        if (s->accept_tail != s->accept_head) {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        return ev;
+    }
+    if (s->rx_rpos != s->rx_wpos) {
+        ev |= POLLIN | POLLRDNORM;
+    }
+    if (s->peer_closed || s->state == TCP_CLOSED) {
+        ev |= POLLIN | POLLRDHUP;
+        if (s->state == TCP_CLOSED) {
+            ev |= POLLHUP | POLLERR;
+        }
+        return ev;
+    }
+    if (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) {
+        ev |= POLLOUT | POLLWRNORM;
+    }
+    if (s->reset) {
+        ev |= POLLERR;
+    }
+    return ev;
 }
 
 int sock_bind(struct socket *s, uint32_t ip, uint16_t port) {
@@ -1051,7 +1163,8 @@ int sock_listen(struct socket *s, int backlog) {
     return 0;
 }
 
-struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_port, int *err_out) {
+struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_port,
+                           int *err_out, bool nonblock) {
     if (!s) {
         if (err_out) *err_out = -EINVAL;
         return NULL;
@@ -1073,6 +1186,11 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
             return child;
         }
         struct proc *p = proc_current();
+        if (nonblock) {
+            spin_unlock(&net_lock);
+            if (err_out) *err_out = -EAGAIN;
+            return NULL;
+        }
         if (p && sig_actionable_mask(p) != 0) {
             spin_unlock(&net_lock);
             if (err_out) *err_out = -EINTR;
@@ -1081,6 +1199,28 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
         proc_sleep_unlock(s, &net_lock);
         spin_unlock(&net_lock);
     }
+}
+
+int sock_get_type(struct socket *s) {
+    return s ? s->type : 0;
+}
+
+uint16_t sock_get_local_port(struct socket *s) {
+    return s ? s->local_port : 0;
+}
+
+/* shutdown(how): 0/1/2 -> drop the peer side; further reads see EOF */
+int sock_shutdown(struct socket *s, int how) {
+    if (!s || !s->used) {
+        return -EINVAL;
+    }
+    (void)how;
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    s->peer_closed = true;
+    spin_unlock_irqrestore(&net_lock, daif);
+    proc_wakeup(s);
+    poll_wake();
+    return 0;
 }
 
 int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
@@ -1133,9 +1273,42 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
     return 0;
 }
 
+ssize_t sock_send_nb(struct socket *s, const void *buf, size_t len) {
+    return sock_send_internal(s, buf, len, true);
+}
+
 ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
+    return sock_send_internal(s, buf, len, false);
+}
+
+static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
+                                  bool nonblock) {
+    (void)nonblock; /* unix sends always fit or fail; TCP fire-and-forget */
     if (!s || !s->used) {
         return -EBADF;
+    }
+    if (s->type == SOCK_UNIX) {
+        if (!s->unix_peer || s->unix_peer->peer_dead) {
+            return -EPIPE;
+        }
+        struct socket *peer = s->unix_peer;
+        uint64_t daif = spin_lock_irqsave(&net_lock);
+        if (!peer->used) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EPIPE;
+        }
+        size_t space = SOCK_RX_CAP - (peer->rx_wpos - peer->rx_rpos);
+        size_t n = len < space ? len : space;
+        for (size_t i = 0; i < n; i++) {
+            peer->rx_buf[peer->rx_wpos % SOCK_RX_CAP] = ((const uint8_t *)buf)[i];
+            peer->rx_wpos++;
+        }
+        spin_unlock_irqrestore(&net_lock, daif);
+        if (n > 0) {
+            proc_wakeup(peer);
+            poll_wake();
+        }
+        return (ssize_t)n;
     }
     if (s->type == SOCK_DGRAM) {
         if (len > 1400U) len = 1400U;
@@ -1170,7 +1343,16 @@ ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
     return (ssize_t)sent;
 }
 
+ssize_t sock_recv_nb(struct socket *s, void *buf, size_t len) {
+    return sock_recv_internal(s, buf, len, true);
+}
+
 ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
+    return sock_recv_internal(s, buf, len, false);
+}
+
+static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
+                                  bool nonblock) {
     if (!s) {
         return -EBADF;
     }
@@ -1179,10 +1361,12 @@ ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
     }
 
     for (;;) {
-        virtio_net_poll();
-        spin_lock(&net_lock);
+        if (s->type != SOCK_UNIX) {
+            virtio_net_poll();
+        }
+        uint64_t daif = spin_lock_irqsave(&net_lock);
         if (!s->used) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             return -EBADF;
         }
         if (s->rx_rpos != s->rx_wpos) {
@@ -1192,19 +1376,27 @@ ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
                 out[n++] = s->rx_buf[s->rx_rpos % SOCK_RX_CAP];
                 s->rx_rpos++;
             }
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
+            poll_wake(); /* space freed on our rx ring */
             return (ssize_t)n;
         }
-        if (s->peer_closed || s->state == TCP_CLOSED) {
-            spin_unlock(&net_lock);
+        bool eof = (s->type == SOCK_UNIX)
+                       ? (!s->unix_peer || s->unix_peer->peer_dead)
+                       : (s->peer_closed || s->state == TCP_CLOSED);
+        if (eof) {
+            spin_unlock_irqrestore(&net_lock, daif);
             return 0; /* EOF */
         }
         struct proc *p = proc_current();
+        if (nonblock) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EAGAIN;
+        }
         if (p && sig_actionable_mask(p) != 0) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             return -EINTR;
         }
         proc_sleep_unlock(s, &net_lock);
-        spin_unlock(&net_lock);
+        spin_unlock_irqrestore(&net_lock, daif);
     }
 }
