@@ -1,0 +1,407 @@
+#include "pagecache.h"
+#include "arch.h"
+#include "fs.h"
+#include "kmalloc.h"
+#include "kprintf.h"
+#include "kstring.h"
+#include "mm.h"
+#include "spinlock.h"
+#include "timer.h"
+
+#define PC_HASH_BUCKETS 256
+#define PC_HASH(key, pgidx) \
+    (((uint32_t)(uintptr_t)((key).mount) * 31U + (key).ino * 2654435761U + \
+      (pgidx) * 2246822519U) & (PC_HASH_BUCKETS - 1U))
+
+/* One cached page of file data.  refcnt counts cache(1) + user page-table
+ * mappings; the cache reference is only released by invalidate/evict. */
+struct pc_page {
+    struct pc_page *hash_next;
+    struct pc_page *all_next;   /* list of every cached page */
+    struct pc_key   key;
+    uint32_t        pgidx;
+    void           *page;       /* kernel VA of the 4 KiB page */
+    bool            dirty;
+    bool            dead;       /* invalidated while still mapped by a process */
+    uint32_t        refcnt;     /* >= 1 while in the cache */
+};
+
+/* Registered per-mount flush/fill callbacks (persistent filesystems) */
+struct pc_backing {
+    struct vfs_mount *mnt;
+    pc_flush_fn       flush;
+    pc_fill_fn        fill;
+};
+
+static struct spinlock   pc_lock = SPINLOCK_INIT;
+static struct pc_page   *pc_hash[PC_HASH_BUCKETS];
+static struct pc_page   *pc_all;
+static uint64_t          pc_pages;         /* count of cached pages */
+static struct pc_backing pc_backings[4];
+static struct pc_page  **pc_owner;         /* frame index -> owning pc_page */
+static size_t            pc_owner_frames;
+static uint64_t          pc_last_flush_ms;
+
+void pagecache_init(void) {
+    spin_init(&pc_lock);
+    memset(pc_hash, 0, sizeof(pc_hash));
+    pc_all = NULL;
+    pc_pages = 0;
+    pc_last_flush_ms = timer_uptime_ms();
+    pc_owner_frames = (size_t)mm_total_pages();
+    pc_owner = (struct pc_page **)kzalloc(pc_owner_frames * sizeof(struct pc_page *));
+    if (!pc_owner) {
+        kpanic("pagecache_init: cannot allocate owner table");
+    }
+}
+
+/* Exact frame index within the managed RAM pool (same math as mm.c) */
+static size_t frame_idx_of(uint64_t pa) {
+    return (size_t)((pa - mm_ram_base_pa()) >> PAGE_SHIFT);
+}
+
+void pagecache_set_flush(struct vfs_mount *mnt, pc_flush_fn flush) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    for (size_t i = 0; i < sizeof(pc_backings) / sizeof(pc_backings[0]); i++) {
+        if (!pc_backings[i].mnt || pc_backings[i].mnt == mnt) {
+            pc_backings[i].mnt   = mnt;
+            pc_backings[i].flush = flush;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+void pagecache_set_fill(struct vfs_mount *mnt, pc_fill_fn fill) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    for (size_t i = 0; i < sizeof(pc_backings) / sizeof(pc_backings[0]); i++) {
+        if (!pc_backings[i].mnt || pc_backings[i].mnt == mnt) {
+            pc_backings[i].mnt  = mnt;
+            pc_backings[i].fill = fill;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+static struct pc_backing *backing_of_locked(struct vfs_mount *mnt) {
+    if (!mnt) {
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof(pc_backings) / sizeof(pc_backings[0]); i++) {
+        if (pc_backings[i].mnt == mnt) {
+            return &pc_backings[i];
+        }
+    }
+    return NULL;
+}
+
+static struct pc_page *find_locked(struct pc_key key, uint32_t pgidx) {
+    struct pc_page *p = pc_hash[PC_HASH(key, pgidx)];
+    while (p) {
+        if (p->pgidx == pgidx && p->key.mount == key.mount && p->key.ino == key.ino) {
+            return p;
+        }
+        p = p->hash_next;
+    }
+    return NULL;
+}
+
+static void insert_locked(struct pc_page *p) {
+    uint32_t b = PC_HASH(p->key, p->pgidx);
+    p->hash_next = pc_hash[b];
+    pc_hash[b] = p;
+    p->all_next = pc_all;
+    pc_all = p;
+    pc_pages++;
+    pc_owner[frame_idx_of(VIRT_TO_PHYS((uintptr_t)p->page))] = p;
+}
+
+static void remove_locked(struct pc_page *p) {
+    uint32_t b = PC_HASH(p->key, p->pgidx);
+    struct pc_page **pp = &pc_hash[b];
+    while (*pp && *pp != p) {
+        pp = &(*pp)->hash_next;
+    }
+    if (*pp) {
+        *pp = p->hash_next;
+    }
+    pp = &pc_all;
+    while (*pp && *pp != p) {
+        pp = &(*pp)->all_next;
+    }
+    if (*pp) {
+        *pp = p->all_next;
+    }
+    pc_pages--;
+    pc_owner[frame_idx_of(VIRT_TO_PHYS((uintptr_t)p->page))] = NULL;
+    pfree(p->page);
+    kfree(p);
+}
+
+static int fill_locked(struct pc_page *p) {
+    struct pc_backing *bk = backing_of_locked(p->key.mount);
+    if (!bk || !bk->fill) {
+        memset(p->page, 0, PAGE_SIZE); /* ramfs: absent page == zeros */
+        return 0;
+    }
+    /* Device I/O with pc_lock held: a fill is short (one virtio-blk poll) and
+     * keeping the lock prevents two CPUs from racing to fill the same page. */
+    return bk->fill(p->key.mount, p->key.ino, p->pgidx, p->page);
+}
+
+void *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = find_locked(key, pgidx);
+    if (p) {
+        p->refcnt++;
+        spin_unlock_irqrestore(&pc_lock, daif);
+        return p->page;
+    }
+    if (!create) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        return NULL;
+    }
+    void *page = palloc_zero();
+    if (!page) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        return NULL;
+    }
+    p = (struct pc_page *)kzalloc(sizeof(*p));
+    if (!p) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        pfree(page);
+        return NULL;
+    }
+    p->key    = key;
+    p->pgidx  = pgidx;
+    p->page   = page;
+    p->refcnt = 1;
+    if (fill_locked(p) < 0) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        pfree(page);
+        kfree(p);
+        return NULL;
+    }
+    insert_locked(p);
+    p->refcnt++; /* caller reference */
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return p->page;
+}
+
+static struct pc_page *lookup_by_va_locked(void *page_va) {
+    size_t idx = frame_idx_of(VIRT_TO_PHYS((uintptr_t)page_va & PAGE_MASK));
+    struct pc_page *p = pc_owner[idx];
+    if (p && (uintptr_t)p->page != ((uintptr_t)page_va & PAGE_MASK)) {
+        p = NULL;
+    }
+    return p;
+}
+
+void pagecache_put_page(void *page_va) {
+    if (!page_va) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = lookup_by_va_locked(page_va);
+    if (!p) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        kpanic("pagecache_put_page: unknown page 0x%lx", (uintptr_t)page_va);
+    }
+    if (p->refcnt <= 1) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        kpanic("pagecache_put_page: ref underflow pgidx %lu", (uint64_t)p->pgidx);
+    }
+    p->refcnt--;
+    /* Invalidate raced with a live mapping: last mapper frees the entry */
+    if (p->dead && p->refcnt == 1) {
+        remove_locked(p);
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+void pagecache_ref_pa(uint64_t pa) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    size_t idx = frame_idx_of(pa & PAGE_MASK);
+    struct pc_page *p = pc_owner[idx];
+    if (p && (uint64_t)VIRT_TO_PHYS((uintptr_t)p->page) == (pa & PAGE_MASK) &&
+        p->refcnt < UINT32_MAX - 1U) {
+        p->refcnt++;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+void pagecache_mark_dirty(void *page_va) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = lookup_by_va_locked(page_va);
+    if (p && p->key.mount != NULL) { /* ramfs pages are their own backing store */
+        p->dirty = true;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+bool pagecache_owns_pa(uint64_t pa) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    size_t idx = frame_idx_of(pa & PAGE_MASK);
+    struct pc_page *p = pc_owner[idx];
+    bool owns = p && (uint64_t)VIRT_TO_PHYS((uintptr_t)p->page) == (pa & PAGE_MASK);
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return owns;
+}
+
+/* Write back a page whose reference the caller already holds.  Never frees. */
+static int flush_refed(struct pc_page *p) {
+    struct pc_backing *bk;
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    bk = backing_of_locked(p->key.mount);
+    if (!bk || !bk->flush || !p->dirty) {
+        p->refcnt--;
+        spin_unlock_irqrestore(&pc_lock, daif);
+        return 0;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+
+    int rc = bk->flush(p->key.mount, p->key.ino, p->pgidx, p->page);
+
+    daif = spin_lock_irqsave(&pc_lock);
+    if (rc == 0) {
+        p->dirty = false;
+    }
+    p->refcnt--;
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return rc;
+}
+
+/* Repeat-select-first-dirty walker: each iteration takes a reference to one
+ * dirty matching page under the lock, then flushes it with the lock released
+ * (device I/O must not run under pc_lock).  Flush clears dirty, so this
+ * terminates; a failed flush breaks the loop to avoid spinning forever. */
+static int flush_walk(struct pc_key key, uint32_t first, uint32_t last, bool all_keys) {
+    int err = 0;
+    for (;;) {
+        uint64_t daif = spin_lock_irqsave(&pc_lock);
+        struct pc_page *victim = NULL;
+        for (struct pc_page *p = pc_all; p; p = p->all_next) {
+            bool key_ok = all_keys ||
+                          (p->key.mount == key.mount && p->key.ino == key.ino);
+            if (key_ok && p->dirty && !p->dead &&
+                p->pgidx >= first && p->pgidx <= last &&
+                p->refcnt < UINT32_MAX - 1U) {
+                victim = p;
+                p->refcnt++;
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&pc_lock, daif);
+        if (!victim) {
+            return err;
+        }
+        int rc = flush_refed(victim);
+        if (rc < 0) {
+            err = rc;
+            return err;
+        }
+    }
+}
+
+int pagecache_sync_page(void *page_va) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = lookup_by_va_locked(page_va);
+    if (!p) {
+        spin_unlock_irqrestore(&pc_lock, daif);
+        return -EINVAL;
+    }
+    bool dirty = p->dirty && !p->dead && p->key.mount != NULL;
+    if (dirty && p->refcnt < UINT32_MAX - 1U) {
+        p->refcnt++;
+    } else {
+        dirty = false;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+    if (!dirty) {
+        return 0;
+    }
+    return flush_refed(p);
+}
+
+int pagecache_sync_key(struct pc_key key) {
+    return flush_walk(key, 0, UINT32_MAX, false);
+}
+
+int pagecache_sync_range(struct pc_key key, uint32_t first, uint32_t last) {
+    return flush_walk(key, first, last, false);
+}
+
+int pagecache_flush_all(void) {
+    int err = flush_walk((struct pc_key){0}, 0, UINT32_MAX, true);
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    pc_last_flush_ms = timer_uptime_ms();
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return err;
+}
+
+void pagecache_invalidate(struct pc_key key) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = pc_all;
+    while (p) {
+        struct pc_page *next = p->all_next;
+        if (p->key.mount == key.mount && p->key.ino == key.ino) {
+            if (p->refcnt == 1) {
+                remove_locked(p);
+            } else {
+                /* Still mapped by some process: mark dead.  Dirty data is
+                 * discarded (truncate semantics); the final put_page frees. */
+                p->dead = true;
+                p->dirty = false;
+            }
+        }
+        p = next;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+void pagecache_evict_clean(struct pc_key key) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = pc_all;
+    while (p) {
+        struct pc_page *next = p->all_next;
+        if (p->key.mount == key.mount && p->key.ino == key.ino &&
+            !p->dirty && !p->dead && p->refcnt == 1 && p->key.mount != NULL) {
+            /* Persistent-fs pages only: ramfs pages are pinned (no backing). */
+            remove_locked(p);
+        }
+        p = next;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+/* Syscall-driven periodic flush: called from syscall dispatch so device I/O
+ * never runs in interrupt context.  Also drops clean cache-only pages of
+ * persistent files so MemFree accounting is stable between test checkpoints. */
+void pagecache_maybe_flush(void) {
+    uint64_t now = timer_uptime_ms();
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    bool due = (now - pc_last_flush_ms) >= 2000UL;
+    spin_unlock_irqrestore(&pc_lock, daif);
+    if (due) {
+        pagecache_flush_all();
+        daif = spin_lock_irqsave(&pc_lock);
+        struct pc_page *p = pc_all;
+        while (p) {
+            struct pc_page *next = p->all_next;
+            if (p->key.mount != NULL && !p->dirty && !p->dead && p->refcnt == 1) {
+                remove_locked(p);
+            }
+            p = next;
+        }
+        spin_unlock_irqrestore(&pc_lock, daif);
+        pc_last_flush_ms = timer_uptime_ms();
+    }
+}
+
+uint64_t pagecache_page_count(void) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    uint64_t n = pc_pages;
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return n;
+}

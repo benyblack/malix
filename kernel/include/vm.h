@@ -1,0 +1,69 @@
+#ifndef MALIX_VM_H
+#define MALIX_VM_H
+
+#include <malix/types.h>
+
+#define MAX_VMAS 32
+
+struct inode;
+
+/* VMA backing kinds */
+#define VMA_BACK_NONE 0U  /* unused slot */
+#define VMA_BACK_ZERO 1U  /* anonymous, lazily zero-filled (brk/mmap-anon/stack) */
+#define VMA_BACK_FILE 2U  /* file-backed via the unified page cache */
+
+/* VMA attribute flags */
+#define VMA_MAP_SHARED 0x01U  /* writes hit the shared page cache page */
+#define VMA_MAP_PRIVATE 0x02U /* writes break COW into a private anon page */
+#define VMA_STACK 0x04U       /* grows on demand; guard page below start */
+
+/* A VM area.  Areas are owned by their process and are only touched from that
+ * process's own thread (syscall or its page faults), so no extra lock beyond
+ * the scheduler's proc_lock handoff is required. */
+struct vma {
+    uint64_t start;    /* page aligned; 0/len==0 marks an unused slot */
+    uint64_t len;      /* bytes, page aligned */
+    uint32_t prot;     /* PROT_* */
+    uint32_t flags;    /* VMA_MAP_* | VMA_STACK */
+    uint32_t backing;  /* VMA_BACK_* */
+    uint64_t file_off; /* VMA_BACK_FILE: file offset of mapping start */
+    uint64_t file_len; /* VMA_BACK_FILE: bytes of file data covered (may end
+                        * mid-page; the tail reads as zeros, like ELF BSS) */
+    struct inode *file; /* held reference for VMA_BACK_FILE */
+};
+
+struct proc;
+
+void      vm_init(void);
+/* Find the VMA covering va (or NULL) */
+struct vma *vm_find_vma(struct proc *p, uint64_t va);
+
+/* Create an anonymous mapping (backing VMA_BACK_ZERO) or file mapping
+ * (VMA_BACK_FILE, inode ref transferred in).  Handles MAP_FIXED + hole scan.
+ * Returns VA or negative errno. */
+int64_t   vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
+                  uint32_t flags, int fd, uint64_t offset);
+int64_t   vm_munmap(struct proc *p, uint64_t addr, uint64_t length);
+/* Drop (sync+release for shared file pages) all pages in range, keeping VMAs */
+int64_t   vm_madvise_dontneed(struct proc *p, uint64_t addr, uint64_t length);
+int64_t   vm_msync(struct proc *p, uint64_t addr, uint64_t length);
+
+/* brk support: grow/shrink the anonymous heap VMA [brk_pg_start, new_pg) */
+int64_t   vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg);
+
+/* Page fault entry (EL0 data/instruction aborts + kernel copy_*_user).
+ * Returns 0 when the fault was handled, -1 when the process must die. */
+int       vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr);
+/* Make sure va is mapped for the current process (fault it in if inside a
+ * VMA).  Used by copy_*_user so signals/argv can land on a lazy stack. */
+int       vm_ensure_mapped(struct proc *p, uint64_t va, bool write);
+
+/* Release the whole address space (drop per-page refs; file pages go back to
+ * the page cache) and free page tables.  Also drops VMA inode references. */
+void      vm_destroy_mm(struct proc *p);
+
+/* Dup VMAs into a child (for fork); FILE vmas take their own inode refs.
+ * Returns 0 or negative errno (child must be torn down by caller). */
+int       vm_copy_vmas(struct proc *child, struct proc *parent);
+
+#endif /* MALIX_VM_H */

@@ -12,5 +12,6 @@ void     page_ref_inc(void *va);
 uint16_t page_ref_get(void *va);
 uint64_t mm_total_pages(void);
 uint64_t mm_free_pages(void);
+uintptr_t mm_ram_base_pa(void);
 
 #endif /* MALIX_MM_H */

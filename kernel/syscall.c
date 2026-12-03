@@ -6,17 +6,24 @@
 #include "mm.h"
 #include "mmu.h"
 #include "net.h"
+#include "pagecache.h"
 #include "proc.h"
 #include "psci.h"
 #include "smp.h"
 #include "timer.h"
+#include "vm.h"
 
 #include <malix/syscall.h>
 
 int copy_from_user(struct proc *p, void *kdst, uint64_t uva, size_t len) {
     uint8_t *d = (uint8_t *)kdst;
+    bool is_cur = (p == proc_current());
     size_t done = 0;
     while (done < len) {
+        if (is_cur) {
+            /* Fault the page in if it lives in a lazy VMA (e.g. the stack) */
+            vm_ensure_mapped(p, uva + done, false);
+        }
         uint64_t pa = mmu_lookup_pa(p->pagetable, uva + done);
         if (!pa) {
             return -EFAULT;
@@ -33,11 +40,21 @@ int copy_from_user(struct proc *p, void *kdst, uint64_t uva, size_t len) {
 
 int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
     const uint8_t *s = (const uint8_t *)ksrc;
+    bool is_cur = (p == proc_current());
     size_t done = 0;
     while (done < len) {
+        if (is_cur) {
+            /* Fault the page in (allocating / COW-breaking as needed) */
+            vm_ensure_mapped(p, uva + done, true);
+        }
         uint64_t pa = mmu_lookup_pa_write(p->pagetable, uva + done);
         if (!pa) {
-            return -EFAULT;
+            if (is_cur && vm_handle_fault(p, uva + done, true, false) == 0) {
+                pa = mmu_lookup_pa_write(p->pagetable, uva + done);
+            }
+            if (!pa) {
+                return -EFAULT;
+            }
         }
         size_t chunk = PAGE_SIZE - ((uva + done) & (PAGE_SIZE - 1UL));
         if (chunk > len - done) {
@@ -50,7 +67,11 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
 }
 
 int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t max_len) {
+    bool is_cur = (p == proc_current());
     for (size_t i = 0; i < max_len; i++) {
+        if (is_cur) {
+            vm_ensure_mapped(p, uva + i, false);
+        }
         uint64_t pa = mmu_lookup_pa(p->pagetable, uva + i);
         if (!pa) {
             return -EFAULT;
@@ -165,57 +186,8 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
     return total;
 }
 
-static bool vma_find_overlap(struct proc *p, uint64_t start, uint64_t len, uint64_t *end_out) {
-    uint64_t end = start + len;
-    for (int i = 0; i < MAX_VMAS; i++) {
-        if (p->vmas[i].len == 0) {
-            continue;
-        }
-        uint64_t vs = p->vmas[i].start;
-        uint64_t ve = vs + p->vmas[i].len;
-        if (start < ve && end > vs) {
-            if (end_out) {
-                *end_out = ve;
-            }
-            return true;
-        }
-    }
-    return false;
-}
-
-static void vma_remove_range(struct proc *p, uint64_t start, uint64_t len) {
-    uint64_t end = start + len;
-    for (int i = 0; i < MAX_VMAS; i++) {
-        if (p->vmas[i].len == 0) {
-            continue;
-        }
-        uint64_t vs = p->vmas[i].start;
-        uint64_t ve = vs + p->vmas[i].len;
-        if (end <= vs || start >= ve) {
-            continue;
-        }
-        if (start <= vs && end >= ve) {
-            p->vmas[i].len = 0;
-        } else if (start <= vs && end < ve) {
-            p->vmas[i].start = end;
-            p->vmas[i].len   = ve - end;
-        } else if (start > vs && end >= ve) {
-            p->vmas[i].len = start - vs;
-        } else {
-            /* Split middle: shrink left, allocate slot for right */
-            p->vmas[i].len = start - vs;
-            for (int j = 0; j < MAX_VMAS; j++) {
-                if (p->vmas[j].len == 0) {
-                    p->vmas[j].start = end;
-                    p->vmas[j].len   = ve - end;
-                    p->vmas[j].prot  = p->vmas[i].prot;
-                    break;
-                }
-            }
-        }
-    }
-}
-
+/* Lazy brk: only adjusts the brk cursor and the heap VMA; pages materialize
+ * on first fault. */
 int64_t sys_brk_impl(struct proc *p, uint64_t new_brk) {
     if (new_brk == 0) {
         return (int64_t)p->brk_end;
@@ -227,144 +199,23 @@ int64_t sys_brk_impl(struct proc *p, uint64_t new_brk) {
     uint64_t old_pg = ALIGN_UP(p->brk_end, PAGE_SIZE);
     uint64_t new_pg = ALIGN_UP(new_brk, PAGE_SIZE);
 
-    if (new_pg > old_pg) {
-        for (uint64_t va = old_pg; va < new_pg; va += PAGE_SIZE) {
-            void *pg = palloc_zero();
-            if (!pg) {
-                for (uint64_t u = old_pg; u < va; u += PAGE_SIZE) {
-                    mmu_unmap_user_page(p->pagetable, u);
-                }
-                return (int64_t)p->brk_end;
-            }
-            if (mmu_map_user_page(p->pagetable, va, VIRT_TO_PHYS(pg), MMU_USER_RW) < 0) {
-                pfree(pg);
-                for (uint64_t u = old_pg; u < va; u += PAGE_SIZE) {
-                    mmu_unmap_user_page(p->pagetable, u);
-                }
-                return (int64_t)p->brk_end;
-            }
-        }
-        tlb_flush_all();
-    } else if (new_pg < old_pg) {
-        for (uint64_t va = new_pg; va < old_pg; va += PAGE_SIZE) {
-            mmu_unmap_user_page(p->pagetable, va);
-        }
+    if (vm_brk_resize(p, old_pg, new_pg) < 0) {
+        return (int64_t)p->brk_end;
     }
 
     p->brk_end = new_brk;
     return (int64_t)p->brk_end;
 }
 
+/* mmap(addr, len, prot, flags[, fd, offset]) — anonymous and file-backed
+ * mappings are both lazily populated by the page-fault handler. */
 int64_t sys_mmap_impl(struct proc *p, uint64_t addr, uint64_t length,
-                      uint32_t prot, uint32_t flags) {
-    if (length == 0 || length > (USER_MMAP_LIMIT - USER_MMAP_BASE)) {
-        return -EINVAL;
-    }
-    uint64_t len = ALIGN_UP(length, PAGE_SIZE);
-    if (len == 0 || len > (USER_MMAP_LIMIT - USER_MMAP_BASE)) {
-        return -ENOMEM;
-    }
-
-    uint64_t va = 0;
-    if (addr != 0 && (flags & MAP_FIXED)) {
-        if ((addr & (PAGE_SIZE - 1UL)) != 0 ||
-            addr < USER_VA_MIN ||
-            addr + len < addr ||
-            addr + len > USER_STACK_GUARD) {
-            return -EINVAL;
-        }
-        va = addr;
-        for (uint64_t cur = va; cur < va + len; cur += PAGE_SIZE) {
-            mmu_unmap_user_page(p->pagetable, cur);
-        }
-        vma_remove_range(p, va, len);
-    } else {
-        if (p->mmap_next >= USER_MMAP_BASE &&
-            p->mmap_next + len >= p->mmap_next &&
-            p->mmap_next + len <= USER_MMAP_LIMIT &&
-            !vma_find_overlap(p, p->mmap_next, len, NULL)) {
-            va = p->mmap_next;
-        } else {
-            uint64_t cand = USER_MMAP_BASE;
-            while (cand + len >= cand && cand + len <= USER_MMAP_LIMIT) {
-                uint64_t next_end = 0;
-                if (!vma_find_overlap(p, cand, len, &next_end)) {
-                    va = cand;
-                    break;
-                }
-                cand = ALIGN_UP(next_end, PAGE_SIZE);
-            }
-        }
-        if (va == 0) {
-            return -ENOMEM;
-        }
-    }
-
-    int slot = -1;
-    for (int i = 0; i < MAX_VMAS; i++) {
-        if (p->vmas[i].len == 0) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        return -ENOMEM;
-    }
-
-    uint32_t mflags = (prot & PROT_WRITE) ? MMU_USER_RW : MMU_USER_RO;
-    if (prot & PROT_EXEC) {
-        mflags |= MMU_USER_X;
-    }
-
-    for (uint64_t cur = va; cur < va + len; cur += PAGE_SIZE) {
-        void *pg = palloc_zero();
-        if (!pg) {
-            for (uint64_t u = va; u < cur; u += PAGE_SIZE) {
-                mmu_unmap_user_page(p->pagetable, u);
-            }
-            return -ENOMEM;
-        }
-        if (mmu_map_user_page(p->pagetable, cur, VIRT_TO_PHYS(pg), mflags) < 0) {
-            pfree(pg);
-            for (uint64_t u = va; u < cur; u += PAGE_SIZE) {
-                mmu_unmap_user_page(p->pagetable, u);
-            }
-            return -ENOMEM;
-        }
-    }
-
-    p->vmas[slot].start = va;
-    p->vmas[slot].len   = len;
-    p->vmas[slot].prot  = prot;
-    if (va == p->mmap_next) {
-        p->mmap_next = va + len;
-    }
-
-    tlb_flush_all();
-    return (int64_t)va;
+                      uint32_t prot, uint32_t flags, int fd, uint64_t offset) {
+    return vm_mmap(p, addr, length, prot, flags, fd, offset);
 }
 
 int64_t sys_munmap_impl(struct proc *p, uint64_t addr, uint64_t length) {
-    if ((addr & (PAGE_SIZE - 1UL)) != 0 || length == 0 ||
-        addr < USER_VA_MIN || addr >= USER_VA_LIMIT) {
-        return -EINVAL;
-    }
-    uint64_t len = ALIGN_UP(length, PAGE_SIZE);
-    if (len == 0 || addr + len < addr || addr + len > USER_VA_LIMIT) {
-        return -EINVAL;
-    }
-    if (addr <= USER_SIGTRAMP_VA && addr + len > USER_SIGTRAMP_VA) {
-        return -EINVAL;
-    }
-
-    for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
-        mmu_unmap_user_page(p->pagetable, va);
-    }
-    vma_remove_range(p, addr, len);
-    if (addr >= USER_MMAP_BASE && addr + len == p->mmap_next) {
-        p->mmap_next = addr;
-    }
-    return 0;
+    return vm_munmap(p, addr, length);
 }
 
 void syscall_dispatch(struct trap_frame *tf) {
@@ -374,7 +225,13 @@ void syscall_dispatch(struct trap_frame *tf) {
     uint64_t a1  = tf->x[1];
     uint64_t a2  = tf->x[2];
     uint64_t a3  = tf->x[3];
+    uint64_t a4  = tf->x[4];
+    uint64_t a5  = tf->x[5];
     int64_t  ret = -ENOSYS;
+
+    /* Periodic page-cache flush tick (~2 s dirty age); runs here rather than
+     * in the timer IRQ so virtio-blk I/O never happens in interrupt context. */
+    pagecache_maybe_flush();
 
     switch (num) {
     case SYS_EXIT:
@@ -626,15 +483,84 @@ void syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case SYS_MMAP:
-        ret = sys_mmap_impl(p, a0, a1, (uint32_t)a2, (uint32_t)a3);
+        /* mmap(addr, len, prot, flags, fd, offset) */
+        ret = sys_mmap_impl(p, a0, a1, (uint32_t)a2, (uint32_t)a3,
+                            (int)(int64_t)a4, a5);
         break;
 
     case SYS_MUNMAP:
         ret = sys_munmap_impl(p, a0, a1);
         break;
 
+    case SYS_MSYNC:
+        ret = vm_msync(p, a0, a1);
+        break;
+
+    case SYS_MADVISE:
+        if (a2 == MADV_DONTNEED) {
+            ret = vm_madvise_dontneed(p, a0, a1);
+        } else {
+            ret = 0; /* other advice is advisory-only */
+        }
+        break;
+
+    case SYS_MLOCK:
+    case SYS_MUNLOCK:
+        ret = 0; /* no-op: single-address-space kernel, nothing to pin */
+        break;
+
+    case SYS_FSYNC: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_FILE ||
+            !p->ofile[fd]->inode) {
+            ret = -EBADF;
+            break;
+        }
+        struct inode *in = p->ofile[fd]->inode;
+        if (in->mount) {
+            struct pc_key key = { in->mount, in->ino };
+            ret = pagecache_sync_key(key);
+        } else {
+            ret = 0; /* ramfs content is already persistent in memory */
+        }
+        break;
+    }
+
     case SYS_KILL:
         ret = proc_kill((pid_t)a0, (int)a1);
+        break;
+
+    case SYS_KILLPG:
+        ret = proc_kill_pgrp((pid_t)a0, (int)a1);
+        break;
+
+    case SYS_SETPGID:
+        ret = sys_setpgid_impl(p, (pid_t)a0, (pid_t)a1);
+        break;
+
+    case SYS_GETPGID:
+        ret = sys_getpgid_impl(p, (pid_t)a0);
+        break;
+
+    case SYS_GETPGRP:
+        ret = sys_getpgrp_impl(p);
+        break;
+
+    case SYS_SETSID:
+        ret = sys_setsid_impl(p);
+        break;
+
+    case SYS_GETSID:
+        ret = sys_getsid_impl(p, (pid_t)a0);
+        break;
+
+    case SYS_TCSETPGRP:
+        /* tcsetpgrp(fd, pgrp): move the terminal's foreground group */
+        ret = tty_tcsetpgrp(p, (int)a0, (pid_t)a1);
+        break;
+
+    case SYS_TCGETPGRP:
+        ret = tty_tcgetpgrp(p, (int)a0);
         break;
 
     case SYS_SIGACTION: {
@@ -653,11 +579,6 @@ void syscall_dispatch(struct trap_frame *tf) {
     case SYS_SIGRETURN:
         proc_sigreturn(tf);
         return;
-
-    case SYS_TCSETPGRP:
-        proc_set_fg_pid((pid_t)a0);
-        ret = 0;
-        break;
 
     case SYS_IOCTL: {
         int fd = (int)a0;
@@ -740,6 +661,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         mi.free_pages  = mm_free_pages();
         mi.total_bytes = mi.total_pages * PAGE_SIZE;
         mi.free_bytes  = mi.free_pages * PAGE_SIZE;
+        mi.cached_pages = pagecache_page_count();
         ret = copy_to_user(p, a0, &mi, sizeof(mi)) < 0 ? -EFAULT : 0;
         break;
     }
@@ -848,10 +770,15 @@ void syscall_dispatch(struct trap_frame *tf) {
     }
 
     case SYS_REBOOT:
-        if (a0 == MALIX_REBOOT_POWEROFF) {
-            psci_poweroff();
-        } else if (a0 == MALIX_REBOOT_RESTART) {
-            psci_reboot();
+        if (a0 == MALIX_REBOOT_POWEROFF || a0 == MALIX_REBOOT_RESTART) {
+            /* Crash-consistency: flush all dirty page-cache pages before the
+             * PSCI call so the disk always survives a clean poweroff */
+            pagecache_flush_all();
+            if (a0 == MALIX_REBOOT_POWEROFF) {
+                psci_poweroff();
+            } else {
+                psci_reboot();
+            }
         } else {
             ret = -EINVAL;
         }

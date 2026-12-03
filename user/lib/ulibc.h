@@ -32,12 +32,26 @@ int          pipe(int fds[2]);
 
 void        *brk(void *addr);
 void        *sbrk(intptr_t inc);
-void        *mmap(void *addr, size_t length, uint32_t prot, uint32_t flags);
+/* POSIX-style variadic: anonymous callers use mmap(a,l,p,f); file mappings
+ * append (fd, offset) */
+void        *mmap(void *addr, size_t length, uint32_t prot, uint32_t flags, ...);
 int          munmap(void *addr, size_t length);
+int          msync(void *addr, size_t length, uint32_t flags);
+int          madvise(void *addr, size_t length, int advice);
+int          mlock(const void *addr, size_t length);
+int          munlock(const void *addr, size_t length);
+int          fsync(int fd);
 
 int          kill(pid_t pid, int sig);
+int          killpg(pid_t pgrp, int sig);
 sighandler_t signal(int sig, sighandler_t handler);
-int          tcsetpgrp(pid_t pid);
+int          tcsetpgrp(int fd, pid_t pgrp);
+pid_t        tcgetpgrp(int fd);
+int          setpgid(pid_t pid, pid_t pgid);
+pid_t        getpgid(pid_t pid);
+pid_t        getpgrp(void);
+int          setsid(void);
+pid_t        getsid(pid_t pid);
 int          ioctl(int fd, uint32_t req, uint64_t arg);
 
 int          uname(struct malix_utsname *u);

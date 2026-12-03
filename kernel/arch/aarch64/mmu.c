@@ -3,6 +3,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
+#include "pagecache.h"
 
 /* AArch64 Stage-1 4 KiB granule descriptor bits */
 #define PTE_VALID      (1UL << 0)
@@ -18,7 +19,7 @@
 #define PTE_PXN        (1UL << 53)
 #define PTE_UXN        (1UL << 54)
 #define PTE_COW        (1UL << 55) /* Software Copy-on-Write bit */
-#define PTE_ADDR_MASK  0x0000FFFFFFFFF000UL
+#define PTE_ADDR_MASK  MMU_PTE_ADDR_MASK
 
 #define ATTR_DEVICE    0U
 #define ATTR_NORMAL    1U
@@ -28,13 +29,18 @@
 #define L3_INDEX(va)   (((va) >> 12) & 0x1FFUL)
 
 /* Number of L1 entries covered by [0, USER_VA_LIMIT) (2 GiB = L1[0..1]) */
-#define USER_L1_COUNT  2
+#define USER_L1_COUNT 2
 
 extern const uint8_t sigtramp_code[];
 extern const uint8_t sigtramp_code_end[];
 
 static uint64_t *kernel_l1;
 static void     *sigtramp_page;
+
+/* Shared read-only page mapped on read faults into lazy anonymous VMAs.
+ * A static page: never refcounted, never freed, replaced by a fresh page on
+ * the first write (see vm.c break_cow). */
+static uint8_t zero_page[PAGE_SIZE] __attribute__((aligned(4096)));
 
 static bool table_is_empty(const uint64_t *tbl) {
     for (int i = 0; i < 512; i++) {
@@ -115,11 +121,17 @@ void *mmu_sigtramp_page(void) {
     return sigtramp_page;
 }
 
+uint64_t mmu_zero_page_pa(void) {
+    return VIRT_TO_PHYS((uintptr_t)zero_page);
+}
+
 uint64_t *mmu_create_user_pt(void) {
     /* Pure EL0 TTBR0 table — kernel lives exclusively in TTBR1_EL1 */
     return (uint64_t *)palloc_zero();
 }
 
+/* Ref-aware per-PTE release: file pages go back to the page cache, the shared
+ * zero page is skipped, everything else (anon + sigtramp) is pfree'd. */
 void mmu_destroy_user_pt(uint64_t *l1) {
     if (!l1 || l1 == kernel_l1) {
         return;
@@ -137,7 +149,16 @@ void mmu_destroy_user_pt(uint64_t *l1) {
             uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[i2] & PTE_ADDR_MASK);
             for (int i3 = 0; i3 < 512; i3++) {
                 if (l3[i3] & PTE_VALID) {
-                    pfree((void *)PHYS_TO_VIRT(l3[i3] & PTE_ADDR_MASK));
+                    uint64_t pa = l3[i3] & PTE_ADDR_MASK;
+                    void *kva = (void *)PHYS_TO_VIRT(pa);
+                    if (pagecache_owns_pa(pa)) {
+                        pagecache_put_page(kva);
+                    } else if (pa == mmu_zero_page_pa()) {
+                        /* shared zero page: static */
+                    } else {
+                        pfree(kva);
+                    }
+                    l3[i3] = 0;
                 }
             }
             pfree(l3);
@@ -147,13 +168,7 @@ void mmu_destroy_user_pt(uint64_t *l1) {
     pfree(l1);
 }
 
-int mmu_map_user_page(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags) {
-    if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
-        return -EINVAL;
-    }
-    va = ALIGN_DOWN(va, PAGE_SIZE);
-    pa = ALIGN_DOWN(pa, PAGE_SIZE);
-
+static int set_pte_raw(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags, bool cow) {
     uint64_t *l3 = walk_or_alloc_l3(l1, L1_INDEX(va), L2_INDEX(va));
     if (!l3) {
         return -ENOMEM;
@@ -161,14 +176,38 @@ int mmu_map_user_page(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags) {
 
     uint64_t ap  = (flags & MMU_USER_RW) ? PTE_AP_EL0_RW : PTE_AP_EL0_RO;
     uint64_t uxn = (flags & MMU_USER_X) ? 0UL : PTE_UXN;
+    uint64_t cow_bit = cow ? PTE_COW : 0UL;
 
     l3[L3_INDEX(va)] = (pa & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE |
                        PTE_ATTR(ATTR_NORMAL) | PTE_SH_INNER | PTE_AF |
-                       PTE_PXN | ap | uxn;
+                       PTE_PXN | ap | uxn | cow_bit;
     return 0;
 }
 
-int mmu_unmap_user_page(uint64_t *l1, uint64_t va) {
+int mmu_map_user_page(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags) {
+    if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
+        return -EINVAL;
+    }
+    return set_pte_raw(l1, ALIGN_DOWN(va, PAGE_SIZE), ALIGN_DOWN(pa, PAGE_SIZE),
+                       flags, false);
+}
+
+int mmu_set_pte(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags, bool cow) {
+    if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
+        return -EINVAL;
+    }
+    return set_pte_raw(l1, ALIGN_DOWN(va, PAGE_SIZE), ALIGN_DOWN(pa, PAGE_SIZE),
+                       flags, cow);
+}
+
+uint64_t mmu_get_user_pte(uint64_t *l1, uint64_t va) {
+    uint64_t *ptep = lookup_pte(l1, va);
+    return ptep ? *ptep : 0;
+}
+
+/* Clear the PTE at va (pruning empty tables) and return the mapped PA so the
+ * caller can release the page according to its kind.  0 when unmapped. */
+uint64_t mmu_zap_user_page(uint64_t *l1, uint64_t va) {
     if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
         return 0;
     }
@@ -189,7 +228,6 @@ int mmu_unmap_user_page(uint64_t *l1, uint64_t va) {
 
     uint64_t pa = l3[i3] & PTE_ADDR_MASK;
     l3[i3] = 0;
-    pfree((void *)PHYS_TO_VIRT(pa));
 
     if (table_is_empty(l3)) {
         l2[i2] = 0;
@@ -199,9 +237,7 @@ int mmu_unmap_user_page(uint64_t *l1, uint64_t va) {
             pfree(l2);
         }
     }
-
-    tlb_flush_all();
-    return 1;
+    return pa;
 }
 
 int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
@@ -224,11 +260,28 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
                 if (!(pte & PTE_VALID)) {
                     continue;
                 }
+                uint64_t pa = pte & PTE_ADDR_MASK;
 
                 uint64_t *dst_l3 = walk_or_alloc_l3(dst_l1, (uint64_t)i1, (uint64_t)i2);
                 if (!dst_l3) {
                     tlb_flush_all();
                     return -ENOMEM;
+                }
+
+                if (pa == mmu_zero_page_pa()) {
+                    /* Shared zero page: copy as-is, no reference tracking */
+                    dst_l3[i3] = pte;
+                    continue;
+                }
+
+                if (pagecache_owns_pa(pa)) {
+                    /* Page-cache page (file mmap / ELF): keep permissions
+                     * exactly (shared mappings stay writable for both sides,
+                     * private mappings stay RO+COW); each PTE mapping holds
+                     * one page-cache reference, matching the teardown path. */
+                    pagecache_ref_pa(pa);
+                    dst_l3[i3] = pte;
+                    continue;
                 }
 
                 /* True Copy-on-Write: demote writable pages to RO + PTE_COW */
@@ -238,41 +291,9 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
                 }
 
                 dst_l3[i3] = pte;
-                page_ref_inc((void *)PHYS_TO_VIRT(pte & PTE_ADDR_MASK));
+                page_ref_inc((void *)PHYS_TO_VIRT(pa));
             }
         }
-    }
-
-    tlb_flush_all();
-    return 0;
-}
-
-int mmu_handle_cow_fault(uint64_t *l1, uint64_t fault_va) {
-    uint64_t *ptep = lookup_pte(l1, fault_va);
-    if (!ptep) {
-        return -1;
-    }
-    uint64_t pte = *ptep;
-    if (!(pte & PTE_VALID) || !(pte & PTE_COW)) {
-        return -1;
-    }
-
-    uint64_t old_pa = pte & PTE_ADDR_MASK;
-    void    *old_va = (void *)PHYS_TO_VIRT(old_pa);
-
-    if (page_ref_get(old_va) == 1) {
-        /* Sole remaining reference: upgrade back to writable in place */
-        *ptep = (pte & ~(PTE_AP_MASK | PTE_COW)) | PTE_AP_EL0_RW;
-    } else {
-        void *new_va = palloc();
-        if (!new_va) {
-            return -ENOMEM;
-        }
-        memcpy(new_va, old_va, PAGE_SIZE);
-        uint64_t new_pa = VIRT_TO_PHYS(new_va);
-        *ptep = (pte & ~(PTE_ADDR_MASK | PTE_AP_MASK | PTE_COW)) |
-                (new_pa & PTE_ADDR_MASK) | PTE_AP_EL0_RW;
-        pfree(old_va);
     }
 
     tlb_flush_all();
@@ -287,6 +308,8 @@ uint64_t mmu_lookup_pa(uint64_t *l1, uint64_t va) {
     return (*ptep & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
 }
 
+/* Return the PA at va only when the mapping is user-writable; COW/RO pages
+ * return 0 so callers route through the fault handler instead. */
 uint64_t mmu_lookup_pa_write(uint64_t *l1, uint64_t va) {
     uint64_t *ptep = lookup_pte(l1, va);
     if (!ptep || !(*ptep & PTE_VALID)) {
@@ -294,13 +317,6 @@ uint64_t mmu_lookup_pa_write(uint64_t *l1, uint64_t va) {
     }
     uint64_t pte = *ptep;
     if ((pte & PTE_AP_MASK) == PTE_AP_EL0_RW) {
-        return (pte & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
-    }
-    if (pte & PTE_COW) {
-        if (mmu_handle_cow_fault(l1, va) < 0) {
-            return 0;
-        }
-        pte = *ptep;
         return (pte & PTE_ADDR_MASK) | (va & (PAGE_SIZE - 1UL));
     }
     return 0;

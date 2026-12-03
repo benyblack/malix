@@ -3,16 +3,100 @@
 #define MAX_LINE  256
 #define MAX_ARGS  16
 #define MAX_CMDS  6
+#define MAX_JOBS  8
 
-struct simple_cmd {
-    char *argv[MAX_ARGS + 1];
-    int   argc;
-    char *redir_in;
-    char *redir_out;
-    bool  redir_append;
+#define JOB_RUNNING 0
+#define JOB_STOPPED 1
+
+struct job {
+    int    id;          /* job number (0 = unused slot) */
+    pid_t  pgid;
+    bool   bg;          /* launched with & */
+    bool   notified;    /* completion notification already printed */
+    int    state;       /* JOB_RUNNING / JOB_STOPPED */
+    char   cmd[96];
 };
 
+static struct job jobs[MAX_JOBS];
+static pid_t shell_pgid;
+
 static bool prev_was_cr = false;
+
+static struct job *job_alloc(pid_t pgid, const char *cmd, bool bg) {
+    int next_id = 1;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].id >= next_id) {
+            next_id = jobs[i].id + 1;
+        }
+    }
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].id == 0) {
+            jobs[i].id = next_id;
+            jobs[i].pgid = pgid;
+            jobs[i].bg = bg;
+            jobs[i].notified = false;
+            jobs[i].state = JOB_RUNNING;
+            strncpy(jobs[i].cmd, cmd, sizeof(jobs[i].cmd) - 1);
+            jobs[i].cmd[sizeof(jobs[i].cmd) - 1] = '\0';
+            return &jobs[i];
+        }
+    }
+    return NULL;
+}
+
+static struct job *job_by_id(int id) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].id == id) {
+            return &jobs[i];
+        }
+    }
+    return NULL;
+}
+
+static struct job *job_by_pgid(pid_t pgid) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].id != 0 && jobs[i].pgid == pgid) {
+            return &jobs[i];
+        }
+    }
+    return NULL;
+}
+
+static void job_remove(struct job *j) {
+    j->id = 0;
+}
+
+/* Report (and reap) finished/stopped background jobs asynchronously */
+static void reap_jobs(void) {
+    for (;;) {
+        int st = 0;
+        pid_t w = waitpid(-1, &st, WNOHANG | WUNTRACED | WCONTINUED);
+        if (w <= 0) {
+            break;
+        }
+        struct job *j = job_by_pgid(w);
+        if (j && !j->notified) {
+            if (WIFSTOPPED(st)) {
+                j->state = JOB_STOPPED;
+                if (WSTOPSIG(st) == SIGTTIN) {
+                    printf("[%d]+ Stopped (tty input) %s\n", j->id, j->cmd);
+                } else {
+                    printf("[%d]+ Stopped %s\n", j->id, j->cmd);
+                }
+                j->notified = true;
+            } else if (WIFCONTINUED(st)) {
+                j->state = JOB_RUNNING;
+            } else if (j->bg) {
+                printf("[%d]+ Done %s\n", j->id, j->cmd);
+                job_remove(j);
+            } else {
+                job_remove(j);
+            }
+        } else if (!j) {
+            /* Foreground pipeline member: nothing to report here */
+        }
+    }
+}
 
 static int read_line(char *buf, int max) {
     int len = 0;
@@ -37,6 +121,9 @@ static int read_line(char *buf, int max) {
             puts("^C");
             buf[0] = '\0';
             return 0;
+        }
+        if (c == 0x04 && len == 0) { /* Ctrl-D at line start: EOF */
+            return -1;
         }
         if (c == 0x7F || c == '\b') {
             if (len > 0) {
@@ -98,40 +185,33 @@ static char *next_token(char **cursor, char *out, int out_sz) {
     return out;
 }
 
-static int run_builtin(struct simple_cmd *cmd) {
-    if (cmd->argc == 0) {
-        return 0;
+/* Resolve a "%n" job spec to its process group, or -1 */
+static pid_t resolve_job_spec(const char *spec) {
+    if (spec[0] != '%') {
+        return -1;
     }
-    if (strcmp(cmd->argv[0], "cd") == 0) {
-        const char *target = cmd->argc > 1 ? cmd->argv[1] : "/";
-        if (chdir(target) < 0) {
-            dprintf(STDERR_FILENO, "cd: %s: no such directory\n", target);
-            return 1;
-        }
-        return 0;
-    }
-    if (strcmp(cmd->argv[0], "pwd") == 0) {
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof(cwd)) == 0) {
-            puts(cwd);
-            return 0;
-        }
-        return 1;
-    }
-    if (strcmp(cmd->argv[0], "help") == 0) {
-        puts("Malix shell builtins: cd, pwd, help, exit");
-        puts("Supports pipes (|), redirects (<, >, >>), chains (&&, ;), background (&)");
-        puts("Run 'ls /bin' to see installed commands.");
-        return 0;
-    }
-    if (strcmp(cmd->argv[0], "exit") == 0) {
-        int code = cmd->argc > 1 ? atoi(cmd->argv[1]) : 0;
-        exit(code);
-    }
-    return -1; /* Not a builtin */
+    int id = atoi(spec + 1);
+    struct job *j = job_by_id(id);
+    return j ? j->pgid : -1;
 }
 
+struct simple_cmd {
+    char *argv[MAX_ARGS + 1];
+    int   argc;
+    char *redir_in;
+    char *redir_out;
+    bool  redir_append;
+};
+
+static int run_builtin(struct simple_cmd *cmd);
+
 static void exec_cmd(struct simple_cmd *cmd) {
+    /* The shell ignores terminal signals interactively; forked children must
+     * run with the default dispositions restored (POSIX job control) */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGQUIT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
     if (cmd->redir_in) {
         int fd = open(cmd->redir_in, O_RDONLY);
         if (fd < 0) {
@@ -240,6 +320,28 @@ static int run_pipeline(char *seg) {
         }
     }
 
+    /* Rebuild the command line for the job table */
+    char cmdline[96];
+    size_t clen = 0;
+    for (int i = 0; i < ncmds; i++) {
+        for (int a = 0; a < cmds[i].argc; a++) {
+            for (const char *q = cmds[i].argv[a]; *q && clen + 1 < sizeof(cmdline) - 1; q++) {
+                cmdline[clen++] = *q;
+            }
+            if (clen + 1 < sizeof(cmdline) - 1) {
+                cmdline[clen++] = ' ';
+            }
+        }
+        if (i + 1 < ncmds && clen + 2 < sizeof(cmdline) - 1) {
+            cmdline[clen++] = '|';
+            cmdline[clen++] = ' ';
+        }
+    }
+    while (clen > 0 && cmdline[clen - 1] == ' ') {
+        clen--;
+    }
+    cmdline[clen] = '\0';
+
     int pipes[MAX_CMDS - 1][2];
     for (int i = 0; i < ncmds - 1; i++) {
         if (pipe(pipes[i]) < 0) {
@@ -249,6 +351,7 @@ static int run_pipeline(char *seg) {
     }
 
     pid_t pids[MAX_CMDS];
+    pid_t pgid = 0;
     for (int i = 0; i < ncmds; i++) {
         pid_t pid = fork();
         if (pid < 0) {
@@ -256,6 +359,17 @@ static int run_pipeline(char *seg) {
             return 1;
         }
         if (pid == 0) {
+            /* Own process group for the whole pipeline (avoid the setpgid
+             * race by doing it in the child AND the parent) */
+            if (pgid == 0) {
+                pgid = getpid();
+            }
+            setpgid(0, pgid);
+            /* Foreground pipelines take the terminal in the child as well so
+             * the first read cannot race the parent's tcsetpgrp (SIGTTIN) */
+            if (!background) {
+                tcsetpgrp(STDIN_FILENO, pgid);
+            }
             if (i > 0) {
                 dup2(pipes[i - 1][0], STDIN_FILENO);
             }
@@ -268,6 +382,11 @@ static int run_pipeline(char *seg) {
             }
             exec_cmd(&cmds[i]);
         }
+        if (pgid == 0) {
+            pgid = pid;
+        }
+        /* Also set from the parent side to close the fork/setpgid race */
+        setpgid(pid, pgid);
         pids[i] = pid;
     }
 
@@ -277,21 +396,178 @@ static int run_pipeline(char *seg) {
     }
 
     if (background) {
+        /* Backward-compatible launch format: [<pid>] */
         printf("[%d]\n", pids[ncmds - 1]);
+        job_alloc(pgid, cmdline, true);
         return 0;
     }
 
-    tcsetpgrp(pids[ncmds - 1]);
+    struct job *fj = job_alloc(pgid, cmdline, false);
+
+    /* Hand the terminal to the foreground pipeline */
+    tcsetpgrp(STDIN_FILENO, pgid);
+
     int last_status = 0;
+    int stop_status = 0;
+    bool stopped = false;
     for (int i = 0; i < ncmds; i++) {
         int st = 0;
-        waitpid(pids[i], &st, 0);
+        pid_t w = waitpid(pids[i], &st, WUNTRACED);
+        if (w < 0) {
+            break;
+        }
+        if (WIFSTOPPED(st)) {
+            stopped = true;
+            stop_status = st;
+            break;
+        }
+        if (WIFCONTINUED(st)) {
+            i--; /* keep waiting for this member */
+            continue;
+        }
         if (i == ncmds - 1) {
             last_status = st;
         }
     }
-    tcsetpgrp(0);
+
+    /* Take the terminal back (shell ignores SIGTTOU so this cannot stop us) */
+    tcsetpgrp(STDIN_FILENO, shell_pgid);
+
+    if (stopped) {
+        /* waitpid already reported the stop via reap below; keep the job */
+        if (fj) {
+            fj->state = JOB_STOPPED;
+            fj->notified = true;
+            if (WSTOPSIG(stop_status) == SIGTTIN) {
+                printf("[%d]+ Stopped (tty input) %s\n", fj->id, fj->cmd);
+            } else {
+                printf("[%d]+ Stopped %s\n", fj->id, fj->cmd);
+            }
+        }
+        return 128 + SIGTSTP;
+    }
+
+    if (fj) {
+        job_remove(fj);
+    }
     return last_status;
+}
+
+static int builtin_jobs(void) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].id == 0) {
+            continue;
+        }
+        printf("[%d]  %-8s %s\n", jobs[i].id,
+               jobs[i].state == JOB_STOPPED ? "Stopped" : "Running", jobs[i].cmd);
+    }
+    return 0;
+}
+
+static int builtin_fg(const char *spec) {
+    pid_t pgid = resolve_job_spec(spec);
+    struct job *j = job_by_pgid(pgid);
+    if (!j) {
+        pid_t pid = atoi(spec);
+        if (pid > 0) {
+            j = job_by_pgid(pid);
+            pgid = pid;
+        }
+    }
+    if (!j) {
+        dprintf(STDERR_FILENO, "sh: fg: no such job %s\n", spec);
+        return 1;
+    }
+    tcsetpgrp(STDIN_FILENO, j->pgid);
+    if (j->state == JOB_STOPPED) {
+        kill(-j->pgid, SIGCONT);
+        j->state = JOB_RUNNING;
+    }
+    int last_status = 0;
+    for (;;) {
+        int st = 0;
+        pid_t w = waitpid(-j->pgid, &st, WUNTRACED | WCONTINUED);
+        if (w < 0) {
+            break;
+        }
+        if (WIFSTOPPED(st)) {
+            j->state = JOB_STOPPED;
+            printf("[%d]+ Stopped %s\n", j->id, j->cmd);
+            break;
+        }
+        if (WIFCONTINUED(st)) {
+            continue;
+        }
+        last_status = st;
+        if (w == j->pgid || j->bg) {
+            break;
+        }
+    }
+    tcsetpgrp(STDIN_FILENO, shell_pgid);
+    job_remove(j);
+    return last_status;
+}
+
+static int builtin_bg(const char *spec) {
+    pid_t pgid = resolve_job_spec(spec);
+    struct job *j = job_by_pgid(pgid);
+    if (!j) {
+        dprintf(STDERR_FILENO, "sh: bg: no such job %s\n", spec);
+        return 1;
+    }
+    if (j->state == JOB_STOPPED) {
+        kill(-j->pgid, SIGCONT);
+        j->state = JOB_RUNNING;
+        j->bg = true;
+        printf("[%d] %s &\n", j->id, j->cmd);
+    } else {
+        dprintf(STDERR_FILENO, "sh: bg: job %s not stopped\n", spec);
+        return 1;
+    }
+    return 0;
+}
+
+static int run_builtin(struct simple_cmd *cmd) {
+    if (cmd->argc == 0) {
+        return 0;
+    }
+    if (strcmp(cmd->argv[0], "cd") == 0) {
+        const char *target = cmd->argc > 1 ? cmd->argv[1] : "/";
+        if (chdir(target) < 0) {
+            dprintf(STDERR_FILENO, "cd: %s: no such directory\n", target);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcmp(cmd->argv[0], "pwd") == 0) {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) == 0) {
+            puts(cwd);
+            return 0;
+        }
+        return 1;
+    }
+    if (strcmp(cmd->argv[0], "jobs") == 0) {
+        return builtin_jobs();
+    }
+    if (strcmp(cmd->argv[0], "fg") == 0) {
+        return builtin_fg(cmd->argc > 1 ? cmd->argv[1] : "%1");
+    }
+    if (strcmp(cmd->argv[0], "bg") == 0) {
+        return builtin_bg(cmd->argc > 1 ? cmd->argv[1] : "%1");
+    }
+    if (strcmp(cmd->argv[0], "help") == 0) {
+        puts("Malix shell builtins: cd, pwd, jobs, fg, bg, help, exit");
+        puts("Supports pipes (|), redirects (<, >, >>), chains (&&, ;), background (&)");
+        puts("Job control: Ctrl-Z stops, 'jobs', 'fg %n', 'bg %n', 'kill -9 %n'");
+        puts("Run 'ls /bin' to see installed commands.");
+        return 0;
+    }
+    if (strcmp(cmd->argv[0], "exit") == 0) {
+        int code = cmd->argc > 1 ? atoi(cmd->argv[1]) : 0;
+        exit(code);
+    }
+    return -1; /* Not a builtin */
 }
 
 /* Split line by ';' and '&&' (outside quotes) and execute sequentially */
@@ -338,17 +614,74 @@ static void execute_line(char *line) {
             break;
         }
     }
+    (void)last_status;
+}
+
+/* kill builtin with %job spec support: "kill -9 %1" or "kill -9 <pid>" */
+static bool try_kill_job(const char *line) {
+    char argv[4][64];
+    int argc = 0;
+    char *cursor = (char *)line;
+    char tok[64];
+    while (argc < 4) {
+        char *t = next_token(&cursor, tok, sizeof(tok));
+        if (!t) {
+            break;
+        }
+        strncpy(argv[argc], t, sizeof(argv[argc]) - 1);
+        argv[argc][sizeof(argv[argc]) - 1] = '\0';
+        argc++;
+    }
+    if (argc == 0 || strcmp(argv[0], "kill") != 0) {
+        return false;
+    }
+    int sig = SIGTERM;
+    int target_idx = 1;
+    if (argc >= 3 && argv[1][0] == '-') {
+        if (strcmp(argv[1], "-9") == 0 || strcmp(argv[1], "-KILL") == 0) {
+            sig = SIGKILL;
+        } else if (strcmp(argv[1], "-CONT") == 0) {
+            sig = SIGCONT;
+        } else if (strcmp(argv[1], "-2") == 0 || strcmp(argv[1], "-INT") == 0) {
+            sig = SIGINT;
+        } else if (strcmp(argv[1], "-19") == 0 || strcmp(argv[1], "-STOP") == 0) {
+            sig = SIGSTOP;
+        } else {
+            return false;
+        }
+        target_idx = 2;
+    }
+    if (target_idx >= argc || argv[target_idx][0] != '%') {
+        return false; /* plain pid: handled by /bin/kill */
+    }
+    pid_t pgid = resolve_job_spec(argv[target_idx]);
+    if (pgid <= 0) {
+        dprintf(STDERR_FILENO, "sh: kill: no such job %s\n", argv[target_idx]);
+        return true;
+    }
+    kill(-pgid, sig);
+    return true;
 }
 
 int main(void) {
     char line[MAX_LINE];
     char cwd[PATH_MAX];
 
+    /* Classic interactive-shell signal posture: ignore terminal signals so
+     * Ctrl-C / Ctrl-Z never kill or stop the shell itself */
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+
+    /* New session with this shell as its leader and controlling terminal */
+    setsid();
+    shell_pgid = getpgrp();
+    tcsetpgrp(STDIN_FILENO, shell_pgid);
+
     for (;;) {
-        /* Reap any completed background children without blocking */
-        int bg_st = 0;
-        while (waitpid(-1, &bg_st, WNOHANG) > 0) {
-        }
+        /* Reap any completed/stopped background children without blocking */
+        reap_jobs();
 
         if (getcwd(cwd, sizeof(cwd)) < 0) {
             strcpy(cwd, "?");
@@ -362,7 +695,9 @@ int main(void) {
         if (len == 0) {
             continue;
         }
-        execute_line(line);
+        if (!try_kill_job(line)) {
+            execute_line(line);
+        }
     }
     return 0;
 }

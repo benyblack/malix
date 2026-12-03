@@ -8,17 +8,22 @@
 #define MMU_USER_RW  (1U << 1)
 #define MMU_USER_X   (1U << 2)
 
+/* Address mask of a valid user PTE value */
+#define MMU_PTE_ADDR_MASK 0x0000FFFFFFFFF000UL
+
 void      mmu_init(void);
 uint64_t *mmu_kernel_pt(void);
 void     *mmu_sigtramp_page(void);
+uint64_t  mmu_zero_page_pa(void); /* shared read-only page for lazy anon reads */
 uint64_t *mmu_create_user_pt(void);
-void      mmu_destroy_user_pt(uint64_t *l1);
+void      mmu_destroy_user_pt(uint64_t *l1); /* ref-aware per-PTE release */
 int       mmu_map_user_page(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags);
-int       mmu_unmap_user_page(uint64_t *l1, uint64_t va);
+int       mmu_set_pte(uint64_t *l1, uint64_t va, uint64_t pa, uint32_t flags, bool cow);
+uint64_t  mmu_zap_user_page(uint64_t *l1, uint64_t va); /* returns PA, clears PTE */
+uint64_t  mmu_get_user_pte(uint64_t *l1, uint64_t va);  /* raw PTE or 0 */
 int       mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1);
-int       mmu_handle_cow_fault(uint64_t *l1, uint64_t fault_va);
 uint64_t  mmu_lookup_pa(uint64_t *l1, uint64_t va);
-uint64_t  mmu_lookup_pa_write(uint64_t *l1, uint64_t va);
+uint64_t  mmu_lookup_pa_write(uint64_t *l1, uint64_t va); /* writable pages only */
 void      mmu_switch(uint64_t *l1);
 
 #endif /* MALIX_MMU_H */

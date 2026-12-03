@@ -4,6 +4,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
+#include "pagecache.h"
 #include "proc.h"
 #include "smp.h"
 #include "timer.h"
@@ -86,6 +87,7 @@ static const char *proc_state_name(uint32_t state) {
     case PSTATE_RUNNABLE: return "RUNNABLE";
     case PSTATE_RUNNING:  return "RUNNING";
     case PSTATE_SLEEPING: return "SLEEPING";
+    case PSTATE_STOPPED:  return "STOPPED";
     case PSTATE_ZOMBIE:   return "ZOMBIE";
     default:              return "UNKNOWN";
     }
@@ -150,10 +152,13 @@ static size_t procfs_generate(const struct procfs_node *pn, char *buf, size_t ca
     case PROC_MEMINFO: {
         uint64_t total_kb = (mm_total_pages() * PAGE_SIZE) / 1024UL;
         uint64_t free_kb  = (mm_free_pages() * PAGE_SIZE) / 1024UL;
+        uint64_t cached_kb = (pagecache_page_count() * PAGE_SIZE) / 1024UL;
         sb_puts(&sb, "MemTotal: ");
         sb_uint(&sb, total_kb, 0, ' ');
         sb_puts(&sb, " kB\nMemFree: ");
         sb_uint(&sb, free_kb, 0, ' ');
+        sb_puts(&sb, " kB\nCached: ");
+        sb_uint(&sb, cached_kb, 0, ' ');
         sb_puts(&sb, " kB\nPageSize: ");
         sb_uint(&sb, PAGE_SIZE, 0, ' ');
         sb_puts(&sb, " B\n");
@@ -190,6 +195,10 @@ static size_t procfs_generate(const struct procfs_node *pn, char *buf, size_t ca
         sb_int(&sb, info.pid);
         sb_puts(&sb, "\nPPid:\t");
         sb_int(&sb, info.ppid);
+        sb_puts(&sb, "\nPGid:\t");
+        sb_int(&sb, info.pgrp);
+        sb_puts(&sb, "\nSid:\t");
+        sb_int(&sb, info.sid);
         sb_puts(&sb, "\nState:\t");
         sb_puts(&sb, proc_state_name(info.state));
         sb_puts(&sb, "\nCpu:\t");

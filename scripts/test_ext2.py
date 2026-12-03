@@ -197,6 +197,11 @@ def main() -> int:
         sess1.run_cmd("cat hi.txt", ["persistent_hello", "line2"], prompt="malix:/disk/notes# ")
         sess1.run_cmd("cd /", [], prompt="malix:/# ")
 
+        # MAP_SHARED file mmap + msync: dirty page-cache pages must reach the
+        # disk before poweroff (writeback path)
+        sess1.run_cmd("t2test diskmap", ["[t2test] PASS diskmap_written"], timeout=30.0)
+        print("[pass] Boot 1: MAP_SHARED mmap write + msync flushed to disk")
+
         free_b1_after = parse_free_pages(sess1.run_cmd("free", ["Mem:", "Pages(4K):"]))
         assert free_b1_before == free_b1_after, (
             f"Boot 1 page leak: before={free_b1_before}, after={free_b1_after}"
@@ -236,6 +241,11 @@ def main() -> int:
         assert parse_ls_size(ls_b2, "sh_copy") == sh_size, "sh_copy size mismatch after reboot"
         assert parse_ls_size(ls_b2, "big.bin") == big_size, "big.bin size mismatch after reboot"
         print("[pass] Boot 2: /disk/notes/hi.txt, /disk/sh_copy, /disk/big.bin persisted intact!")
+
+        # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
+        sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)
+        sess2.run_cmd("rm /disk/mmap_persist.bin", [])
+        print("[pass] Boot 2: mmap+msync data persisted across reboot")
 
         # Execute persisted ELF binary from ext2
         sess2.run_cmd("/disk/sh_copy", [])

@@ -6,9 +6,12 @@
 #include "kstring.h"
 #include "mm.h"
 #include "mmu.h"
+#include "pagecache.h"
 #include "proc.h"
+#include "psci.h"
 #include "syscall.h"
 #include "timer.h"
+#include "vm.h"
 
 /* Linux AArch64 (asm-generic/unistd.h) syscall numbers */
 #define LNR_GETCWD          17
@@ -49,9 +52,12 @@
 #define LNR_RT_SIGACTION    134
 #define LNR_RT_SIGPROCMASK  135
 #define LNR_RT_SIGRETURN    139
+#define LNR_FSYNC           82
 #define LNR_SETPGID         154
 #define LNR_GETPGID         155
+#define LNR_GETSID          156
 #define LNR_SETSID          157
+#define LNR_REBOOT          142
 #define LNR_UNAME           160
 #define LNR_UMASK           166
 #define LNR_PRCTL           167
@@ -70,7 +76,13 @@
 #define LNR_EXECVE          221
 #define LNR_MMAP            222
 #define LNR_MPROTECT        226
+#define LNR_MSYNC           227
+#define LNR_MLOCK           228
+#define LNR_MUNLOCK         229
 #define LNR_MADVISE         233
+/* Note: Linux AArch64 has no tcsetpgrp/tcgetpgrp syscalls (they are the
+ * TIOCSPGRP/TIOCGPGRP ioctls below; 213/214 are reserved numbers that collide
+ * with brk), so the Linux ABI exposes terminal group control via ioctl. */
 #define LNR_WAIT4           260
 #define LNR_PRLIMIT64       261
 #define LNR_GETRANDOM       278
@@ -377,6 +389,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     uint64_t a5  = tf->x[5];
     int64_t  ret = -ENOSYS;
 
+    /* Periodic page-cache flush tick (shared with the Malix ABI dispatch) */
+    pagecache_maybe_flush();
+
     switch (num) {
     case LNR_GETCWD: {
         char buf[PATH_MAX];
@@ -455,10 +470,19 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             memset(termios, 0, sizeof(termios));
             ret = copy_to_user(p, a2, termios, sizeof(termios)) < 0 ? -EFAULT : 0;
         } else if (req == LINUX_TIOCGPGRP) {
-            pid_t pg = p->pid;
-            ret = copy_to_user(p, a2, &pg, sizeof(pg)) < 0 ? -EFAULT : 0;
+            pid_t pg = tty_tcgetpgrp(p, (int)a0);
+            if (pg >= 0) {
+                ret = copy_to_user(p, a2, &pg, sizeof(pg)) < 0 ? -EFAULT : 0;
+            } else {
+                ret = pg;
+            }
         } else if (req == LINUX_TIOCSPGRP) {
-            ret = 0;
+            pid_t pg = 0;
+            if (copy_from_user(p, &pg, a2, sizeof(pg)) < 0) {
+                ret = -EFAULT;
+            } else {
+                ret = tty_tcsetpgrp(p, (int)a0, pg);
+            }
         } else {
             ret = -LINUX_ENOTTY;
         }
@@ -680,11 +704,43 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_FUTEX:
     case LNR_SET_ROBUST_LIST:
     case LNR_MPROTECT:
-    case LNR_MADVISE:
     case LNR_PRCTL:
-    case LNR_SETPGID:
         ret = 0;
         break;
+
+    case LNR_MADVISE:
+        if (a2 == MADV_DONTNEED) {
+            ret = vm_madvise_dontneed(p, a0, a1);
+        } else {
+            ret = 0;
+        }
+        break;
+
+    case LNR_MSYNC:
+        ret = vm_msync(p, a0, a1);
+        break;
+
+    case LNR_MLOCK:
+    case LNR_MUNLOCK:
+        ret = 0; /* no-op */
+        break;
+
+    case LNR_FSYNC: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_FILE ||
+            !p->ofile[fd]->inode) {
+            ret = -EBADF;
+            break;
+        }
+        struct inode *in = p->ofile[fd]->inode;
+        if (in->mount) {
+            struct pc_key key = { in->mount, in->ino };
+            ret = pagecache_sync_key(key);
+        } else {
+            ret = 0;
+        }
+        break;
+    }
 
     case LNR_NANOSLEEP: {
         struct linux_timespec ts;
@@ -766,8 +822,22 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         proc_sigreturn(tf);
         return;
 
+    case LNR_SETPGID:
+        ret = sys_setpgid_impl(p, (pid_t)a0, (pid_t)a1);
+        break;
+
     case LNR_GETPGID:
+        ret = sys_getpgid_impl(p, (pid_t)a0);
+        break;
+
+    case LNR_GETSID:
+        ret = sys_getsid_impl(p, (pid_t)a0);
+        break;
+
     case LNR_SETSID:
+        ret = sys_setsid_impl(p);
+        break;
+
     case LNR_GETPID:
     case LNR_GETTID:
         ret = p->pid;
@@ -822,27 +892,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         ret = sys_munmap_impl(p, a0, a1);
         break;
 
-    case LNR_MMAP: {
-        /* mmap(addr, len, prot, flags, fd, offset) */
-        int fd = (int)(int64_t)a4;
-        uint64_t offset = a5;
-        int64_t va = sys_mmap_impl(p, a0, a1, (uint32_t)a2, (uint32_t)a3);
-        if (va > 0 && fd >= 0 && fd < NOFILE && p->ofile[fd] && p->ofile[fd]->inode) {
-            /* Populate file-backed mapping bytes */
-            size_t len = (size_t)a1;
-            char kbuf[256];
-            size_t done = 0;
-            while (done < len) {
-                size_t chunk = (len - done > sizeof(kbuf)) ? sizeof(kbuf) : (len - done);
-                ssize_t n = fs_read_inode(p->ofile[fd]->inode, (uint32_t)(offset + done), kbuf, chunk);
-                if (n <= 0) break;
-                copy_to_user(p, (uint64_t)va + done, kbuf, (size_t)n);
-                done += (size_t)n;
-            }
-        }
-        ret = va;
+    case LNR_MMAP:
+        /* mmap(addr, len, prot, flags, fd, offset): lazily-populated mapping,
+         * file pages come from the page cache on demand */
+        ret = sys_mmap_impl(p, a0, a1, (uint32_t)a2, (uint32_t)a3,
+                            (int)(int64_t)a4, a5);
         break;
-    }
 
     case LNR_CLONE: {
         /* Standard fork()/vfork() via clone() */
@@ -867,10 +922,16 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         int status = 0;
         pid_t r = proc_waitpid((pid_t)a0, &status, (int)a2);
         if (r > 0 && a1 != 0) {
-            /* Convert Malix exit status to Linux wait status encoding */
-            int wstatus = (status >= 128 && status < 160)
-                              ? (status - 128)
-                              : ((status & 0xFF) << 8);
+            /* Convert Malix exit status to the Linux wait status encoding;
+             * stopped (0x7F00|sig) and continued (0xFFFF) already match. */
+            int wstatus;
+            if (WIFSTOPPED(status) || status == 0xFFFF) {
+                wstatus = status;
+            } else if (status >= 128 && status < 160) {
+                wstatus = status - 128; /* killed by signal */
+            } else {
+                wstatus = (status & 0xFF) << 8;
+            }
             if (copy_to_user(p, a1, &wstatus, sizeof(wstatus)) < 0) {
                 ret = -EFAULT;
                 break;
@@ -914,6 +975,17 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         ret = copy_to_user(p, a0, rbuf, len) < 0 ? -EFAULT : (int64_t)len;
         break;
     }
+
+    case LNR_REBOOT:
+        /* Flush dirty page-cache pages before PSCI (crash consistency) */
+        pagecache_flush_all();
+        if (a0 == 0x4321fedcUL) { /* LINUX_REBOOT_CMD_POWER_OFF */
+            psci_poweroff();
+        } else if (a0 == 0x01234567UL) { /* LINUX_REBOOT_CMD_RESTART */
+            psci_reboot();
+        }
+        ret = -EINVAL;
+        break;
 
     case LNR_STATX:
     case LNR_RSEQ:

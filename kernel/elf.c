@@ -1,9 +1,12 @@
 #include "elf.h"
 #include "arch.h"
 #include "fs.h"
+#include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
 #include "mmu.h"
+#include "pagecache.h"
+#include "vm.h"
 
 #define ELF_MAGIC0      0x7FU
 #define ELF_MAGIC1      'E'
@@ -70,6 +73,10 @@ struct elf64_phdr {
     uint64_t p_align;
 };
 
+/* Stack pages holding argv/envp/auxv are materialized eagerly; the rest of
+ * the stack grows on demand via the VMA below. */
+#define EXEC_STACK_EAGER_PAGES 2UL
+
 static int write_to_pt(uint64_t *pt, uint64_t va, const void *src, size_t len) {
     const uint8_t *s = (const uint8_t *)src;
     size_t done = 0;
@@ -96,6 +103,17 @@ static const char *path_basename(const char *path) {
         }
     }
     return base;
+}
+
+/* Release the file references held by a partially-built VMA table */
+static void tmp_vmas_release(struct vma *vmas) {
+    for (int i = 0; i < MAX_VMAS; i++) {
+        if (vmas[i].len > 0 && vmas[i].file) {
+            fs_inode_put(vmas[i].file);
+            vmas[i].file = NULL;
+        }
+        vmas[i].len = 0;
+    }
 }
 
 int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
@@ -139,6 +157,13 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         return -ENOMEM;
     }
 
+    /* Segments become lazily-populated FILE VMAs backed by the executable
+     * inode; pages materialize from the page cache on first fault, so text
+     * pages of the same binary are shared between processes. */
+    struct vma tmp_vmas[MAX_VMAS];
+    memset(tmp_vmas, 0, sizeof(tmp_vmas));
+    int tmp_count = 0;
+
     uint64_t max_elf_vaddr = USER_VA_MIN;
     uint64_t phdr_va       = 0;
     bool     is_linux_abi  = (eh.e_ident[7] == ELFOSABI_LINUX);
@@ -148,6 +173,7 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         uint32_t phoff = (uint32_t)(eh.e_phoff + (uint64_t)i * eh.e_phentsize);
         if (fs_read_inode(in, phoff, &ph, sizeof(ph)) != (ssize_t)sizeof(ph)) {
             fs_inode_put(in);
+            tmp_vmas_release(tmp_vmas);
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
         }
@@ -165,6 +191,14 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             seg_va + ph.p_memsz > USER_STACK_GUARD ||
             ph.p_filesz > ph.p_memsz) {
             fs_inode_put(in);
+            tmp_vmas_release(tmp_vmas);
+            mmu_destroy_user_pt(new_pt);
+            return -ENOEXEC;
+        }
+        /* AArch64 Linux guarantees p_vaddr % PAGE_SIZE == p_offset % PAGE_SIZE */
+        if ((ph.p_vaddr & (PAGE_SIZE - 1UL)) != (ph.p_offset & (PAGE_SIZE - 1UL))) {
+            fs_inode_put(in);
+            tmp_vmas_release(tmp_vmas);
             mmu_destroy_user_pt(new_pt);
             return -ENOEXEC;
         }
@@ -177,77 +211,80 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
             max_elf_vaddr = seg_va + ph.p_memsz;
         }
 
-        uint32_t mflags = 0;
-        mflags |= (ph.p_flags & PF_W) ? MMU_USER_RW : MMU_USER_RO;
-        if (ph.p_flags & PF_X) {
-            mflags |= MMU_USER_X;
+        if (tmp_count + 1 > MAX_VMAS) {
+            fs_inode_put(in);
+            tmp_vmas_release(tmp_vmas);
+            mmu_destroy_user_pt(new_pt);
+            return -ENOEXEC;
         }
 
         uint64_t va_start = ALIGN_DOWN(seg_va, PAGE_SIZE);
         uint64_t va_end   = ALIGN_UP(seg_va + ph.p_memsz, PAGE_SIZE);
-
-        for (uint64_t va = va_start; va < va_end; va += PAGE_SIZE) {
-            uint64_t existing = mmu_lookup_pa(new_pt, va);
-            if (!existing) {
-                void *pg = palloc_zero();
-                if (!pg) {
-                    fs_inode_put(in);
-                    mmu_destroy_user_pt(new_pt);
-                    return -ENOMEM;
-                }
-                if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), mflags) < 0) {
-                    pfree(pg);
-                    fs_inode_put(in);
-                    mmu_destroy_user_pt(new_pt);
-                    return -ENOMEM;
-                }
-            } else {
-                mmu_map_user_page(new_pt, va, existing, MMU_USER_RW | MMU_USER_X);
-            }
+        uint32_t prot = PROT_READ;
+        if (ph.p_flags & PF_W) {
+            prot |= PROT_WRITE;
+        }
+        if (ph.p_flags & PF_X) {
+            prot |= PROT_EXEC;
         }
 
-        uint64_t copied = 0;
-        while (copied < ph.p_filesz) {
-            uint64_t cur_va = seg_va + copied;
-            uint64_t pa = mmu_lookup_pa(new_pt, cur_va);
-            size_t chunk = PAGE_SIZE - (cur_va & (PAGE_SIZE - 1UL));
-            if (chunk > ph.p_filesz - copied) {
-                chunk = (size_t)(ph.p_filesz - copied);
-            }
-            if (fs_read_inode(in, (uint32_t)(ph.p_offset + copied),
-                              (void *)PHYS_TO_VIRT(pa), chunk) != (ssize_t)chunk) {
-                fs_inode_put(in);
-                mmu_destroy_user_pt(new_pt);
-                return -EIO;
-            }
-            copied += chunk;
-        }
+        struct vma *v = &tmp_vmas[tmp_count++];
+        v->start    = va_start;
+        v->len      = va_end - va_start;
+        v->prot     = prot;
+        v->flags    = VMA_MAP_PRIVATE;
+        v->backing  = VMA_BACK_FILE;
+        v->file     = fs_inode_get(in);
+        v->file_off = ALIGN_DOWN(ph.p_offset, PAGE_SIZE);
+        /* File bytes covered by this mapping, including the head bytes of the
+         * first page if p_vaddr is unaligned (the tail beyond p_filesz reads
+         * as zeros, giving BSS semantics) */
+        v->file_len = ph.p_filesz + (seg_va - va_start);
     }
 
-    fs_inode_put(in);
-
-    /* Map user stack (leaving USER_STACK_GUARD immediately below unmapped) */
-    for (uint64_t va = USER_STACK_BASE; va < USER_STACK_TOP; va += PAGE_SIZE) {
-        void *pg = palloc_zero();
-        if (!pg) {
-            mmu_destroy_user_pt(new_pt);
-            return -ENOMEM;
-        }
-        if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), MMU_USER_RW) < 0) {
-            pfree(pg);
-            mmu_destroy_user_pt(new_pt);
-            return -ENOMEM;
-        }
+    /* Stack VMA covers the whole 8 MiB region lazily; the guard page below
+     * USER_STACK_BASE is never mapped so overflow still traps exactly there. */
+    if (tmp_count + 1 > MAX_VMAS) {
+        tmp_vmas_release(tmp_vmas);
+        mmu_destroy_user_pt(new_pt);
+        return -ENOEXEC;
     }
+    struct vma *sv = &tmp_vmas[tmp_count++];
+    sv->start    = USER_STACK_BASE;
+    sv->len      = USER_STACK_TOP - USER_STACK_BASE;
+    sv->prot     = PROT_READ | PROT_WRITE;
+    sv->flags    = VMA_MAP_PRIVATE | VMA_STACK;
+    sv->backing  = VMA_BACK_ZERO;
+    sv->file     = NULL;
+    sv->file_off = 0;
+    sv->file_len = 0;
 
     /* Map shared RO+X signal return trampoline page */
     void *tramp = mmu_sigtramp_page();
     if (mmu_map_user_page(new_pt, USER_SIGTRAMP_VA, VIRT_TO_PHYS(tramp),
                           MMU_USER_RO | MMU_USER_X) < 0) {
+        tmp_vmas_release(tmp_vmas);
         mmu_destroy_user_pt(new_pt);
         return -ENOMEM;
     }
     page_ref_inc(tramp);
+
+    /* Materialize the top stack pages that will hold argv/envp/auxv */
+    for (uint64_t i = 0; i < EXEC_STACK_EAGER_PAGES; i++) {
+        uint64_t va = USER_STACK_TOP - (i + 1UL) * PAGE_SIZE;
+        void *pg = palloc_zero();
+        if (!pg) {
+            tmp_vmas_release(tmp_vmas);
+            mmu_destroy_user_pt(new_pt);
+            return -ENOMEM;
+        }
+        if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), MMU_USER_RW) < 0) {
+            pfree(pg);
+            tmp_vmas_release(tmp_vmas);
+            mmu_destroy_user_pt(new_pt);
+            return -ENOMEM;
+        }
+    }
 
     uint64_t sp = USER_STACK_TOP;
     uint64_t argv_vas[17];
@@ -287,7 +324,8 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         for (int i = argc - 1; i >= 0; i--) {
             size_t len = strlen(argv[i]) + 1;
             sp -= len;
-            if (sp < USER_STACK_BASE + 512) {
+            if (sp < USER_STACK_TOP - EXEC_STACK_EAGER_PAGES * PAGE_SIZE) {
+                tmp_vmas_release(tmp_vmas);
                 mmu_destroy_user_pt(new_pt);
                 return -ENOMEM;
             }
@@ -339,7 +377,8 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
         for (int i = argc - 1; i >= 0; i--) {
             size_t len = strlen(argv[i]) + 1;
             sp -= len;
-            if (sp < USER_STACK_BASE + 256) {
+            if (sp < USER_STACK_TOP - EXEC_STACK_EAGER_PAGES * PAGE_SIZE) {
+                tmp_vmas_release(tmp_vmas);
                 mmu_destroy_user_pt(new_pt);
                 return -ENOMEM;
             }
@@ -360,13 +399,15 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
 
     /* Commit new address space */
     uint64_t *old_pt = p->pagetable;
+    struct inode *old_exec = p->exec_inode;
     p->pagetable = new_pt;
     p->abi       = is_linux_abi ? ABI_LINUX : ABI_MALIX;
     p->brk_start = ALIGN_UP(max_elf_vaddr, PAGE_SIZE);
     p->brk_end   = p->brk_start;
     p->mmap_next = USER_MMAP_BASE;
     p->clear_child_tid = 0;
-    memset(p->vmas, 0, sizeof(p->vmas));
+    memcpy(p->vmas, tmp_vmas, sizeof(p->vmas));
+    p->exec_inode = in; /* resolve() reference transfers to the process */
 
     for (int s = 0; s < NSIG; s++) {
         if (p->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
@@ -379,6 +420,11 @@ int elf_exec(struct proc *p, const char *path, char *const argv[], int argc) {
     }
     if (old_pt) {
         mmu_destroy_user_pt(old_pt);
+    }
+    if (old_exec) {
+        fs_inode_put(old_exec);
+        struct pc_key key = { old_exec->mount, old_exec->ino };
+        pagecache_evict_clean(key);
     }
     icache_flush_all();
 
