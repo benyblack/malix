@@ -1256,14 +1256,14 @@ void vm_mm_release(struct mm *m) {
     kfree(m);
 }
 
+/* Caller must hold parent->lock (proc_clone serializes the whole fork copy:
+ * pagetable + VMAs) so a sibling thread cannot break COW or install PTEs
+ * mid-copy. */
 int vm_copy_vmas(struct mm *child, struct mm *parent) {
-    uint64_t daif = spin_lock_irqsave(&parent->lock);
     if (parent->vma_cap == 0 || !parent->vmas) {
-        spin_unlock_irqrestore(&parent->lock, daif);
         return 0;
     }
     if (vm_ensure_vmas(child, parent->vma_cap) < 0) {
-        spin_unlock_irqrestore(&parent->lock, daif);
         return -ENOMEM;
     }
     memcpy(child->vmas, parent->vmas, parent->vma_cap * sizeof(struct vma));
@@ -1273,7 +1273,6 @@ int vm_copy_vmas(struct mm *child, struct mm *parent) {
             child->vmas[i].file = fs_inode_get(child->vmas[i].file);
         }
     }
-    spin_unlock_irqrestore(&parent->lock, daif);
     return 0;
 }
 

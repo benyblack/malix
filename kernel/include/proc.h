@@ -15,9 +15,13 @@
 
 /* Internal process state for a slot that finished exiting but whose kernel
  * stack is still in play, and for slots being initialized in fork/clone
- * (deliberately outside the public PSTATE_* range) */
+ * (deliberately outside the public PSTATE_* range).  PSTATE_LIMBO marks a
+ * group leader whose own thread exited while siblings live: the slot stays
+ * as the group anchor (kill/waitpid/ps must still see the process) but is
+ * never scheduled. */
 #define PSTATE_EMBRYO   32U
 #define PSTATE_DEAD     33U
+#define PSTATE_LIMBO    34U
 
 /* rt_sigaction flags (Linux values) */
 #define SA_NOCLDSTOP    0x00000001UL
@@ -155,7 +159,8 @@ struct proc {
     uint32_t           abi;
     uint32_t           cpu_id;
     int                exit_code; /* thread exit code; leader: group status */
-    uint8_t            stop_sig;  /* signal that stopped us (PSTATE_STOPPED) */
+    uint8_t            stop_sig;      /* signal that stopped us (PSTATE_STOPPED) */
+    uint8_t            group_stop_sig; /* leader: pending whole-group stop signal*/
     bool               stop_reported; /* stop already returned by waitpid */
     bool               continued; /* resumed since last waitpid report */
     bool               dying;     /* exit_group in flight: die at next check */
@@ -196,8 +201,11 @@ struct proc {
     int32_t            sig_alt_flags;
     bool               sig_on_alt;        /* currently running on altstack */
 
-    /* vfork: parent blocked until we exec or die */
+    /* vfork: parent blocked until we exec or die.  child->vfork_parent is
+     * who to wake; parent->vfork_child is the condition anchor the parent
+     * loops on (its own slot stays valid across the child's exit). */
     struct proc       *vfork_parent;
+    struct proc       *vfork_child;
 
     uintptr_t          kstack_top;
     struct trap_frame *tf;
@@ -270,6 +278,12 @@ struct file *proc_get_file(struct proc *p, int fd);
 void         proc_set_file(struct proc *p, int fd, struct file *f);
 /* Close the file occupying fd (if any) and clear the slot */
 void         proc_close_fd(struct proc *p, int fd);
+/* Sub-object lifecycle (exported for exec's sighand unshare) */
+struct sighand *sighand_create(void);
+void            sighand_release(struct sighand *sh);
+void            fdtab_release(struct fdtable *t);
+void            fsx_release(struct fs_ctx *fx);
+
 /* Working directory access (fs_ctx, CLONE_FS-shared) */
 struct inode *proc_get_cwd(struct proc *p);
 /* Swap in a new cwd (steals the caller's reference, drops the old one) */

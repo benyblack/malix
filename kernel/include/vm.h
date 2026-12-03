@@ -84,7 +84,8 @@ void      vm_mm_ref(struct mm *m);
 struct mm *vm_mm_create(void);
 
 /* Dup VMAs into a fresh mm (for fork); FILE vmas take their own inode refs.
- * Returns 0 or negative errno (child must be torn down by caller). */
+ * CALLER HOLDS parent->lock.  Returns 0 or negative errno (child must be
+ * torn down by caller). */
 int       vm_copy_vmas(struct mm *child, struct mm *parent);
 
 #endif /* MALIX_VM_H */

@@ -468,17 +468,33 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
     proc_close_cloexec_fds(p);
 
     {
+        /* Unshare first: if our sighand is still shared (thread-group
+         * siblings not yet reaped), exec must reset dispositions on a
+         * PRIVATE copy, never in place under a live sharer. */
         struct sighand *sh = p->sighand;
-        uint64_t daif = spin_lock_irqsave(&sh->lock);
-        for (int s = 0; s < NSIG; s++) {
-            if (sh->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
-                sh->sig_handlers[s] = (uint64_t)(uintptr_t)SIG_DFL;
-            }
-            sh->sig_act_flags[s] = 0;
-            sh->sig_sa_mask[s]   = 0;
-            sh->sig_restorer[s]  = 0;
+        struct sighand *nsh = sighand_create();
+        if (!nsh) {
+            kpanic("elf_commit: out of sighand memory");
         }
+        uint64_t daif = spin_lock_irqsave(&sh->lock);
+        memcpy(nsh->sig_handlers, sh->sig_handlers, sizeof(nsh->sig_handlers));
+        memcpy(nsh->sig_act_flags, sh->sig_act_flags, sizeof(nsh->sig_act_flags));
+        memcpy(nsh->sig_sa_mask, sh->sig_sa_mask, sizeof(nsh->sig_sa_mask));
+        memcpy(nsh->sig_restorer, sh->sig_restorer, sizeof(nsh->sig_restorer));
         spin_unlock_irqrestore(&sh->lock, daif);
+        p->sighand = nsh;
+        sighand_release(sh); /* drops our ref; frees at zero */
+
+        daif = spin_lock_irqsave(&p->sighand->lock);
+        for (int s = 0; s < NSIG; s++) {
+            if (p->sighand->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
+                p->sighand->sig_handlers[s] = (uint64_t)(uintptr_t)SIG_DFL;
+            }
+            p->sighand->sig_act_flags[s] = 0;
+            p->sighand->sig_sa_mask[s]   = 0;
+            p->sighand->sig_restorer[s]  = 0;
+        }
+        spin_unlock_irqrestore(&p->sighand->lock, daif);
     }
 
     p->mm = new_mm;
