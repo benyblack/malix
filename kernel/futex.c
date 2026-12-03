@@ -20,7 +20,19 @@
  * (shared mappers agree), queued in a spinlock-protected hash table.  The
  * value is re-checked under the futex lock after enqueueing and immediately
  * before sleeping, so a concurrent FUTEX_WAKE (which takes the same lock
- * after changing userspace memory) can never be lost. */
+ * after changing userspace memory) can never be lost.
+ *
+ * Wake protocol (no lost wakeups on SMP):
+ *   waker:  lock futex_lk -> unlink matching waiters, mark on_list=false,
+ *           collect them -> unlock futex_lk -> proc_lock -> for each collected
+ *           proc_wake_one_locked() -> unlock -> IPI.
+ *   waiter: enqueue under futex_lk -> unlock -> proc_lock -> check on_list ->
+ *           register SLEEPING -> swtch.
+ * Neither side ever holds futex_lk and proc_lock together, and the waker's
+ * state read happens under proc_lock, so it is serialized with the waiter's
+ * on_list check + SLEEPING store: a waker that unlinks before the waiter's
+ * check makes on_list false (waiter returns 0); one that unlinks after can
+ * only proceed to proc_wake_one_locked once the waiter is SLEEPING. */
 
 #define FUTEX_HASH_SIZE 64U
 #define FUTEX_HASH_MASK (FUTEX_HASH_SIZE - 1U)
@@ -45,18 +57,20 @@ static uint32_t futex_hash_of(uint64_t key) {
     return (uint32_t)(h >> 32) & FUTEX_HASH_MASK;
 }
 
-/* Translate uaddr through p's page tables (faulting it in) and return the
- * physical address of the 4-byte word, or 0 on failure.  write=true also
- * requires a writable mapping (FUTEX_WAKE_OP mutates the word). */
+/* Translate uaddr through p's page tables and return the physical address of
+ * the 4-byte word, or 0 on failure.  ALWAYS resolved against a writable
+ * (COW-broken) mapping, like Linux FOLL_WRITE: a FUTEX_WAIT on a not-yet-
+ * written private page must key on the private copy the first write will
+ * produce, otherwise the post-COW FUTEX_WAKE resolves a different page. */
 static uint64_t futex_key_for(struct proc *p, uint64_t uaddr, bool write) {
+    (void)write;
     if ((uaddr & 3UL) != 0) {
         return 0;
     }
-    if (vm_ensure_mapped(p, uaddr, write) < 0) {
+    if (vm_ensure_mapped(p, uaddr, true) < 0) {
         return 0;
     }
-    uint64_t pa = write ? mmu_lookup_pa_write(p->mm->pagetable, uaddr)
-                        : mmu_lookup_pa(p->mm->pagetable, uaddr);
+    uint64_t pa = mmu_lookup_pa_write(p->mm->pagetable, uaddr);
     if (!pa) {
         return 0;
     }
@@ -84,21 +98,21 @@ static void futex_unlink_locked(struct proc *p) {
     p->futex_next = NULL;
 }
 
-/* Wake up to nr waiters matching (key, bits); returns number woken.
- * futex_lk held on entry and kept held; the caller raises an IPI after
- * unlocking when *woke_out was set. */
-static int futex_wake_locked(uint64_t key, int nr, uint32_t bits, bool *woke_out) {
+/* Detach up to nr waiters matching (key, bits) from the hash and collect
+ * them; returns the count.  futex_lk held on entry and kept held.  The
+ * collected waiters are marked on_list=false but NOT yet woken: the caller
+ * wakes them under proc_lock after releasing futex_lk. */
+static int futex_collect_locked(uint64_t key, int nr, uint32_t bits,
+                                struct proc **out, int out_max) {
     int woken = 0;
     struct proc **pp = &futex_hash[futex_hash_of(key)];
-    while (*pp && woken < nr) {
+    while (*pp && woken < nr && woken < out_max) {
         struct proc *w = *pp;
         if (w->futex_key == key && (w->futex_bits & bits) != 0) {
             *pp = w->futex_next;
             w->futex_on_list = false;
             w->futex_next = NULL;
-            proc_wake_one_locked(w);
-            *woke_out = true;
-            woken++;
+            out[woken++] = w;
         } else {
             pp = &w->futex_next;
         }
@@ -106,15 +120,28 @@ static int futex_wake_locked(uint64_t key, int nr, uint32_t bits, bool *woke_out
     return woken;
 }
 
+/* Wake a batch of collected waiters under proc_lock; returns true when any
+ * thread actually transitioned SLEEPING -> RUNNABLE. */
+static bool futex_wake_batch(struct proc **out, int n) {
+    bool woke = false;
+    proc_lock_take();
+    for (int i = 0; i < n; i++) {
+        proc_wake_one_locked(out[i]);
+        woke = true;
+    }
+    proc_lock_give();
+    return woke;
+}
+
 int futex_wake_key(uint64_t key, int nr, uint32_t bits) {
     if (nr <= 0) {
         return 0;
     }
-    bool woke = false;
+    struct proc *batch[NPROC];
     uint64_t daif = spin_lock_irqsave(&futex_lk);
-    int n = futex_wake_locked(key, nr, bits, &woke);
+    int n = futex_collect_locked(key, nr, bits, batch, NPROC);
     spin_unlock_irqrestore(&futex_lk, daif);
-    if (woke) {
+    if (n > 0 && futex_wake_batch(batch, n)) {
         smp_wakeup_others();
     }
     return n;
@@ -126,7 +153,7 @@ int64_t futex_wake_addr(struct proc *p, uint64_t uaddr, int nr, uint32_t bits) {
     if (!p || !p->mm) {
         return -EINVAL;
     }
-    uint64_t key = futex_key_for(p, uaddr, false);
+    uint64_t key = futex_key_for(p, uaddr, true);
     if (!key) {
         return -EFAULT;
     }
@@ -180,7 +207,7 @@ static int64_t futex_do_wait(struct proc *p, uint64_t uaddr, uint32_t val,
             return err;
         }
     }
-    uint64_t key = futex_key_for(p, uaddr, false);
+    uint64_t key = futex_key_for(p, uaddr, true);
     if (!key) {
         return -EFAULT;
     }
@@ -199,11 +226,11 @@ static int64_t futex_do_wait(struct proc *p, uint64_t uaddr, uint32_t val,
     futex_hash[b] = p;
     spin_unlock_irqrestore(&futex_lk, daif);
 
-    /* Register as sleeping under proc_lock (taken with IRQs enabled: the
-     * swtch handoff needs intena).  A FUTEX_WAKE that raced ahead of our
-     * registration already removed us from the list (futex_lk) and its
-     * proc_wake_one blocked on proc_lock until we got here, so checking
-     * on_list under proc_lock closes the race. */
+    /* Register as sleeping under proc_lock.  A FUTEX_WAKE that raced ahead
+     * of our registration unlinked us and marked on_list=false; the waker's
+     * state read happens under proc_lock, so this check + SLEEPING store is
+     * serialized against it: either we see on_list=false and return 0, or
+     * the waker proceeds to wake us only once we are SLEEPING. */
     proc_lock_take();
     if (!p->futex_on_list) {
         proc_lock_give();
@@ -233,9 +260,10 @@ static int64_t futex_do_wait(struct proc *p, uint64_t uaddr, uint32_t val,
  * nr_requeue of the rest.  futex_lk held only inside. */
 static int64_t futex_requeue_keys(uint64_t key1, uint64_t key2,
                                   int nr_wake, int nr_requeue) {
-    bool woke = false;
+    struct proc *batch[NPROC];
     uint64_t daif = spin_lock_irqsave(&futex_lk);
-    int n = futex_wake_locked(key1, nr_wake, FUTEX_BITSET_MATCH_ANY, &woke);
+    int n = futex_collect_locked(key1, nr_wake, FUTEX_BITSET_MATCH_ANY,
+                                 batch, NPROC);
     int moved = 0;
     struct proc **pp = &futex_hash[futex_hash_of(key1)];
     while (*pp && moved < nr_requeue) {
@@ -253,7 +281,7 @@ static int64_t futex_requeue_keys(uint64_t key1, uint64_t key2,
         }
     }
     spin_unlock_irqrestore(&futex_lk, daif);
-    if (woke) {
+    if (n > 0 && futex_wake_batch(batch, n)) {
         smp_wakeup_others();
     }
     return (int64_t)n;
@@ -288,7 +316,7 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         if ((uaddr & 3UL) != 0) {
             return -EINVAL;
         }
-        uint64_t key = futex_key_for(p, uaddr, false);
+        uint64_t key = futex_key_for(p, uaddr, true);
         if (!key) {
             return -EFAULT;
         }
@@ -304,8 +332,8 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         if (nr_wake < 0 || nr_requeue < 0 || (uaddr2 & 3UL) != 0) {
             return -EINVAL;
         }
-        uint64_t key1 = futex_key_for(p, uaddr, false);
-        uint64_t key2 = futex_key_for(p, uaddr2, false);
+        uint64_t key1 = futex_key_for(p, uaddr, true);
+        uint64_t key2 = futex_key_for(p, uaddr2, true);
         if (!key1 || !key2) {
             return -EFAULT;
         }
@@ -334,7 +362,7 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
             (uaddr2 & 3UL) != 0) {
             return -EINVAL;
         }
-        uint64_t key1 = futex_key_for(p, uaddr, false);
+        uint64_t key1 = futex_key_for(p, uaddr, true);
         uint64_t key2 = futex_key_for(p, uaddr2, true);
         if (!key1 || !key2) {
             return -EFAULT;
@@ -343,6 +371,9 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
                                           : (int64_t)oparg;
         int64_t cmp_ext = (cmparg & 0x800U) ? (int64_t)(int32_t)(cmparg | 0xFFFFF000UL)
                                             : (int64_t)cmparg;
+        struct proc *batch1[NPROC];
+        struct proc *batch2[NPROC];
+        int n2 = 0;
         uint64_t daif = spin_lock_irqsave(&futex_lk);
         uint32_t oldval = futex_read_key(key2);
         uint32_t newval = oldval;
@@ -354,9 +385,8 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         case 4: newval = oldval ^ (uint32_t)op_ext; break;               /* XOR */
         }
         futex_write_key(key2, newval);
-        bool woke = false;
-        int n1 = futex_wake_locked(key1, nr_wake, FUTEX_BITSET_MATCH_ANY, &woke);
-        int n2 = 0;
+        int n1 = futex_collect_locked(key1, nr_wake, FUTEX_BITSET_MATCH_ANY,
+                                      batch1, NPROC);
         int64_t o = (int32_t)oldval;
         bool cond = false;
         switch (cmp_op) {
@@ -368,9 +398,17 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         case 5: cond = o >= cmp_ext; break;
         }
         if (cond) {
-            n2 = futex_wake_locked(key2, nr_wake2, FUTEX_BITSET_MATCH_ANY, &woke);
+            n2 = futex_collect_locked(key2, nr_wake2, FUTEX_BITSET_MATCH_ANY,
+                                      batch2, NPROC);
         }
         spin_unlock_irqrestore(&futex_lk, daif);
+        bool woke = false;
+        if (n1 > 0 && futex_wake_batch(batch1, n1)) {
+            woke = true;
+        }
+        if (n2 > 0 && futex_wake_batch(batch2, n2)) {
+            woke = true;
+        }
         if (woke) {
             smp_wakeup_others();
         }
