@@ -1,10 +1,12 @@
 #include "trap.h"
 #include "arch.h"
+#include "board.h"
 #include "gic.h"
 #include "kprintf.h"
 #include "linux_abi.h"
 #include "mmu.h"
 #include "proc.h"
+#include "psci.h"
 #include "syscall.h"
 #include "timer.h"
 #include "uart.h"
@@ -69,6 +71,12 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         proc_exit(128 + 11);
     }
 
+    if (psci_is_halting()) {
+        for (;;) {
+            cpu_wfi();
+        }
+    }
+
     kprintf("\n[EL1 synchronous exception]\n");
     dump_trap(tf, esr, far);
     kpanic("unhandled EL1 synchronous exception");
@@ -84,12 +92,12 @@ void trap_irq_handler(struct trap_frame *tf, uint64_t from_el0) {
     }
 
     bool do_yield = false;
-    if (irq == IRQ_TIMER_PHYS) {
+    if (irq == g_board.timer_irq) {
         timer_handle_irq();
         if (from_el0 && proc_current() != NULL) {
             do_yield = true;
         }
-    } else if (irq == IRQ_UART0) {
+    } else if (g_board.uart_irq != 0 && irq == g_board.uart_irq) {
         uart_handle_irq();
     } else if (irq == IRQ_SGI_WAKEUP) {
         /* Inter-processor wakeup interrupt */

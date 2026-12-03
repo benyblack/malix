@@ -8,13 +8,6 @@
 #define PHYS_TO_VIRT(pa) ((uintptr_t)(pa) + KERNEL_VA_OFFSET)
 #define VIRT_TO_PHYS(va) ((uintptr_t)(va) - KERNEL_VA_OFFSET)
 
-/* QEMU virt AArch64 physical memory layout */
-#define RAM_BASE         0x40000000UL
-#define RAM_SIZE         (128UL * 1024UL * 1024UL)
-#define RAM_END          (RAM_BASE + RAM_SIZE)
-
-#define KERNEL_BASE      0x40200000UL
-
 #define PAGE_SIZE        4096UL
 #define PAGE_SHIFT       12UL
 #define PAGE_MASK        (~(PAGE_SIZE - 1UL))
@@ -38,15 +31,8 @@
 /* Read-only executable signal return trampoline page */
 #define USER_SIGTRAMP_VA 0x7FFF0000UL
 
-/* QEMU virt MMIO bases (mapped via TTBR1_EL1 L1[0]) */
-#define GICD_BASE        PHYS_TO_VIRT(0x08000000UL)
-#define GICC_BASE        PHYS_TO_VIRT(0x08010000UL)
-#define UART0_BASE       PHYS_TO_VIRT(0x09000000UL)
-
-/* QEMU virt IRQs */
+/* Architectural SGI used for inter-processor scheduler wakeup */
 #define IRQ_SGI_WAKEUP   0U
-#define IRQ_TIMER_PHYS   30U
-#define IRQ_UART0        33U
 
 static inline uint32_t mmio_read32(uintptr_t addr) {
     return *(volatile uint32_t *)addr;

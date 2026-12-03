@@ -1,10 +1,11 @@
 KERNEL_VA_OFFSET = 0xFFFFFF8000000000;
+KERNEL_PHYS_BASE = DEFINED(KERNEL_PHYS_BASE) ? KERNEL_PHYS_BASE : 0x40200000;
 
 ENTRY(_start_phys)
 
 SECTIONS
 {
-    . = KERNEL_VA_OFFSET + 0x40200000;
+    . = KERNEL_VA_OFFSET + KERNEL_PHYS_BASE;
     __kernel_start = .;
 
     .text : AT(ADDR(.text) - KERNEL_VA_OFFSET) ALIGN(4096) {
@@ -20,7 +21,10 @@ SECTIONS
 
     .data : AT(ADDR(.data) - KERNEL_VA_OFFSET) ALIGN(4096) {
         *(.data .data.*)
+        . = ALIGN(8);
     }
+
+    __progbits_end = .;
 
     .bss : AT(ADDR(.bss) - KERNEL_VA_OFFSET) ALIGN(4096) {
         __bss_start = .;
@@ -44,6 +48,9 @@ SECTIONS
     }
 
     __kernel_end = .;
+    __progbits_size = __progbits_end - __kernel_start;
+    __image_size = __kernel_end - __kernel_start;
+    __kernel_end_phys = __kernel_end - KERNEL_VA_OFFSET;
 
     /DISCARD/ : {
         *(.comment)

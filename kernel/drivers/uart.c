@@ -1,15 +1,18 @@
 #include "uart.h"
 #include "arch.h"
+#include "board.h"
 #include "gic.h"
 #include "proc.h"
 #include "spinlock.h"
 
-#define UART_DR     (UART0_BASE + 0x000UL)
-#define UART_FR     (UART0_BASE + 0x018UL)
-#define UART_LCR_H  (UART0_BASE + 0x02CUL)
-#define UART_CR     (UART0_BASE + 0x030UL)
-#define UART_IMSC   (UART0_BASE + 0x038UL)
-#define UART_ICR    (UART0_BASE + 0x044UL)
+static uintptr_t uart_base;
+
+#define UART_DR     (uart_base + 0x000UL)
+#define UART_FR     (uart_base + 0x018UL)
+#define UART_LCR_H  (uart_base + 0x02CUL)
+#define UART_CR     (uart_base + 0x030UL)
+#define UART_IMSC   (uart_base + 0x038UL)
+#define UART_ICR    (uart_base + 0x044UL)
 
 #define UART_FR_RXFE (1U << 4)
 #define UART_FR_TXFF (1U << 5)
@@ -34,6 +37,8 @@ static uint32_t rx_tail;
 static int uart_rx_chan;
 
 void uart_init(void) {
+    uart_base = PHYS_TO_VIRT(g_board.uart_pa);
+
     spin_init(&uart_tx_lock);
     spin_init(&uart_rx_lock);
 
@@ -55,7 +60,9 @@ void uart_init(void) {
 void uart_enable_irq(void) {
     mmio_write32(UART_ICR, 0x7FFU);
     mmio_write32(UART_IMSC, UART_INT_RX | UART_INT_RT);
-    gic_enable_irq(IRQ_UART0);
+    if (g_board.uart_irq != 0) {
+        gic_enable_irq(g_board.uart_irq);
+    }
 }
 
 void uart_putc_raw(char c) {

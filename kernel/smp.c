@@ -1,5 +1,6 @@
 #include "smp.h"
 #include "arch.h"
+#include "board.h"
 #include "gic.h"
 #include "kprintf.h"
 #include "kstring.h"
@@ -90,10 +91,29 @@ void smp_init(uint32_t num_cpus) {
 
     for (uint32_t id = 1U; id < num_cpus; id++) {
         __asm__ volatile("dsb sy" ::: "memory");
-        int rc = psci_cpu_on((uint64_t)id, entry_pa, (uint64_t)id);
-        if (rc != 0) {
-            kprintf("[smp]  CPU %u PSCI_CPU_ON failed (rc=%d)\n", id, rc);
-            continue;
+        if (g_board.smp_method == SMP_METHOD_PSCI) {
+            int rc = psci_cpu_on((uint64_t)id, entry_pa, (uint64_t)id);
+            if (rc != 0) {
+                kprintf("[smp]  CPU %u PSCI_CPU_ON failed (rc=%d)\n", id, rc);
+                continue;
+            }
+        } else if (g_board.smp_method == SMP_METHOD_SPIN_TABLE) {
+            uint64_t rel_pa = (id < BOARD_MAX_CPUS) ? g_board.cpu_release_addr[id] : 0;
+            if (rel_pa == 0) {
+                kprintf("[smp]  CPU %u missing spin-table release address\n", id);
+                continue;
+            }
+            volatile uint64_t *rel = (volatile uint64_t *)PHYS_TO_VIRT(rel_pa);
+            *rel = entry_pa;
+            __asm__ volatile(
+                "dc cvac, %0\n\t"
+                "dsb sy\n\t"
+                "sev\n\t"
+                :: "r"(rel) : "memory"
+            );
+        } else {
+            kprintf("[smp]  no secondary CPU bring-up method available\n");
+            break;
         }
         for (uint64_t spin = 0; spin < 50000000UL; spin++) {
             if (cpus[id].online) {

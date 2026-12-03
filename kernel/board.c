@@ -1,0 +1,109 @@
+#include "board.h"
+#include "kstring.h"
+
+struct board g_board;
+
+void board_init_defaults(struct board *b) {
+    memset(b, 0, sizeof(*b));
+    strncpy(b->model, BOARD_DEFAULT_MODEL, sizeof(b->model) - 1);
+    b->from_fdt      = false;
+    b->ram_base      = (uint64_t)BOARD_RAM_BASE;
+    b->ram_size      = (uint64_t)BOARD_RAM_SIZE;
+    b->uart_pa       = (uint64_t)BOARD_UART_PA;
+    b->uart_irq      = (uint32_t)BOARD_UART_IRQ;
+    b->uart_is_pl011 = true;
+    b->gicd_pa       = (uint64_t)BOARD_GICD_PA;
+    b->gicc_pa       = (uint64_t)BOARD_GICC_PA;
+    b->gic_version   = (uint32_t)BOARD_GIC_VERSION;
+    b->timer_irq     = (uint32_t)BOARD_TIMER_IRQ;
+    b->num_cpus      = (uint32_t)BOARD_DEFAULT_CPUS;
+
+#if BOARD_DEFAULT_PSCI == 1
+    b->psci_method = PSCI_METHOD_HVC;
+    b->smp_method  = SMP_METHOD_PSCI;
+#elif BOARD_DEFAULT_PSCI == 2
+    b->psci_method = PSCI_METHOD_SMC;
+    b->smp_method  = SMP_METHOD_PSCI;
+#else
+    b->psci_method = PSCI_METHOD_NONE;
+#if BOARD_DEFAULT_SPIN_TBL
+    b->smp_method  = SMP_METHOD_SPIN_TABLE;
+    for (uint32_t i = 0; i < BOARD_MAX_CPUS; i++) {
+        b->cpu_release_addr[i] = (uint64_t)BOARD_SPIN_TABLE_BASE + (uint64_t)i * 8UL;
+    }
+#else
+    b->smp_method  = SMP_METHOD_NONE;
+#endif
+#endif
+
+#if BOARD_HAS_DEF_VIRTIO
+    b->num_virtio = BOARD_VIRTIO_COUNT;
+    for (uint32_t i = 0; i < BOARD_VIRTIO_COUNT && i < FDT_MAX_VIRTIO; i++) {
+        b->virtio[i].base = (uint64_t)BOARD_VIRTIO_BASE + (uint64_t)i * (uint64_t)BOARD_VIRTIO_STRIDE;
+        b->virtio[i].size = (uint64_t)BOARD_VIRTIO_STRIDE;
+        b->virtio[i].irq  = (uint32_t)BOARD_VIRTIO_IRQ0 + i;
+    }
+#else
+    b->num_virtio = 0;
+#endif
+}
+
+void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
+    if (!b || !bi || !bi->valid) {
+        return;
+    }
+
+    b->from_fdt = true;
+
+    if (bi->model[0] != '\0') {
+        strncpy(b->model, bi->model, sizeof(b->model) - 1);
+        b->model[sizeof(b->model) - 1] = '\0';
+    }
+    if (bi->ram_size > 0) {
+        b->ram_base = bi->ram_base;
+        b->ram_size = bi->ram_size;
+    }
+    if (bi->uart_base != 0) {
+        b->uart_pa       = bi->uart_base;
+        b->uart_irq      = bi->uart_irq;
+        b->uart_is_pl011 = bi->uart_is_pl011;
+    }
+    if (bi->gicd_base != 0) {
+        b->gicd_pa     = bi->gicd_base;
+        b->gicc_pa     = bi->gicc_base;
+        b->gic_version = bi->gic_version;
+    }
+    if (bi->timer_irq != 0) {
+        b->timer_irq = bi->timer_irq;
+    }
+    if (bi->num_cpus > 0) {
+        b->num_cpus = bi->num_cpus;
+    }
+
+    if (bi->psci_method == FDT_PSCI_HVC) {
+        b->psci_method = PSCI_METHOD_HVC;
+        b->smp_method  = SMP_METHOD_PSCI;
+    } else if (bi->psci_method == FDT_PSCI_SMC) {
+        b->psci_method = PSCI_METHOD_SMC;
+        b->smp_method  = SMP_METHOD_PSCI;
+    } else if (bi->has_spin_table) {
+        b->psci_method = PSCI_METHOD_NONE;
+        b->smp_method  = SMP_METHOD_SPIN_TABLE;
+        for (uint32_t i = 0; i < BOARD_MAX_CPUS && i < FDT_MAX_CPUS; i++) {
+            b->cpu_release_addr[i] = bi->cpu_release_addr[i];
+        }
+    } else {
+        b->psci_method = PSCI_METHOD_NONE;
+    }
+
+    /* Use FDT-enumerated virtio-mmio slots (may be 0 on non-virt boards) */
+    b->num_virtio = bi->num_virtio;
+    if (b->num_virtio > FDT_MAX_VIRTIO) {
+        b->num_virtio = FDT_MAX_VIRTIO;
+    }
+    for (uint32_t i = 0; i < b->num_virtio; i++) {
+        b->virtio[i].base = bi->virtio[i].base;
+        b->virtio[i].size = bi->virtio[i].size;
+        b->virtio[i].irq  = bi->virtio[i].irq;
+    }
+}

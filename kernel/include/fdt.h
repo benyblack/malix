@@ -4,6 +4,11 @@
 #include <malix/types.h>
 
 #define FDT_MAX_VIRTIO 32
+#define FDT_MAX_CPUS   16
+
+#define FDT_PSCI_NONE  0U
+#define FDT_PSCI_HVC   1U
+#define FDT_PSCI_SMC   2U
 
 struct fdt_virtio_dev {
     uint64_t base;
@@ -25,6 +30,10 @@ struct fdt_board_info {
     char     model[64];
     struct fdt_virtio_dev virtio[FDT_MAX_VIRTIO];
     uint32_t num_virtio;
+    uint32_t timer_irq;                      /* Non-secure physical timer PPI, or 0 */
+    uint32_t psci_method;                    /* FDT_PSCI_NONE / HVC / SMC */
+    bool     has_spin_table;                 /* True if cpus use enable-method="spin-table" */
+    uint64_t cpu_release_addr[FDT_MAX_CPUS]; /* Spin-table cpu-release-addr per CPU */
 };
 
 bool     fdt_valid(const void *dtb);

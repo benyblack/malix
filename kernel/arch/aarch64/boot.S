@@ -1,9 +1,24 @@
+#include "board.h"
+
 .section .text.boot
 .global _start
 .global _secondary_entry
 
 _start:
-    /* Save DTB physical pointer passed by QEMU in x0 */
+    /* Standard 64-byte ARM64 Linux Image header */
+    b       _start_entry            /* 0x00: code0 - jump over header */
+    .word   0                       /* 0x04: code1 */
+    .quad   0                       /* 0x08: text_offset = 0 */
+    .quad   __image_size            /* 0x10: image_size (includes .bss & boot stacks) */
+    .quad   (1 << 1)                /* 0x18: flags (LE, 4 KiB page size) */
+    .quad   0                       /* 0x20: res2 */
+    .quad   0                       /* 0x28: res3 */
+    .quad   0                       /* 0x30: res4 */
+    .ascii  "ARM\x64"               /* 0x38: magic ("ARM\x64") */
+    .word   0                       /* 0x3c: res5 */
+
+_start_entry:
+    /* Save DTB physical pointer passed by bootloader/QEMU in x0 */
     mov x19, x0
 
     /* Park secondary CPUs */
@@ -11,12 +26,21 @@ _start:
     and x1, x1, #0xFF
     cbnz x1, .Lhalt
 
+    /* Capture actual load physical address and entry exception level */
+    adr x20, _start
+    mrs x21, CurrentEL
+    lsr x21, x21, #2
+    and x21, x21, #3
+
     /* Drop from EL2 to EL1 if booted in EL2 */
-    mrs x1, CurrentEL
-    lsr x1, x1, #2
-    and x1, x1, #3
-    cmp x1, #2
+    cmp x21, #2
     b.ne .Lel1_entry
+
+    /* Propagate hardware MIDR/MPIDR to virtual EL1 view */
+    mrs x1, midr_el1
+    msr vpidr_el2, x1
+    mrs x1, mpidr_el1
+    msr vmpidr_el2, x1
 
     /* Configure EL1 as AArch64 */
     mov x1, #(1 << 31)
@@ -54,6 +78,106 @@ _start:
     msr cpacr_el1, x1
     isb
 
+    /* Position-independent DTB overlap protection and self-relocation */
+    ldr x22, =_start_phys
+    ldr x23, =__progbits_size
+    ldr x25, =__kernel_end_phys
+
+    /* Validate x19 (DTB PA) before reading: 4-byte aligned and inside RAM window */
+    tst x19, #3
+    b.ne .Ldtb_ok
+#if BOARD_RAM_BASE != 0
+    ldr x1, =BOARD_RAM_BASE
+    cmp x19, x1
+    b.lo .Ldtb_ok
+#endif
+    mov x1, #0xC0000000
+    cmp x19, x1
+    b.hs .Ldtb_ok
+
+    /* Check FDT magic 0xd00dfeed (big-endian u32 at offset 0) */
+    ldr w1, [x19]
+    rev w1, w1
+    movz w2, #0xfeed
+    movk w2, #0xd00d, lsl #16
+    cmp w1, w2
+    b.ne .Ldtb_ok
+
+    /* Read big-endian totalsize at offset 4 */
+    ldr w2, [x19, #4]
+    rev w2, w2
+    cmp w2, #40
+    b.lo .Ldtb_ok
+    mov x3, #0x01000000
+    cmp x2, x3
+    b.hi .Ldtb_ok
+
+    /* Check if [x19, x19 + totalsize) overlaps [link_pa, kernel_end_pa) */
+    cmp x19, x25
+    b.hs .Ldtb_ok
+    add x3, x19, x2
+    cmp x3, x22
+    b.ls .Ldtb_ok
+
+    /* Overlap detected: relocate DTB right after max(kernel_end_pa, load_pa + progbits_size) */
+    add x4, x20, x23
+    cmp x4, x25
+    csel x4, x4, x25, hi
+    add x4, x4, #4095
+    and x4, x4, #~4095
+
+    /* Backward byte copy (dst > src is guaranteed) */
+    mov x5, x2
+.Ldtb_copy:
+    cbz x5, .Ldtb_copy_done
+    sub x5, x5, #1
+    ldrb w6, [x19, x5]
+    strb w6, [x4, x5]
+    b .Ldtb_copy
+.Ldtb_copy_done:
+    mov x19, x4
+
+.Ldtb_ok:
+    /* Relocate PROGBITS [load_pa, load_pa + progbits_size) -> link_pa if delta != 0 */
+    cmp x20, x22
+    b.eq .Lreloc_done
+    b.lo .Lcopy_backward
+
+    /* dst < src: copy forward */
+    mov x1, x20
+    mov x2, x22
+    mov x3, x23
+.Lcopy_fwd:
+    cbz x3, .Lcopy_done
+    ldr x4, [x1], #8
+    str x4, [x2], #8
+    sub x3, x3, #8
+    b .Lcopy_fwd
+
+.Lcopy_backward:
+    /* dst > src: copy backward */
+    add x1, x20, x23
+    add x2, x22, x23
+    mov x3, x23
+.Lcopy_bwd:
+    cbz x3, .Lcopy_done
+    ldr x4, [x1, #-8]!
+    str x4, [x2, #-8]!
+    sub x3, x3, #8
+    b .Lcopy_bwd
+
+.Lcopy_done:
+    dsb sy
+    ic iallu
+    dsb sy
+    isb
+    /* Jump to relocated copy at link_pa */
+    adr x1, .Lreloc_done
+    sub x1, x1, x20
+    add x1, x1, x22
+    br  x1
+
+.Lreloc_done:
     /* Compute physical addresses of early L1 page tables via PC-relative adrp */
     adrp x0, early_ttbr0_l1
     add  x0, x0, :lo12:early_ttbr0_l1
@@ -82,24 +206,40 @@ _start:
     ldr x2, =0x0060000000000401
     ldr x3, =0x0040000000000705
 
-    /* Early identity map in TTBR0: L1[1] -> PA 0x40000000 (1 GiB Normal WB RAM) */
-    mov x4, #0x40000000
+    /* Early identity map in TTBR0: 1 GiB Normal WB RAM covering BOARD_KERNEL_BASE */
+    mov x4, #(BOARD_TTBR0_L1_SLOT << 30)
     orr x5, x4, x3
-    str x5, [x0, #(1 * 8)]
+    str x5, [x0, #(BOARD_TTBR0_L1_SLOT * 8)]
 
-    /* High-half kernel direct map in TTBR1:
-     * L1[0]: 0xFFFFFF80_00000000 -> PA 0x00000000 (1 GiB Device MMIO)
-     * L1[1]: 0xFFFFFF80_40000000 -> PA 0x40000000 (1 GiB Normal WB RAM)
-     * L1[2]: 0xFFFFFF80_80000000 -> PA 0x80000000 (1 GiB Normal WB RAM)
-     * L1[3]: 0xFFFFFF80_C0000000 -> PA 0xC0000000 (1 GiB Device MMIO)
-     */
+    /* High-half kernel direct map in TTBR1 (PA 0..4 GiB, per-board RAM vs Device layout) */
+#if BOARD_L1_0_IS_RAM
+    str x3, [x1, #(0 * 8)]
+#else
     str x2, [x1, #(0 * 8)]
-    str x5, [x1, #(1 * 8)]
-    mov x4, #0x80000000
+#endif
+
+    mov x4, #0x40000000
+#if BOARD_L1_1_IS_RAM
     orr x5, x4, x3
-    str x5, [x1, #(2 * 8)]
-    mov x4, #0xC0000000
+#else
     orr x5, x4, x2
+#endif
+    str x5, [x1, #(1 * 8)]
+
+    mov x4, #0x80000000
+#if BOARD_L1_2_IS_RAM
+    orr x5, x4, x3
+#else
+    orr x5, x4, x2
+#endif
+    str x5, [x1, #(2 * 8)]
+
+    mov x4, #0xC0000000
+#if BOARD_L1_3_IS_RAM
+    orr x5, x4, x3
+#else
+    orr x5, x4, x2
+#endif
     str x5, [x1, #(3 * 8)]
 
     /* MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WB WA) */
@@ -152,18 +292,21 @@ _start:
     b .Lbss_loop
 .Lbss_done:
 
-    /* Enter C kernel with DTB physical pointer in x0 */
+    /* Enter C kernel with (dtb_pa, load_pa, entry_el) */
     mov x0, x19
+    mov x1, x20
+    mov x2, x21
     bl kmain
 
 .Lhalt:
     wfe
     b .Lhalt
 
-/* Secondary CPU entry point invoked by PSCI CPU_ON with cpu_id in x0 */
+/* Secondary CPU entry point (PSCI CPU_ON or spin-table) */
 _secondary_entry:
-    /* Save cpu_id (context_id) in callee-saved x19 */
-    mov x19, x0
+    /* Derive CPU id from MPIDR_EL1 Aff0 (works for both PSCI and spin-table) */
+    mrs x19, mpidr_el1
+    and x19, x19, #0xFF
 
     /* Drop from EL2 to EL1 if started in EL2 */
     mrs x1, CurrentEL
@@ -171,6 +314,11 @@ _secondary_entry:
     and x1, x1, #3
     cmp x1, #2
     b.ne .Lsec_el1_entry
+
+    mrs x1, midr_el1
+    msr vpidr_el2, x1
+    mrs x1, mpidr_el1
+    msr vmpidr_el2, x1
 
     mov x1, #(1 << 31)
     msr hcr_el2, x1
