@@ -34,6 +34,9 @@ struct fdt_board_info {
     uint32_t psci_method;                    /* FDT_PSCI_NONE / HVC / SMC */
     bool     has_spin_table;                 /* True if cpus use enable-method="spin-table" */
     uint64_t cpu_release_addr[FDT_MAX_CPUS]; /* Spin-table cpu-release-addr per CPU */
+    uint64_t pci_ecam_base;                  /* Generic PCIe ECAM base, or 0 */
+    uint64_t pci_mmio32_base;                /* PCI MMIO32 window base, or 0 */
+    uint64_t pci_mmio64_base;                /* PCI MMIO64 window base, or 0 */
 };
 
 bool     fdt_valid(const void *dtb);

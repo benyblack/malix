@@ -69,6 +69,9 @@ class FdtBoardInfo(ctypes.Structure):
         ("psci_method", ctypes.c_uint32),
         ("has_spin_table", ctypes.c_bool),
         ("cpu_release_addr", ctypes.c_uint64 * 16),
+        ("pci_ecam_base", ctypes.c_uint64),
+        ("pci_mmio32_base", ctypes.c_uint64),
+        ("pci_mmio64_base", ctypes.c_uint64),
     ]
 
 lib = ctypes.CDLL("/tmp/libfdt.so")
@@ -222,5 +225,96 @@ assert bi2.psci_method == FDT_PSCI_NONE
 assert bi2.has_spin_table is True
 assert [bi2.cpu_release_addr[i] for i in range(4)] == [0xd8, 0xe0, 0xe8, 0xf0]
 print("[pass] RPi4 ranges, timer, and spin-table assertions passed")
+
+# Test 3: synthetic Apple Virtualization.framework DTB (GICv3, PCI ECAM + MMIO32/64, hypervisor model, no PL011)
+strings3 = bytearray()
+str_map3 = {}
+def add_str3(s: str) -> int:
+    if s not in str_map3:
+        str_map3[s] = len(strings3)
+        strings3.extend(s.encode("ascii") + b"\x00")
+    return str_map3[s]
+
+st3 = bytearray()
+def begin_node3(name: str) -> None:
+    st3.extend(struct.pack(">I", FDT_BEGIN_NODE))
+    st3.extend(name.encode("ascii") + b"\x00")
+    align4(st3)
+def end_node3() -> None:
+    st3.extend(struct.pack(">I", FDT_END_NODE))
+def prop3(name: str, data: bytes) -> None:
+    st3.extend(struct.pack(">III", FDT_PROP, len(data), add_str3(name)))
+    st3.extend(data)
+    align4(st3)
+
+begin_node3("")
+prop3("#address-cells", u32(2))
+prop3("#size-cells", u32(2))
+begin_node3("hypervisor")
+prop3("compatible", b"apple,virtualization-generic-platform\x00")
+end_node3()
+begin_node3("memory@70000000")
+prop3("device_type", b"memory\x00")
+prop3("reg", u64(0x70000000, 0x08000000))
+end_node3()
+begin_node3("cpus")
+prop3("#address-cells", u32(2))
+prop3("#size-cells", u32(0))
+for i in range(2):
+    begin_node3(f"cpu@{i}")
+    prop3("device_type", b"cpu\x00")
+    prop3("reg", u64(i))
+    prop3("enable-method", b"psci\x00")
+    end_node3()
+end_node3()
+begin_node3("psci")
+prop3("compatible", b"arm,psci-0.2\x00")
+prop3("method", b"hvc\x00")
+end_node3()
+begin_node3("timer")
+prop3("compatible", b"arm,armv8-timer\x00")
+prop3("interrupts", u32(1, 13, 0xF08, 1, 14, 0xF08, 1, 11, 0xF08, 1, 10, 0xF08))
+end_node3()
+begin_node3("intc@10000000")
+prop3("compatible", b"arm,gic-v3\x00")
+prop3("reg", u64(0x10000000, 0x10000, 0x10010000, 0x40000))
+end_node3()
+begin_node3("pcie@40000000")
+prop3("compatible", b"pci-host-ecam-generic\x00")
+prop3("#address-cells", u32(3))
+prop3("#size-cells", u32(2))
+prop3("reg", u64(0x40000000, 0x10000000))
+prop3("ranges",
+      u32(0x01000000, 0, 0x6FFF0000, 0, 0x6FFF0000, 0, 0x10000) +
+      u32(0x02000000, 0, 0x50000000, 0, 0x50000000, 0, 0x1FFF0000) +
+      u32(0x43000000, 1, 0x00000000, 1, 0x00000000, 0, 0x40000000))
+end_node3()
+end_node3()
+st3.extend(struct.pack(">I", FDT_END))
+
+off_struct3 = hdr_size + len(rsvmap)
+off_strings3 = off_struct3 + len(st3)
+total3 = off_strings3 + len(strings3)
+hdr3 = struct.pack(">10I", FDT_MAGIC, total3, off_struct3, off_strings3, hdr_size,
+                   17, 16, 0, len(strings3), len(st3))
+vz_buf = ctypes.create_string_buffer(bytes(hdr3 + rsvmap + st3 + strings3))
+
+bi3 = FdtBoardInfo()
+assert lib.fdt_valid(vz_buf)
+assert lib.fdt_parse_board(vz_buf, ctypes.byref(bi3)) == 0
+print(f"[applevz] model={bi3.model.decode()!r} ram={hex(bi3.ram_base)}+{hex(bi3.ram_size)} "
+      f"cpus={bi3.num_cpus} uart={hex(bi3.uart_base)}(pl011={bi3.uart_is_pl011}) "
+      f"gicv{bi3.gic_version}(d={hex(bi3.gicd_base)},r={hex(bi3.gicc_base)}) "
+      f"pci=(ecam={hex(bi3.pci_ecam_base)},m32={hex(bi3.pci_mmio32_base)},m64={hex(bi3.pci_mmio64_base)})")
+
+assert bi3.model.decode() == "apple,virtualization-generic-platform"
+assert bi3.ram_base == 0x70000000 and bi3.ram_size == 0x08000000
+assert bi3.uart_base == 0 and bi3.uart_is_pl011 is False
+assert bi3.gic_version == 3 and bi3.gicd_base == 0x10000000 and bi3.gicc_base == 0x10010000
+assert bi3.num_cpus == 2 and bi3.timer_irq == 30 and bi3.psci_method == FDT_PSCI_HVC
+assert bi3.pci_ecam_base == 0x40000000
+assert bi3.pci_mmio32_base == 0x50000000
+assert bi3.pci_mmio64_base == 0x100000000
+print("[pass] Apple VZ GICv3, PCI ECAM/ranges, hypervisor model, and no-PL011 assertions passed")
 print("All FDT tests passed!")
 PY

@@ -80,11 +80,13 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
         kprintf("[boot] relocated image 0x%lx -> 0x%lx (%lu bytes)\n",
                 load_pa, link_pa, progbits_sz);
     }
-    kprintf("[fdt]  model=\"%s\" ram=0x%lx+0x%lx uart=0x%lx(irq %u) gicv%u(d=0x%lx,c=0x%lx) cpus=%u virtio=%u %s%s\n",
+    kprintf("[fdt]  model=\"%s\" ram=0x%lx+0x%lx uart=0x%lx(irq %u) gicv%u(d=0x%lx,%c=0x%lx) cpus=%u virtio=%u %s%s\n",
             g_board.model,
             g_board.ram_base, g_board.ram_size,
             g_board.uart_pa, g_board.uart_irq,
-            g_board.gic_version, g_board.gicd_pa, g_board.gicc_pa,
+            g_board.gic_version, g_board.gicd_pa,
+            g_board.gic_version == 3U ? 'r' : 'c',
+            g_board.gic_version == 3U ? g_board.gicr_pa : g_board.gicc_pa,
             num_cpus, g_board.num_virtio,
             board_smp_desc(&g_board),
             g_board.from_fdt ? "" : " (defaults)");
@@ -104,8 +106,10 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     gic_init();
     uart_enable_irq();
     timer_init();
-    kprintf("[irq]  GICv%u + PL011 UART (IRQ %u) + Generic Timer (IRQ %u, %u Hz)\n",
-            g_board.gic_version, g_board.uart_irq, g_board.timer_irq, TIMER_HZ);
+    kprintf("[irq]  GICv%u + %s (IRQ %u) + Generic Timer (IRQ %u, %u Hz)\n",
+            g_board.gic_version,
+            g_board.uart_is_pl011 ? "PL011 UART" : "VirtIO-PCI Console",
+            g_board.uart_irq, g_board.timer_irq, TIMER_HZ);
 
     size_t initrd_size = (size_t)(__initrd_end - __initrd_start);
     fs_init(__initrd_start, initrd_size);

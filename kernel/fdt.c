@@ -52,6 +52,8 @@ struct fdt_node_ctx {
     uint32_t         reg_len;
     const uint8_t   *interrupts;
     uint32_t         interrupts_len;
+    const uint8_t   *ranges_prop;
+    uint32_t         ranges_len;
 };
 
 static uint32_t be32(const uint8_t *p) {
@@ -200,6 +202,20 @@ static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board
         return;
     }
 
+    /* Hypervisor compatible string as fallback model when root has no model */
+    if ((strcmp(node->name, "hypervisor") == 0 ||
+         strncmp(node->name, "hypervisor@", 11) == 0) &&
+        out->model[0] == '\0' && node->compat && node->compat_len > 0) {
+        const char *s = (const char *)node->compat;
+        size_t slen = strnlen(s, node->compat_len);
+        if (slen > 0) {
+            size_t copy = slen < sizeof(out->model) - 1 ? slen : sizeof(out->model) - 1;
+            memcpy(out->model, s, copy);
+            out->model[copy] = '\0';
+        }
+        return;
+    }
+
     if (!node->compat || !node->reg || entry_bytes == 0 || node->reg_len < entry_bytes) {
         return;
     }
@@ -220,8 +236,9 @@ static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board
         return;
     }
 
-    /* Interrupt controller (GICv2 / GIC-400 / GICv3) */
-    bool is_gicv3 = compat_contains(node->compat, node->compat_len, "arm,gic-v3");
+    /* Interrupt controller (GICv2 / GIC-400 / GICv3; ignore GICv3 ITS child nodes) */
+    bool is_gicv3 = compat_contains(node->compat, node->compat_len, "arm,gic-v3") &&
+                    !compat_contains(node->compat, node->compat_len, "arm,gic-v3-its");
     bool is_gicv2 = compat_contains(node->compat, node->compat_len, "arm,cortex-a15-gic") ||
                     compat_contains(node->compat, node->compat_len, "arm,gic-400");
     if (is_gicv3 || is_gicv2) {
@@ -241,6 +258,33 @@ static void process_node(struct fdt_node_ctx *stack, int depth, struct fdt_board
             vd->base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
             vd->size = read_cells(node->reg + p_ac * 4U, p_sc);
             vd->irq  = parse_gic_irq(node->interrupts, node->interrupts_len);
+        }
+        return;
+    }
+
+    /* Generic PCIe ECAM host bridge */
+    if (compat_contains(node->compat, node->compat_len, "pci-host-ecam-generic")) {
+        out->pci_ecam_base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
+        if (node->ranges_prop && node->ranges_len > 0 && node->addr_cells == 3U) {
+            uint32_t c_ac = node->addr_cells;
+            uint32_t c_sc = node->size_cells;
+            uint32_t rbytes = (c_ac + p_ac + c_sc) * 4U;
+            if (rbytes > 0) {
+                uint32_t off = 0;
+                while (off + rbytes <= node->ranges_len) {
+                    uint32_t phys_hi = be32(node->ranges_prop + off);
+                    uint32_t space   = (phys_hi >> 24) & 0x3U;
+                    uint64_t cpu_addr = translate_addr(
+                        stack, depth,
+                        read_cells(node->ranges_prop + off + c_ac * 4U, p_ac));
+                    if (space == 2U && out->pci_mmio32_base == 0) {
+                        out->pci_mmio32_base = cpu_addr;
+                    } else if (space == 3U && out->pci_mmio64_base == 0) {
+                        out->pci_mmio64_base = cpu_addr;
+                    }
+                    off += rbytes;
+                }
+            }
         }
     }
 }
@@ -357,13 +401,15 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
             } else if (strcmp(pname, "#size-cells") == 0 && plen == 4) {
                 ctx->size_cells = be32(val);
             } else if (strcmp(pname, "ranges") == 0) {
+                ctx->ranges_prop = val;
+                ctx->ranges_len  = plen;
                 ctx->has_ranges = true;
                 ctx->num_ranges = 0;
                 uint32_t p_ac = (depth > 0) ? stack[depth - 1].addr_cells : 2U;
                 uint32_t c_ac = ctx->addr_cells;
                 uint32_t c_sc = ctx->size_cells;
                 uint32_t rbytes = (c_ac + p_ac + c_sc) * 4U;
-                if (rbytes > 0 && plen > 0) {
+                if (c_ac <= 2U && rbytes > 0 && plen > 0) {
                     uint32_t off = 0;
                     while (off + rbytes <= plen && ctx->num_ranges < FDT_MAX_RANGES) {
                         struct fdt_range *r = &ctx->ranges[ctx->num_ranges++];

@@ -11,12 +11,16 @@ void board_init_defaults(struct board *b) {
     b->ram_size      = (uint64_t)BOARD_RAM_SIZE;
     b->uart_pa       = (uint64_t)BOARD_UART_PA;
     b->uart_irq      = (uint32_t)BOARD_UART_IRQ;
-    b->uart_is_pl011 = true;
+    b->uart_is_pl011 = (BOARD_UART_IS_PL011 != 0);
     b->gicd_pa       = (uint64_t)BOARD_GICD_PA;
     b->gicc_pa       = (uint64_t)BOARD_GICC_PA;
+    b->gicr_pa       = (uint64_t)BOARD_GICR_PA;
     b->gic_version   = (uint32_t)BOARD_GIC_VERSION;
     b->timer_irq     = (uint32_t)BOARD_TIMER_IRQ;
     b->num_cpus      = (uint32_t)BOARD_DEFAULT_CPUS;
+    b->pci_ecam_pa   = (uint64_t)BOARD_PCI_ECAM_PA;
+    b->pci_mmio32_pa = (uint64_t)BOARD_PCI_MMIO32_PA;
+    b->pci_mmio64_pa = (uint64_t)BOARD_PCI_MMIO64_PA;
 
 #if BOARD_DEFAULT_PSCI == 1
     b->psci_method = PSCI_METHOD_HVC;
@@ -67,11 +71,25 @@ void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
         b->uart_pa       = bi->uart_base;
         b->uart_irq      = bi->uart_irq;
         b->uart_is_pl011 = bi->uart_is_pl011;
+    } else if (!BOARD_UART_IS_PL011) {
+        b->uart_pa       = 0;
+        b->uart_irq      = 0;
+        b->uart_is_pl011 = false;
     }
     if (bi->gicd_base != 0) {
         b->gicd_pa     = bi->gicd_base;
         b->gicc_pa     = bi->gicc_base;
+        b->gicr_pa     = (bi->gic_version == 3U) ? bi->gicc_base : 0;
         b->gic_version = bi->gic_version;
+    }
+    if (bi->pci_ecam_base != 0) {
+        b->pci_ecam_pa = bi->pci_ecam_base;
+    }
+    if (bi->pci_mmio32_base != 0) {
+        b->pci_mmio32_pa = bi->pci_mmio32_base;
+    }
+    if (bi->pci_mmio64_base != 0) {
+        b->pci_mmio64_pa = bi->pci_mmio64_base;
     }
     if (bi->timer_irq != 0) {
         b->timer_irq = bi->timer_irq;
