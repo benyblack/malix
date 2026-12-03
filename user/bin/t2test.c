@@ -67,7 +67,12 @@ static int test_demand_mmap(void) {
         printf("FAIL: munmap leaked %lu pages\n", base - after_unmap);
         return 1;
     }
-    puts("[t2test] PASS demand_mmap");
+    /* Concrete lazy-allocation evidence (page counts, not just PASS/FAIL):
+     * mmap() itself must not consume a single page; the sparse touch consumes
+     * only the touched data pages plus page tables; munmap frees everything. */
+    printf("[t2test] PASS demand_mmap (mmap up front=%lu, sparse touch=%lu pages, "
+           "munmap leak=%lu)\n",
+           base - after_map, base - after_touch, base - after_unmap);
     return 0;
 }
 
