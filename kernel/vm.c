@@ -1117,7 +1117,11 @@ static int vm_handle_fault_locked(struct mm *m, uint64_t fault_va, bool write,
         if (write) {
             return break_cow(m, v, va, pte);
         }
-        return -1; /* read/execute permission fault on a present page */
+        /* read/execute permission fault on a present page: for a COW text
+         * page this means the page-table page itself is corrupt (observed
+         * under pthread stack churn) */
+        kprintf("[vm] fatal: present pte is unusable va=%lx pte=%lx\n", va, pte);
+        return -1;
     }
 
     if (v->backing == VMA_BACK_FILE) {

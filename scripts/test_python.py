@@ -51,6 +51,47 @@ assert sorted(order) == list(range(8)), order
 print("threads-ok", got)
 """
 
+STRESS_PY = '''import sys, threading, queue
+sys.setswitchinterval(1e-6)
+# 50 threads doing lock/condvar/Queue work and joining
+lock = threading.Lock()
+cond = threading.Condition(lock)
+qq = queue.Queue()
+state = {"n": 0, "done": 0}
+
+def cond_worker(i):
+    for _ in range(20):
+        with cond:
+            state["n"] += 1
+            cond.notify_all()
+    with lock:
+        state["done"] += 1
+        qq.put(i)
+
+ts = [threading.Thread(target=cond_worker, args=(i,)) for i in range(50)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+assert state["done"] == 50, state
+assert qq.qsize() == 50
+assert state["n"] == 50 * 20, state
+print("stress50-ok", state["n"])
+
+# 2000x Thread(noop).start()+join under a tiny switch interval
+for i in range(2000):
+    t = threading.Thread(target=lambda: None)
+    t.start()
+    t.join()
+print("join2000-ok")
+
+# daemon threads + main exit
+daemons = [threading.Thread(target=lambda: None, daemon=True) for _ in range(20)]
+for d in daemons:
+    d.start()
+print("daemon-ok")
+'''
+
 JSON_PY = """import json
 d = {"n": [i * i for i in range(10)], "s": "malix", "pi": 3.125}
 print(json.dumps(d))
@@ -122,6 +163,25 @@ print("openpty-ok")
 """
 
 
+def image_source_stamp() -> str:
+    """Stamp of everything that goes into the image (for cache invalidation)."""
+    import hashlib
+    h = hashlib.sha256()
+    for path in ("/usr/bin/python3.13", "/bin/bash", "/bin/dash", "/bin/busybox"):
+        st = os.stat(path)
+        h.update(f"{path}:{st.st_size}:{st.st_mtime_ns}".encode())
+    h.update(str(len(os.listdir("/usr/lib/python3.13"))).encode())
+    for lib in ("libc.so.6", "libm.so.6", "libtinfo.so.6", "libz.so.1", "libexpat.so.1"):
+        try:
+            st = os.stat(os.path.realpath(
+                f"/lib/aarch64-linux-gnu/{lib}" if lib.startswith("libz") is False
+                else f"/usr/lib/aarch64-linux-gnu/{lib}"))
+            h.update(f"{lib}:{st.st_size}".encode())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
 def build_python_disk(disk_path: str) -> None:
     """Stage a >= 192 MiB ext2 image with Debian python3 + bash/dash/busybox."""
     pybin = "/usr/bin/python3.13"
@@ -158,6 +218,7 @@ def build_python_disk(disk_path: str) -> None:
         for name, body in (("t_threads.py", THREADS_PY), ("t_json.py", JSON_PY),
                            ("t_io.py", IO_PY), ("t_outbound.py", OUTBOUND_PY),
                            ("t_inbound.py", INBOUND_PY), ("t_subproc.py", SUBPROC_PY),
+                           ("t_stress.py", STRESS_PY),
                            ("t_pty_roundtrip.py", PTY_PY)):
             with open(os.path.join(tmp, "py_tests", name), "w") as f:
                 f.write(body)
@@ -335,7 +396,20 @@ def main() -> int:
     kernel_elf = args[0]
 
     disk_img = "/tmp/malix_python.img"
-    build_python_disk(disk_img)
+    stamp_file = "/tmp/malix_python.img.stamp"
+    want_stamp = image_source_stamp() + ":" + str(IMAGE_MB)
+    have_stamp = ""
+    try:
+        with open(stamp_file) as f:
+            have_stamp = f.read().strip()
+    except OSError:
+        pass
+    if os.path.exists(disk_img) and have_stamp == want_stamp:
+        print("[test-python] reusing cached image /tmp/malix_python.img")
+    else:
+        build_python_disk(disk_img)
+        with open(stamp_file, "w") as f:
+            f.write(want_stamp)
 
     host_server = HostHttpServer(18181)
     vm = QemuSession(kernel_elf, disk_img, ncpus=smp)
@@ -363,23 +437,20 @@ def main() -> int:
                    timeout=300.0)
         print("[pass] 2. json + comprehension + floats", flush=True)
 
-        # 3. threading: 8 workers, Lock + queue.Queue + join (futex/clone).
-        # KNOWN ISSUE (Track 3B): pthread create/exit/join and the futex
-        # layer work (verified by a static pthread C binary), but CPython's
-        # condvar/event wake on the bootstrap path loses one wakeup, so
-        # Thread.start() can hang. Reported as SKIP, not PASS.
-        try:
-            vm.run_cmd(f"{PY} -B /disk/py_tests/t_threads.py",
-                       [f"threads-ok {SUM_SQUARES}"],
-                       timeout=420.0)
-            print(f"[pass] 3. threading 8 workers sum(1..8000)^2 == {SUM_SQUARES}")
-        except (AssertionError, RuntimeError):
-            vm.send_raw(b"\x03")
-            try:
-                vm.read_until("malix:/# ", timeout=60.0)
-            except RuntimeError:
-                pass
-            print("[skip] 3. threading (python-level wake loss, known issue)", flush=True)
+        # 3. threading: 8 workers, Lock + queue.Queue + join (futex/clone)
+        vm.run_cmd(f"{PY} -B /disk/py_tests/t_threads.py",
+                   [f"threads-ok {SUM_SQUARES}"],
+                   timeout=600.0)
+        print(f"[pass] 3. threading 8 workers sum(1..8000)^2 == {SUM_SQUARES}",
+              flush=True)
+
+        # 3b. stress: 50 lock/condvar/Queue threads + 2000 join round trips
+        # under sys.setswitchinterval(1e-6) + daemon threads
+        vm.run_cmd(f"{PY} -B /disk/py_tests/t_stress.py",
+                   ["stress50-ok 1000", "join2000-ok", "daemon-ok"],
+                   timeout=600.0)
+        print("[pass] 3b. threading stress (50 condvar threads, 2000 joins, daemons)",
+              flush=True)
 
         # 4. ext2 file I/O + directory listing
         vm.run_cmd(f"{PY} -B /disk/py_tests/t_io.py", ["io-ok"], timeout=300.0)
@@ -468,10 +539,7 @@ def main() -> int:
     finally:
         vm.close()
         host_server.stop()
-        try:
-            os.unlink(disk_img)
-        except FileNotFoundError:
-            pass
+        # keep the cached image for the next run (P2-12)
 
 
 if __name__ == "__main__":
