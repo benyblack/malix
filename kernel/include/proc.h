@@ -22,6 +22,9 @@
 #define PSTATE_EMBRYO   32U
 #define PSTATE_DEAD     33U
 #define PSTATE_LIMBO    34U
+#define PSTATE_EXITING  35U /* thread is tearing itself down on its own CPU:
+                             * lookups treat it like DEAD, the slot is still
+                             * in use until its final swtch */
 
 /* rt_sigaction flags (Linux values) */
 #define SA_NOCLDSTOP    0x00000001UL

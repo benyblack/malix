@@ -22,6 +22,13 @@ static pid_t           next_pid = 1;
 static int             rr_cursor = 0;
 static int             dead_count = 0; /* PSTATE_DEAD slots awaiting reuse */
 
+/* A slot that takes part in process-table lookups: neither free nor being
+ * built, and not torn down (DEAD) or tearing itself down (EXITING). */
+static bool slot_live(const struct proc *q) {
+    return q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+           q->state != PSTATE_DEAD && q->state != PSTATE_EXITING;
+}
+
 void proc_init(void) {
     spin_init(&proc_lock);
     memset(procs, 0, sizeof(procs));
@@ -399,8 +406,7 @@ int sys_setsid_impl(struct proc *p) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
-        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-            q->state != PSTATE_DEAD && q->leader == q && q->pgrp == p->tgid) {
+        if (slot_live(q) && q->leader == q && q->pgrp == p->tgid) {
             spin_unlock_irqrestore(&proc_lock, daif);
             return -EPERM; /* caller is a process group leader */
         }
@@ -425,8 +431,7 @@ int sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid) {
     if (!target) {
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-                q->state != PSTATE_DEAD && q->leader == q && q->tgid == pid) {
+            if (slot_live(q) && q->leader == q && q->tgid == pid) {
                 target = q;
                 break;
             }
@@ -455,8 +460,7 @@ int sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid) {
         bool found = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-                q->state != PSTATE_DEAD && q->leader == q &&
+            if (slot_live(q) && q->leader == q &&
                 q->pgrp == pgid && q->sid == target->sid) {
                 found = true;
                 break;
@@ -481,8 +485,7 @@ static pid_t pgid_of_impl(pid_t pid, pid_t fallback) {
         res = -ESRCH;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-                q->state != PSTATE_DEAD && q->leader == q && q->tgid == pid) {
+            if (slot_live(q) && q->leader == q && q->tgid == pid) {
                 res = q->pgrp;
                 break;
             }
@@ -508,8 +511,7 @@ static pid_t sid_of_impl(pid_t pid, pid_t fallback) {
     pid_t res = -ESRCH;
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
-        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-            q->state != PSTATE_DEAD && q->leader == q && q->tgid == pid) {
+        if (slot_live(q) && q->leader == q && q->tgid == pid) {
             res = q->sid;
             break;
         }
@@ -552,8 +554,7 @@ int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
     bool in_session = false;
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
-        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-            q->state != PSTATE_DEAD && q->leader == q &&
+        if (slot_live(q) && q->leader == q &&
             q->pgrp == pgrp && q->sid == p->sid) {
             in_session = true;
             break;
@@ -584,7 +585,7 @@ static struct sighand *group_sighand_locked(struct proc *leader) {
         return leader->sighand;
     }
     for (struct proc *t = leader->gnext; t; t = t->gnext) {
-        if (t->sighand) {
+        if (t->state != PSTATE_EXITING && t->sighand) {
             return t->sighand;
         }
     }
@@ -633,8 +634,7 @@ static void group_continue_locked(struct proc *leader, bool *woke_out) {
 /* Mark every live thread of the group for death (SIGKILL semantics) */
 static void group_kill_locked(struct proc *leader, bool *woke_out) {
     for (struct proc *t = leader; t; t = t->gnext) {
-        if (t->state == PSTATE_ZOMBIE || t->state == PSTATE_DEAD ||
-            t->state == PSTATE_UNUSED) {
+        if (!slot_live(t) || t->state == PSTATE_ZOMBIE) {
             continue;
         }
         t->dying = true;
@@ -654,8 +654,7 @@ static int kill_pgrp_locked(pid_t pgrp, int sig, bool *woke_out) {
     int delivered = 0;
     for (int i = 0; i < NPROC; i++) {
         struct proc *leader = &procs[i];
-        if (leader->state == PSTATE_UNUSED || leader->state == PSTATE_EMBRYO ||
-            leader->state == PSTATE_DEAD || leader->leader != leader ||
+        if (!slot_live(leader) || leader->leader != leader ||
             leader->pgrp != pgrp) {
             continue;
         }
@@ -707,8 +706,7 @@ int proc_kill(pid_t pid, int sig) {
         pid_t me_tgid = me ? me->tgid : 0;
         for (int i = 0; i < NPROC; i++) {
             struct proc *p = &procs[i];
-            if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
-                p->state == PSTATE_DEAD || p->leader != p ||
+            if (!slot_live(p) || p->leader != p ||
                 p->tgid <= 1 || p->tgid == me_tgid) {
                 continue;
             }
@@ -729,8 +727,7 @@ int proc_kill(pid_t pid, int sig) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
         struct proc *p = &procs[i];
-        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
-            p->state == PSTATE_DEAD || p->leader != p || p->tgid != pid) {
+        if (!slot_live(p) || p->leader != p || p->tgid != pid) {
             continue;
         }
         if (p->tgid == 1 && sig == SIGKILL) {
@@ -767,9 +764,8 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
         struct proc *t = &procs[i];
-        if (t->state == PSTATE_UNUSED || t->state == PSTATE_EMBRYO ||
-            t->state == PSTATE_DEAD || t->state == PSTATE_ZOMBIE ||
-            t->pid != tid || t->tgid != tgid) {
+        if (!slot_live(t) || t->state == PSTATE_ZOMBIE ||
+            t->state == PSTATE_LIMBO || t->pid != tid || t->tgid != tgid) {
             continue;
         }
         if (t->tgid == 1 && sig == SIGKILL) {
@@ -1210,6 +1206,9 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
 
     child->tgid = thread ? parent->tgid : child->pid;
     child->leader = thread ? parent->leader : child;
+    /* A fork-style child is a one-thread group led by itself (threads join
+     * the leader's count below) */
+    child->nthreads = thread ? 0 : 1;
     child->ppid = parent->tgid;
     child->pgrp = parent->pgrp; /* fork/clone inherits process group + session */
     child->sid  = parent->sid;
@@ -1398,14 +1397,17 @@ static void proc_stop_self(int sig) {
     leader->stop_reported = false;
     leader->continued = false;
     leader->group_stop_sig = (uint8_t)sig; /* stays until SIGCONT */
-    /* Notify the parent so waitpid(WUNTRACED) can return promptly */
+    /* Notify the parent so waitpid(WUNTRACED) can return promptly (the
+     * leader's ppid: threads carry their own tgid in ppid) */
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
-        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-            q->state != PSTATE_DEAD && q->leader == q && q->tgid == p->ppid) {
-            if (q->sighand->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL &&
-                q->sighand->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_IGN &&
-                !(q->sighand->sig_act_flags[SIGCHLD] & SA_NOCLDSTOP)) {
+        if (slot_live(q) && q->leader == q && q->tgid == leader->ppid) {
+            /* The parent's leader slot may be a LIMBO anchor (NULL sighand):
+             * the dispositions live on its live threads */
+            struct sighand *psh = group_sighand_locked(q);
+            if (psh && psh->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL &&
+                psh->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_IGN &&
+                !(psh->sig_act_flags[SIGCHLD] & SA_NOCLDSTOP)) {
                 q->sig_pending_grp |= (1ULL << SIGCHLD);
             }
             /* Wake any waiting thread of the parent group */
@@ -1430,8 +1432,9 @@ static bool group_all_stopped_locked(struct proc *leader) {
     bool any = false;
     struct proc *t = leader;
     for (;;) {
-        if (t == leader && t->state == PSTATE_LIMBO) {
-            /* anchor slot without a live thread */
+        if ((t == leader && t->state == PSTATE_LIMBO) ||
+            t->state == PSTATE_EXITING) {
+            /* anchor slot without a live thread / thread on its way out */
         } else if (t->state == PSTATE_STOPPED) {
             any = true;
         } else {
@@ -1809,8 +1812,7 @@ static void notify_orphaned_pgrp_locked(struct proc *p, bool *woke_out) {
         bool has_outside_parent = false;
         for (int j = 0; j < NPROC; j++) {
             struct proc *par = &procs[j];
-            if (par->state == PSTATE_UNUSED || par->state == PSTATE_EMBRYO ||
-                par->state == PSTATE_DEAD || par->leader != par ||
+            if (!slot_live(par) || par->leader != par ||
                 par->tgid != q->ppid) {
                 continue;
             }
@@ -1866,8 +1868,22 @@ static void thread_exit_impl(int code) {
         futex_wake_addr(p, p->clear_child_tid, 1, FUTEX_BITSET_MATCH_ANY);
     }
     vfork_wake_parent(p);
+    /* Mark the thread as gone from the table's point of view BEFORE dropping
+     * its shared sub-objects: lookups treat PSTATE_EXITING like DEAD, so a
+     * concurrent scanner (another thread's exit looking up the parent's
+     * SIGCHLD disposition, group signal delivery, ...) can never dereference
+     * a sub-object this thread is releasing.  The slot stays in use until
+     * the final swtch below. */
+    {
+        uint64_t daif = spin_lock_irqsave(&proc_lock);
+        p->state = PSTATE_EXITING;
+        spin_unlock_irqrestore(&proc_lock, daif);
+    }
 
-    /* Drop this thread's references to the shared sub-objects */
+    /* Drop this thread's references to the shared sub-objects.  TTBR0 is
+     * parked on the kernel tables first: the teardown may free this CPU's
+     * live user root table while the scheduler still has us as current. */
+    proc_sync_cpu_pt(p, mmu_kernel_pt());
     mm_drop(p->mm);
     p->mm = NULL;
     fdtab_release(p->fdtab);
@@ -1933,8 +1949,7 @@ static void thread_exit_impl(int code) {
         struct proc *initp = NULL;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-                q->state != PSTATE_DEAD && q->leader == q && q->tgid == 1) {
+            if (slot_live(q) && q->leader == q && q->tgid == 1) {
                 initp = q;
                 break;
             }
@@ -1942,8 +1957,7 @@ static void thread_exit_impl(int code) {
         bool notify_init = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-                q->state != PSTATE_DEAD && q->leader == q && q->ppid == p->tgid) {
+            if (slot_live(q) && q->leader == q && q->ppid == p->tgid) {
                 q->ppid = 1;
                 if (q->state == PSTATE_ZOMBIE) {
                     notify_init = true;
@@ -1965,12 +1979,15 @@ static void thread_exit_impl(int code) {
         bool auto_reap = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-                q->state != PSTATE_DEAD && q->leader == q && q->tgid == p->ppid) {
-                auto_reap = q->sighand->sig_handlers[SIGCHLD] == (uint64_t)(uintptr_t)SIG_IGN ||
-                            (q->sighand->sig_act_flags[SIGCHLD] & SA_NOCLDWAIT) != 0;
+            /* Threads carry the creating thread's tgid in ppid: the real
+             * parent is the leader's, whoever exits last */
+            if (slot_live(q) && q->leader == q && q->tgid == leader->ppid) {
+                struct sighand *psh = group_sighand_locked(q);
+                auto_reap = !psh ||
+                            psh->sig_handlers[SIGCHLD] == (uint64_t)(uintptr_t)SIG_IGN ||
+                            (psh->sig_act_flags[SIGCHLD] & SA_NOCLDWAIT) != 0;
                 if (!auto_reap &&
-                    q->sighand->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL) {
+                    psh->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL) {
                     q->sig_pending_grp |= (1ULL << SIGCHLD);
                 }
                 if (!auto_reap) {
@@ -2033,8 +2050,7 @@ void proc_exit(int code) {
         if (t == p) {
             continue;
         }
-        if (t->state == PSTATE_ZOMBIE || t->state == PSTATE_DEAD ||
-            t->state == PSTATE_UNUSED) {
+        if (!slot_live(t) || t->state == PSTATE_ZOMBIE) {
             continue;
         }
         t->dying = true;
@@ -2107,8 +2123,7 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
         bool has_child = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *c = &procs[i];
-            if (c->state == PSTATE_UNUSED || c->state == PSTATE_EMBRYO ||
-                c->state == PSTATE_DEAD || c->leader != c ||
+            if (!slot_live(c) || c->leader != c ||
                 c->ppid != cur->tgid) {
                 continue;
             }
@@ -2177,8 +2192,7 @@ int proc_list(struct malix_procinfo *out, int max_count) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC && count < max_count; i++) {
         struct proc *p = &procs[i];
-        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
-            p->state == PSTATE_DEAD || p->leader != p) {
+        if (!slot_live(p) || p->leader != p) {
             continue; /* thread-group leaders only */
         }
         out[count].pid    = p->tgid;
