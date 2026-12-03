@@ -6,18 +6,12 @@
 #include "fs.h"
 #include "spinlock.h"
 #include "trap.h"
+#include "vm.h"
 
 #define NPROC           32
 #define NOFILE          16
-#define MAX_VMAS        32
 #define KSTACK_PAGES    4
 #define KSTACK_SIZE     (KSTACK_PAGES * 4096UL)
-
-struct vma {
-    uint64_t start;
-    uint64_t len;   /* 0 = unused */
-    uint32_t prot;
-};
 
 /* Callee-saved kernel context (must match arch/aarch64/swtch.S) */
 struct context {
@@ -51,10 +45,15 @@ struct fp_state {
 struct proc {
     pid_t              pid;
     pid_t              ppid;
+    pid_t              pgrp;      /* process group id */
+    pid_t              sid;       /* session id */
     uint32_t           state;
     uint32_t           abi;
     uint32_t           cpu_id;
     int                exit_code;
+    uint8_t            stop_sig;  /* signal that stopped us (PSTATE_STOPPED) */
+    bool               stop_reported; /* stop already returned by waitpid */
+    bool               continued; /* resumed since last waitpid report */
     void              *sleep_chan;
     uint64_t           wake_tick;
     uint64_t           ticks;
@@ -67,6 +66,7 @@ struct proc {
     uint64_t           brk_end;
     uint64_t           mmap_next;
     struct vma         vmas[MAX_VMAS];
+    struct inode      *exec_inode; /* held ref on the executable (lazy ELF) */
 
     uintptr_t          kstack_top;
     struct trap_frame *tf;
@@ -100,10 +100,24 @@ pid_t        proc_fork(struct trap_frame *tf);
 void         proc_exit(int code) __attribute__((noreturn));
 pid_t        proc_waitpid(pid_t pid, int *status_out, int options);
 int          proc_kill(pid_t pid, int sig);
+int          proc_kill_pgrp(pid_t pgrp, int sig);
 void         proc_check_signals(struct trap_frame *tf);
 int          proc_sigreturn(struct trap_frame *tf);
-void         proc_set_fg_pid(pid_t pid);
-pid_t        proc_get_fg_pid(void);
+int          proc_list(struct malix_procinfo *out, int max_count);
+
+/* POSIX job control: process groups, sessions, controlling terminal */
+int          sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid);
+pid_t        sys_getpgid_impl(struct proc *p, pid_t pid);
+pid_t        sys_getpgrp_impl(struct proc *p);
+int          sys_setsid_impl(struct proc *p);
+pid_t        sys_getsid_impl(struct proc *p, pid_t pid);
+int          tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp);
+pid_t        tty_tcgetpgrp(struct proc *p, int fd);
+void         tty_signal_fg_pgrp(int sig); /* Ctrl-C / Ctrl-Z delivery */
+bool         tty_background_reader(struct proc *p); /* SIGTTIN check for reads */
+bool         tty_has_foreground(void);
+bool         tty_is_console_file(struct file *f);
+
 int          proc_alloc_fd(struct proc *p, struct file *f);
 int          proc_list(struct malix_procinfo *out, int max_count);
 

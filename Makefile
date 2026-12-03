@@ -90,6 +90,8 @@ KERNEL_C_SRCS := \
 	kernel/spinlock.c \
 	kernel/smp.c \
 	kernel/mm.c \
+	kernel/pagecache.c \
+	kernel/vm.c \
 	kernel/kmalloc.c \
 	kernel/trap.c \
 	kernel/proc.c \
@@ -110,14 +112,14 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test smptest kill sleep vi gfx ping httpd wget mcc
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc \
-        test-fdt test-image test-raspi4 test-vm test-vm-full test-all \
+        test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -169,6 +171,9 @@ test: build
 
 test-ext2: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-ext2
+
+test-vmjob: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-vmjob
 
 test-net: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net
@@ -243,6 +248,9 @@ test: $(KERNEL_ELF)
 test-ext2: $(KERNEL_ELF) $(DISK_IMG)
 	python3 scripts/test_ext2.py $(KERNEL_ELF)
 
+test-vmjob: $(KERNEL_ELF)
+	python3 scripts/test_vmjob.py $(KERNEL_ELF)
+
 test-net: $(KERNEL_ELF)
 	python3 scripts/test_net.py $(KERNEL_ELF)
 
@@ -268,7 +276,7 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
-test-all: test test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-fdt test-image test-raspi4
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-fdt test-image test-raspi4
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)

@@ -23,7 +23,8 @@
 #define USER_MMAP_BASE   0x40000000UL
 #define USER_MMAP_LIMIT  0x70000000UL
 
-#define USER_STACK_PAGES 32UL
+/* 8 MiB demand-grown stack region; the guard page below it is never mapped */
+#define USER_STACK_PAGES 2048UL
 #define USER_STACK_TOP   0x7FFF0000UL
 #define USER_STACK_BASE  (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
 #define USER_STACK_GUARD (USER_STACK_BASE - PAGE_SIZE)

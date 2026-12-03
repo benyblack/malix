@@ -170,6 +170,15 @@ def main() -> int:
         ], timeout=20.0)
         print("[pass] t1test under -smp 4")
 
+        sess.run_cmd("t2test", [
+            "[t2test] PASS demand_mmap",
+            "[t2test] PASS stack_growth",
+            "[t2test] PASS shared_file_mmap",
+            "[t2test] PASS fork_cow_lazy",
+            "[t2test] ALL PASS",
+        ], timeout=60.0)
+        print("[pass] t2test (demand paging + file mmap + COW) under -smp 4")
+
         free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
         assert free_before == free_after, (
             f"Memory leak detected under SMP: before={free_before}, after={free_after}"

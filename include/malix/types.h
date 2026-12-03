@@ -45,15 +45,37 @@ typedef uint32_t mode_t;
 #define MAP_ANON      MAP_ANONYMOUS
 #define MAP_FAILED    ((void *)-1)
 
-/* waitpid options */
+/* waitpid options (values match Linux) */
 #define WNOHANG       1
+#define WUNTRACED     2
+#define WCONTINUED    4
+
+/* waitpid status encoding (Malix ABI, Linux-compatible where possible):
+ *   exited:            raw exit code 0..127
+ *   killed by signal:  128 + sig
+ *   stopped:           0x7F00 | sig  -> WIFSTOPPED (Linux wait status layout)
+ *   continued:         0xFFFF        -> WIFCONTINUED (Linux encoding)  */
+#define WIFEXITED(st)   (((st) & 0x7F) == 0 && ((st) & 0xFF00) == 0)
+#define WEXITSTATUS(st) ((st) & 0x7F)
+#define WIFSIGNALED(st) ((st) >= 128 && (st) < 160)
+#define WTERMSIG(st)    ((st) - 128)
+#define WIFSTOPPED(st)  (((st) & 0xFF00) == 0x7F00)
+#define WSTOPSIG(st)    ((st) & 0x7F)
+#define WIFCONTINUED(st) ((st) == 0xFFFF)
 
 /* POSIX signals */
+#define SIGHUP        1
 #define SIGINT        2
+#define SIGQUIT       3
 #define SIGKILL       9
 #define SIGSEGV       11
 #define SIGPIPE       13
 #define SIGTERM       15
+#define SIGCONT       18
+#define SIGSTOP       19
+#define SIGTSTP       20
+#define SIGTTIN       21
+#define SIGTTOU       22
 #define SIGCHLD       17
 #define NSIG          32
 
@@ -82,6 +104,21 @@ typedef void (*sighandler_t)(int);
 #define EPIPE      32
 #define ENOTEMPTY  39
 #define ENOSYS     38
+#define ENODEV     19
+#define ENOTTY     25
+#define EACCES     13
+
+/* msync flags */
+#define MS_SYNC      0x04
+#define MS_ASYNC     0x01
+#define MS_INVALIDATE 0x02
+
+/* madvise advice */
+#define MADV_NORMAL     0
+#define MADV_RANDOM     1
+#define MADV_SEQUENTIAL 2
+#define MADV_WILLNEED   3
+#define MADV_DONTNEED   4
 
 /* Limits */
 #define PATH_MAX   256

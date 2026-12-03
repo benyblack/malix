@@ -157,16 +157,24 @@ static void uart_rx_push_locked(char c) {
 
 struct uart_rx_ctx {
     bool *ctrlc_out;
+    bool *ctrlz_out;
     bool  got;
 };
 
 static void uart_rx_accept_locked(char c, void *ctx_ptr) {
     struct uart_rx_ctx *ctx = (struct uart_rx_ctx *)ctx_ptr;
-    if (c == 0x03) {
-        pid_t fg = proc_get_fg_pid();
-        if (fg > 0) {
-            if (ctx->ctrlc_out) {
-                *ctx->ctrlc_out = true;
+    if (c == 0x03 || c == 0x1A) {
+        /* Ctrl-C / Ctrl-Z: consumed by the tty as signal generators when a
+         * foreground group exists; otherwise passed through to the reader */
+        if (tty_has_foreground()) {
+            if (c == 0x03) {
+                if (ctx->ctrlc_out) {
+                    *ctx->ctrlc_out = true;
+                }
+            } else {
+                if (ctx->ctrlz_out) {
+                    *ctx->ctrlz_out = true;
+                }
             }
             return;
         }
@@ -175,8 +183,8 @@ static void uart_rx_accept_locked(char c, void *ctx_ptr) {
     ctx->got = true;
 }
 
-static bool uart_drain_hw_locked(bool *ctrlc_out) {
-    struct uart_rx_ctx ctx = { .ctrlc_out = ctrlc_out, .got = false };
+static bool uart_drain_hw_locked(bool *ctrlc_out, bool *ctrlz_out) {
+    struct uart_rx_ctx ctx = { .ctrlc_out = ctrlc_out, .ctrlz_out = ctrlz_out, .got = false };
 
     if (uart_use_pl011) {
         while (!(mmio_read32(UART_FR) & UART_FR_RXFE)) {
@@ -194,26 +202,34 @@ static bool uart_drain_hw_locked(bool *ctrlc_out) {
 }
 
 static void uart_handle_ctrlc(void) {
-    pid_t fg = proc_get_fg_pid();
-    if (fg > 0) {
-        uart_puts("^C\n");
-        proc_kill(fg, SIGINT);
-    }
+    /* Deliver SIGINT to every process in the terminal's foreground group */
+    uart_puts("^C\n");
+    tty_signal_fg_pgrp(SIGINT);
+}
+
+static void uart_handle_ctrlz(void) {
+    /* Deliver SIGTSTP to every process in the terminal's foreground group */
+    uart_puts("^Z");
+    tty_signal_fg_pgrp(SIGTSTP);
 }
 
 void uart_handle_irq(void) {
     bool ctrlc = false;
+    bool ctrlz = false;
     uint64_t daif = spin_lock_irqsave(&uart_rx_lock);
     if (!uart_use_pl011 && virtio_console_active()) {
         virtio_console_ack_isr();
     }
-    uart_drain_hw_locked(&ctrlc);
+    uart_drain_hw_locked(&ctrlc, &ctrlz);
     if (uart_use_pl011) {
         mmio_write32(UART_ICR, UART_INT_RX | UART_INT_RT);
     }
     spin_unlock_irqrestore(&uart_rx_lock, daif);
     if (ctrlc) {
         uart_handle_ctrlc();
+    }
+    if (ctrlz) {
+        uart_handle_ctrlz();
     }
 }
 
@@ -225,18 +241,23 @@ void uart_poll_rx(void) {
         return;
     }
     bool ctrlc = false;
+    bool ctrlz = false;
     uint64_t daif = spin_lock_irqsave(&uart_rx_lock);
-    uart_drain_hw_locked(&ctrlc);
+    uart_drain_hw_locked(&ctrlc, &ctrlz);
     spin_unlock_irqrestore(&uart_rx_lock, daif);
     if (ctrlc) {
         uart_handle_ctrlc();
+    }
+    if (ctrlz) {
+        uart_handle_ctrlz();
     }
 }
 
 int uart_getc_nonblock(void) {
     bool ctrlc = false;
+    bool ctrlz = false;
     uint64_t daif = spin_lock_irqsave(&uart_rx_lock);
-    uart_drain_hw_locked(&ctrlc);
+    uart_drain_hw_locked(&ctrlc, &ctrlz);
     int res = -1;
     if (rx_head != rx_tail) {
         char c = rx_buf[rx_tail];
@@ -247,20 +268,27 @@ int uart_getc_nonblock(void) {
     if (ctrlc) {
         uart_handle_ctrlc();
     }
+    if (ctrlz) {
+        uart_handle_ctrlz();
+    }
     return res;
 }
 
 int uart_getc(void) {
     for (;;) {
         bool ctrlc = false;
+        bool ctrlz = false;
         spin_lock(&uart_rx_lock);
-        uart_drain_hw_locked(&ctrlc);
+        uart_drain_hw_locked(&ctrlc, &ctrlz);
         if (rx_head != rx_tail) {
             char c = rx_buf[rx_tail];
             rx_tail = (rx_tail + 1U) % RX_BUF_SIZE;
             spin_unlock(&uart_rx_lock);
             if (ctrlc) {
                 uart_handle_ctrlc();
+            }
+            if (ctrlz) {
+                uart_handle_ctrlz();
             }
             return (int)(uint8_t)c;
         }
@@ -269,10 +297,22 @@ int uart_getc(void) {
             uart_handle_ctrlc();
             continue;
         }
+        if (ctrlz) {
+            spin_unlock(&uart_rx_lock);
+            uart_handle_ctrlz();
+            continue;
+        }
         struct proc *p = proc_current();
         if (p) {
             if (p->sig_pending != 0) {
                 spin_unlock(&uart_rx_lock);
+                return -EINTR;
+            }
+            if (tty_background_reader(p)) {
+                /* POSIX: background processes reading the controlling terminal
+                 * get SIGTTIN and stop (checked again after resume) */
+                spin_unlock(&uart_rx_lock);
+                proc_kill(p->pid, SIGTTIN);
                 return -EINTR;
             }
             proc_sleep_unlock(&uart_rx_chan, &uart_rx_lock);

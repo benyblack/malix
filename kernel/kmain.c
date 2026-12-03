@@ -9,6 +9,7 @@
 #include "mm.h"
 #include "mmu.h"
 #include "net.h"
+#include "pagecache.h"
 #include "proc.h"
 #include "procfs.h"
 #include "smp.h"
@@ -112,6 +113,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
             g_board.uart_irq, g_board.timer_irq, TIMER_HZ);
 
     size_t initrd_size = (size_t)(__initrd_end - __initrd_start);
+    pagecache_init(); /* before fs_init: ramfs unpacks into the page cache */
     fs_init(__initrd_start, initrd_size);
 
     proc_init();

@@ -229,6 +229,10 @@ uint64_t mm_total_pages(void) {
     return total_pages;
 }
 
+uintptr_t mm_ram_base_pa(void) {
+    return mm_ram_base;
+}
+
 uint64_t mm_free_pages(void) {
     uint64_t daif = spin_lock_irqsave(&mm_lock);
     uint64_t f = free_pages;

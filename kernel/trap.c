@@ -11,10 +11,12 @@
 #include "timer.h"
 #include "uart.h"
 #include "virtio.h"
+#include "vm.h"
 
 #define ESR_EC_SHIFT      26U
 #define ESR_EC_MASK       0x3FU
 #define ESR_EC_SVC64      0x15U
+#define ESR_EC_IABT_LOWER 0x20U
 #define ESR_EC_DABT_LOWER 0x24U
 #define ESR_WNR_BIT       (1UL << 6)
 #define ESR_DFSC_MASK     0x3FU
@@ -51,9 +53,24 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
     if (from_el0 && ec == ESR_EC_DABT_LOWER) {
         uint32_t dfsc = (uint32_t)(esr & ESR_DFSC_MASK);
         bool is_write = (esr & ESR_WNR_BIT) != 0;
-        if (is_write && dfsc >= 0x0CU && dfsc <= 0x0FU) {
+        /* Translation faults 0x04..0x07 (lazy VMA populations) and permission
+         * faults 0x0C..0x0F (COW breaks / zero-page upgrades) are demand-paged */
+        bool translation = (dfsc >= 0x04U && dfsc <= 0x07U);
+        bool permission = (dfsc >= 0x0CU && dfsc <= 0x0FU);
+        if (translation || permission) {
             struct proc *p = proc_current();
-            if (p && mmu_handle_cow_fault(p->pagetable, far) == 0) {
+            if (p && vm_handle_fault(p, far, is_write, false) == 0) {
+                return;
+            }
+        }
+    } else if (from_el0 && ec == ESR_EC_IABT_LOWER) {
+        /* Instruction abort from EL0: demand-page executable segments */
+        uint32_t dfsc = (uint32_t)(esr & ESR_DFSC_MASK);
+        bool fault_page = (dfsc >= 0x04U && dfsc <= 0x07U) ||
+                          (dfsc >= 0x0CU && dfsc <= 0x0FU);
+        if (fault_page) {
+            struct proc *p = proc_current();
+            if (p && vm_handle_fault(p, far, false, true) == 0) {
                 return;
             }
         }

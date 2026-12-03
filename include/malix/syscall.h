@@ -39,6 +39,21 @@
 #define SYS_UPTIME   33
 #define SYS_REBOOT   34
 
+#define SYS_MSYNC    35
+#define SYS_MADVISE  36
+#define SYS_MLOCK    37
+#define SYS_MUNLOCK  38
+#define SYS_FSYNC    39
+
+/* POSIX job control */
+#define SYS_SETPGID    50
+#define SYS_GETPGID    51
+#define SYS_GETPGRP    52
+#define SYS_SETSID     53
+#define SYS_GETSID     54
+#define SYS_TCGETPGRP  55
+#define SYS_KILLPG     56
+
 #define SYS_SOCKET   40
 #define SYS_BIND     41
 #define SYS_LISTEN   42
@@ -79,6 +94,8 @@ struct malix_procinfo {
     uint32_t cpu_id;
     uint64_t ticks;
     char     name[PROC_NAME_MAX];
+    pid_t    pgrp;   /* process group id */
+    pid_t    sid;    /* session id */
 };
 
 struct malix_meminfo {
@@ -87,6 +104,7 @@ struct malix_meminfo {
     uint64_t page_size;
     uint64_t total_pages;
     uint64_t free_pages;
+    uint64_t cached_pages; /* unified page cache pages */
 };
 
 /* Process states exposed to ps */
@@ -95,5 +113,6 @@ struct malix_meminfo {
 #define PSTATE_RUNNING  2
 #define PSTATE_SLEEPING 3
 #define PSTATE_ZOMBIE   4
+#define PSTATE_STOPPED  5
 
 #endif /* MALIX_SYSCALL_H */

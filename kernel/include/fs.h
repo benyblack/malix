@@ -55,9 +55,6 @@ struct inode {
     struct inode     *parent;
     struct inode     *first_child;
     struct inode     *next_sibling;
-    void            **pages;      /* Dynamically grown array of 4 KiB page pointers */
-    uint32_t          num_pages;
-    uint32_t          cap_pages;
     struct vfs_mount *mount;      /* Non-NULL for mounted filesystem inodes */
     char             *relpath;    /* Relative path within mount */
     void             *fs_priv;    /* Filesystem-private state */
@@ -93,6 +90,7 @@ struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
 void          fs_inode_put(struct inode *in);
 struct inode *fs_resolve(struct inode *cwd, const char *path);
+struct vfs_mount *vfs_get_mount(const char *mountpoint);
 int           fs_get_path(struct inode *dir, char *buf, size_t size);
 
 struct file  *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out);

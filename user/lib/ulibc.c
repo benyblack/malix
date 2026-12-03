@@ -1,7 +1,9 @@
 #include "ulibc.h"
 #include <stdarg.h>
 
-extern int64_t __malix_syscall(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+/* mmap varargs (fd, offset) */
+
+extern int64_t __malix_syscall(uint64_t num, ...);
 
 /* --- Syscall wrappers --- */
 
@@ -100,9 +102,19 @@ void *sbrk(intptr_t inc) {
     return (void *)cur;
 }
 
-void *mmap(void *addr, size_t length, uint32_t prot, uint32_t flags) {
+void *mmap(void *addr, size_t length, uint32_t prot, uint32_t flags, ...) {
+    int fd = -1;
+    uint64_t offset = 0;
+    if (!(flags & MAP_ANONYMOUS)) {
+        va_list ap;
+        va_start(ap, flags);
+        fd = va_arg(ap, int);
+        offset = (uint64_t)va_arg(ap, uint64_t);
+        va_end(ap);
+    }
     int64_t r = __malix_syscall(SYS_MMAP, (uint64_t)(uintptr_t)addr, (uint64_t)length,
-                                (uint64_t)prot, (uint64_t)flags);
+                                (uint64_t)prot, (uint64_t)flags,
+                                (uint64_t)(int64_t)fd, offset);
     if (r < 0) {
         return MAP_FAILED;
     }
@@ -125,8 +137,62 @@ sighandler_t signal(int sig, sighandler_t handler) {
     return (sighandler_t)(uintptr_t)r;
 }
 
-int tcsetpgrp(pid_t pid) {
-    return (int)__malix_syscall(SYS_TCSETPGRP, (uint64_t)pid, 0, 0, 0);
+int tcsetpgrp(int fd, pid_t pgrp) {
+    return (int)__malix_syscall(SYS_TCSETPGRP, (uint64_t)fd, (uint64_t)pgrp, 0, 0);
+}
+
+pid_t tcgetpgrp(int fd) {
+    return (pid_t)__malix_syscall(SYS_TCGETPGRP, (uint64_t)fd, 0, 0, 0);
+}
+
+int setpgid(pid_t pid, pid_t pgid) {
+    return (int)__malix_syscall(SYS_SETPGID, (uint64_t)pid, (uint64_t)pgid, 0, 0);
+}
+
+pid_t getpgid(pid_t pid) {
+    return (pid_t)__malix_syscall(SYS_GETPGID, (uint64_t)pid, 0, 0, 0);
+}
+
+pid_t getpgrp(void) {
+    return (pid_t)__malix_syscall(SYS_GETPGRP, 0, 0, 0, 0);
+}
+
+int setsid(void) {
+    return (int)__malix_syscall(SYS_SETSID, 0, 0, 0, 0);
+}
+
+pid_t getsid(pid_t pid) {
+    return (pid_t)__malix_syscall(SYS_GETSID, (uint64_t)pid, 0, 0, 0);
+}
+
+int killpg(pid_t pgrp, int sig) {
+    return (int)__malix_syscall(SYS_KILLPG, (uint64_t)pgrp, (uint64_t)sig, 0, 0);
+}
+
+int msync(void *addr, size_t length, uint32_t flags) {
+    return (int)__malix_syscall(SYS_MSYNC, (uint64_t)(uintptr_t)addr,
+                                (uint64_t)length, (uint64_t)flags, 0);
+}
+
+int madvise(void *addr, size_t length, int advice) {
+    return (int)__malix_syscall(SYS_MADVISE, (uint64_t)(uintptr_t)addr,
+                                (uint64_t)length, (uint64_t)advice, 0);
+}
+
+int mlock(const void *addr, size_t length) {
+    (void)addr;
+    (void)length;
+    return 0;
+}
+
+int munlock(const void *addr, size_t length) {
+    (void)addr;
+    (void)length;
+    return 0;
+}
+
+int fsync(int fd) {
+    return (int)__malix_syscall(SYS_FSYNC, (uint64_t)fd, 0, 0, 0);
 }
 
 int ioctl(int fd, uint32_t req, uint64_t arg) {

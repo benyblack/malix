@@ -5,6 +5,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "net.h"
+#include "pagecache.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "uart.h"
@@ -28,19 +29,14 @@ static char *kstrdup(const char *s) {
     return dup;
 }
 
+/* Ramfs file content lives in the unified page cache (pinned pages keyed by
+ * mount==NULL + ino, since ramfs has no backing store).  Truncate/destroy
+ * drops those pages; dirty accounting does not apply (nothing to write back). */
 static void free_inode_pages(struct inode *in) {
-    if (in->pages) {
-        for (uint32_t i = 0; i < in->num_pages; i++) {
-            if (in->pages[i]) {
-                pfree(in->pages[i]);
-                in->pages[i] = NULL;
-            }
-        }
-        kfree(in->pages);
-        in->pages = NULL;
+    if (in->type == FT_FILE && !in->mount) {
+        struct pc_key key = { NULL, in->ino };
+        pagecache_invalidate(key);
     }
-    in->num_pages = 0;
-    in->cap_pages = 0;
     in->size = 0;
 }
 
@@ -160,6 +156,19 @@ static const char *next_component(const char *p, char *name) {
 
 struct inode *fs_root(void) {
     return root_inode;
+}
+
+struct vfs_mount *vfs_get_mount(const char *mountpoint) {
+    spin_lock(&fs_lock);
+    struct vfs_mount *res = NULL;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].active && strcmp(mounts[i].mountpoint, mountpoint) == 0) {
+            res = &mounts[i];
+            break;
+        }
+    }
+    spin_unlock(&fs_lock);
+    return res;
 }
 
 static int get_path_locked(struct inode *dir, char *buf, size_t size) {
@@ -436,55 +445,28 @@ struct inode *fs_resolve(struct inode *cwd, const char *path) {
     return in;
 }
 
-static int inode_ensure_pages_cap(struct inode *in, uint32_t needed) {
-    if (needed <= in->cap_pages) {
-        return 0;
-    }
-    uint32_t new_cap = in->cap_pages ? in->cap_pages : 4U;
-    while (new_cap < needed) {
-        if (new_cap > (UINT32_MAX / 2U)) {
-            return -ENOSPC;
-        }
-        new_cap *= 2U;
-    }
-    void **new_pages = (void **)krealloc(in->pages, (size_t)new_cap * sizeof(void *));
-    if (!new_pages) {
-        return -ENOMEM;
-    }
-    memset(new_pages + in->cap_pages, 0, (size_t)(new_cap - in->cap_pages) * sizeof(void *));
-    in->pages = new_pages;
-    in->cap_pages = new_cap;
-    return 0;
-}
-
+/* Ramfs writes go through the unified page cache: each 4 KiB page is created
+ * on demand (zero-filled) and pinned for the inode's lifetime. */
 static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src, size_t len) {
     const uint8_t *s = (const uint8_t *)src;
     size_t written = 0;
 
+    struct pc_key key = { NULL, in->ino };
     while (written < len) {
         uint32_t pos = off + (uint32_t)written;
         uint32_t pIdx = pos / PAGE_SIZE;
         uint32_t pOff = pos % PAGE_SIZE;
 
-        int rc = inode_ensure_pages_cap(in, pIdx + 1U);
-        if (rc < 0) {
-            return written > 0 ? (ssize_t)written : rc;
-        }
-        if (!in->pages[pIdx]) {
-            void *pg = palloc_zero();
-            if (!pg) {
-                return written > 0 ? (ssize_t)written : -ENOMEM;
-            }
-            in->pages[pIdx] = pg;
-            if (pIdx + 1U > in->num_pages) {
-                in->num_pages = pIdx + 1U;
-            }
+        void *pg = pagecache_get_page(key, pIdx, true);
+        if (!pg) {
+            return written > 0 ? (ssize_t)written : -ENOMEM;
         }
         size_t chunk = PAGE_SIZE - pOff;
         if (chunk > len - written) {
             chunk = len - written;
         }
-        memcpy((uint8_t *)in->pages[pIdx] + pOff, s + written, chunk);
+        memcpy((uint8_t *)pg + pOff, s + written, chunk);
+        pagecache_put_page(pg);
         written += chunk;
     }
 
@@ -511,6 +493,7 @@ static ssize_t read_inode_locked(struct inode *in, uint32_t off, void *dst, size
         len = in->size - off;
     }
 
+    struct pc_key key = { NULL, in->ino };
     uint8_t *d = (uint8_t *)dst;
     size_t done = 0;
     while (done < len) {
@@ -521,9 +504,12 @@ static ssize_t read_inode_locked(struct inode *in, uint32_t off, void *dst, size
         if (chunk > len - done) {
             chunk = len - done;
         }
-        if (pIdx < in->num_pages && in->pages && in->pages[pIdx]) {
-            memcpy(d + done, (uint8_t *)in->pages[pIdx] + pOff, chunk);
+        void *pg = pagecache_get_page(key, pIdx, false);
+        if (pg) {
+            memcpy(d + done, (uint8_t *)pg + pOff, chunk);
+            pagecache_put_page(pg);
         } else {
+            /* Never-written hole: reads as zeros (no page allocated) */
             memset(d + done, 0, chunk);
         }
         done += chunk;
@@ -1011,8 +997,21 @@ void fs_close(struct file *f) {
     bool           pipe_write = f->pipe_write;
     struct socket *sock       = f->sock;
     struct inode  *inode      = f->inode;
+    uint32_t       acc        = f->flags & O_ACCMODE;
     memset(f, 0, sizeof(*f));
     spin_unlock(&fs_lock);
+
+    if (type == FT_FILE && inode && inode->mount) {
+        /* Close of a persistent file: write back dirty page-cache pages
+         * (writable handles), then drop clean cache-only pages so MemFree
+         * returns to its pre-operation value (also done at process exit for
+         * exec'ed inodes). */
+        struct pc_key key = { inode->mount, inode->ino };
+        if (acc != O_RDONLY) {
+            pagecache_sync_key(key);
+        }
+        pagecache_evict_clean(key);
+    }
 
     if (type == FT_PIPE && pipe) {
         spin_lock(&pipe_lock);
