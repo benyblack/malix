@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Dispatch
 import Foundation
@@ -31,6 +32,11 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
       --cpus <n>          Number of vCPUs (default: 2, clamped to host limits)
       --mem <MiB>         Guest memory size in MiB (default: 128)
       --net               Attach a NAT virtio-net device
+      --gpu               Attach a virtio-gpu device with a 640x480 scanout
+                          (works in headless mode for automated tests)
+      --gui               Open a native macOS window showing the Malix
+                          virtio-gpu framebuffer (implies --gpu; also attaches
+                          USB keyboard + pointing input devices)
       -h, --help          Show this help message and exit
     """
     if let data = (usage + "\n").data(using: .utf8) {
@@ -48,6 +54,8 @@ private struct Options {
     var cpus: Int = 2
     var memoryMiB: UInt64 = 128
     var enableNet: Bool = false
+    var enableGpu: Bool = false
+    var enableGui: Bool = false
 }
 
 private func parseArguments(_ args: [String]) -> Options {
@@ -90,6 +98,11 @@ private func parseArguments(_ args: [String]) -> Options {
             options.memoryMiB = mib
         case "--net":
             options.enableNet = true
+        case "--gpu":
+            options.enableGpu = true
+        case "--gui":
+            options.enableGui = true
+            options.enableGpu = true
         default:
             fail("unknown option: '\(arg)' (use --help for usage)", exitCode: 2)
         }
@@ -200,6 +213,17 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
     let entropyDevice: VZEntropyDeviceConfiguration = VZVirtioEntropyDeviceConfiguration()
     config.entropyDevices = [entropyDevice]
 
+    // Optional virtio-gpu graphics device (640x480 scanout; works headless too).
+    if options.enableGpu {
+        let scanout = VZVirtioGraphicsScanoutConfiguration(
+            widthInPixels: 640,
+            heightInPixels: 480
+        )
+        let graphicsDevice = VZVirtioGraphicsDeviceConfiguration()
+        graphicsDevice.scanouts = [scanout]
+        config.graphicsDevices = [graphicsDevice]
+    }
+
     // Optional virtio-blk disk image(s).
     var storageDevices: [VZStorageDeviceConfiguration] = []
     for diskPath in options.diskPaths {
@@ -216,8 +240,42 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
         config.networkDevices = [networkDevice]
     }
 
+    // GUI mode attaches USB keyboard + pointing device for VZVirtualMachineView input.
+    if options.enableGui {
+        config.keyboards = [VZUSBKeyboardConfiguration()]
+        config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+    }
+
     try config.validate()
     return config
+}
+
+// MARK: - GUI Window
+
+private func runGuiWindow(vm: VZVirtualMachine) -> Never {
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+
+        let view = VZVirtualMachineView()
+        view.capturesSystemKeys = true
+        view.virtualMachine = vm
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Malix (Apple Silicon Virtualization.framework)"
+        window.contentView = view
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        app.activate(ignoringOtherApps: true)
+
+        app.run()
+    }
+    exit(0)
 }
 
 // MARK: - Signal Handling
@@ -279,6 +337,10 @@ private func run() -> Never {
         case .failure(let error):
             fail("failed to start VM: \(error.localizedDescription)")
         }
+    }
+
+    if options.enableGui {
+        runGuiWindow(vm: vm)
     }
 
     withExtendedLifetime((vm, delegate, signalSources)) {
