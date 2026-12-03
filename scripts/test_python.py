@@ -46,7 +46,7 @@ while not q.empty():
     n, v = q.get()
     got += v
     order.append(n)
-assert got == {SUM_SQUARES}, got
+assert got == 8 * {SUM_SQUARES}, got  # every worker contributes the full sum
 assert sorted(order) == list(range(8)), order
 print("threads-ok", got)
 """
@@ -443,9 +443,9 @@ def main() -> int:
 
         # 3. threading: 8 workers, Lock + queue.Queue + join (futex/clone)
         vm.run_cmd(f"{PY} -B /disk/py_tests/t_threads.py",
-                   [f"threads-ok {SUM_SQUARES}"],
+                   [f"threads-ok {8 * SUM_SQUARES}"],
                    timeout=600.0)
-        print(f"[pass] 3. threading 8 workers sum(1..8000)^2 == {SUM_SQUARES}",
+        print(f"[pass] 3. threading 8 workers, each sum(1..8000)^2 == {SUM_SQUARES}",
               flush=True)
 
         # 3b. stress: 50 lock/condvar/Queue threads + 2000 join round trips
