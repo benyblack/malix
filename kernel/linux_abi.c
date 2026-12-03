@@ -11,6 +11,7 @@
 #include "net.h"
 #include "pagecache.h"
 #include "poll.h"
+#include "tty.h"
 #include "proc.h"
 #include "psci.h"
 #include "smp.h"
@@ -419,33 +420,6 @@ struct linux_flock {
 };
 
 _Static_assert(sizeof(struct linux_flock) == 32, "flock must be 32 bytes");
-
-/* Stored console termios (TCSETS stores it; TCGETS returns it; the line
- * discipline itself is not applied — the console stays raw) */
-static uint8_t g_console_termios[36];
-static bool    g_termios_init;
-
-static void termios_defaults(void) {
-    memset(g_console_termios, 0, sizeof(g_console_termios));
-    uint32_t iflag = 0x4502U; /* BRKINT|IGNPAR|ICRNL|IXON */
-    uint32_t oflag = 0x5U;    /* OPOST|ONLCR */
-    uint32_t cflag = 0x4BFU;  /* B38400|CS8|CREAD|HUPCL */
-    uint32_t lflag = 0x8A3BU; /* ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN */
-    memcpy(g_console_termios + 0, &iflag, 4);
-    memcpy(g_console_termios + 4, &oflag, 4);
-    memcpy(g_console_termios + 8, &cflag, 4);
-    memcpy(g_console_termios + 12, &lflag, 4);
-    g_console_termios[16 + 0]  = 0x03; /* VINTR */
-    g_console_termios[16 + 1]  = 0x1C; /* VQUIT */
-    g_console_termios[16 + 2]  = 0x7F; /* VERASE */
-    g_console_termios[16 + 3]  = 0x15; /* VKILL */
-    g_console_termios[16 + 4]  = 0x04; /* VEOF */
-    g_console_termios[16 + 6]  = 1;    /* VMIN */
-    g_console_termios[16 + 8]  = 0x11; /* VSTART */
-    g_console_termios[16 + 9]  = 0x13; /* VSTOP */
-    g_console_termios[16 + 10] = 0x1A; /* VSUSP */
-    g_termios_init = true;
-}
 
 static struct inode *dirfd_base(struct proc *p, int dirfd) {
     if (dirfd == LINUX_AT_FDCWD) {
@@ -1306,10 +1280,6 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
 
 
-    if (!g_termios_init) {
-        termios_defaults();
-    }
-
     switch (num) {
     case LNR_GETCWD: {
         char buf[PATH_MAX];
@@ -1423,6 +1393,33 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         struct file *f = proc_get_file(p, fd);
+        if (f->type == FT_TTY) {
+            if (req == LINUX_TIOCGPGRP) {
+                pid_t pg = tty_tcgetpgrp(p, fd);
+                if (pg >= 0) {
+                    ret = copy_to_user(p, a2, &pg, sizeof(pg)) < 0 ? -EFAULT : 0;
+                } else {
+                    ret = pg;
+                }
+            } else if (req == LINUX_TIOCSPGRP) {
+                pid_t pg = 0;
+                if (copy_from_user(p, &pg, a2, sizeof(pg)) < 0) {
+                    ret = -EFAULT;
+                } else {
+                    ret = tty_tcsetpgrp(p, fd, pg);
+                }
+            } else if (req == LINUX_TIOCGSID) {
+                pid_t sid = tty_session_of(f->tty);
+                if (sid > 0 && sid == p->sid) {
+                    ret = copy_to_user(p, a2, &sid, sizeof(sid)) < 0 ? -EFAULT : 0;
+                } else {
+                    ret = -LINUX_ENOTTY;
+                }
+            } else {
+                ret = tty_ioctl(f->tty, f->tty_master, req, a2, p);
+            }
+            break;
+        }
         if (f->type != FT_DEV) {
             ret = -LINUX_ENOTTY;
             break;
@@ -1433,17 +1430,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         } else if (req == LINUX_TIOCSWINSZ) {
             ret = 0;
         } else if (req == LINUX_TCGETS) {
-            ret = copy_to_user(p, a2, g_console_termios, sizeof(g_console_termios)) < 0
-                      ? -EFAULT : 0;
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TCSETS || req == LINUX_TCSETSW || req == LINUX_TCSETSF) {
-            /* Stored but not applied (raw console; readline does its own echo) */
-            uint8_t t[36];
-            if (copy_from_user(p, t, a2, sizeof(t)) < 0) {
-                ret = -EFAULT;
-            } else {
-                memcpy(g_console_termios, t, sizeof(t));
-                ret = 0;
-            }
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCGPGRP) {
             pid_t pg = tty_tcgetpgrp(p, (int)a0);
             if (pg >= 0) {
@@ -1459,15 +1448,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 ret = tty_tcsetpgrp(p, (int)a0, pg);
             }
         } else if (req == LINUX_TIOCGSID) {
-            pid_t sid = tty_is_console_file(f) ? p->sid : (pid_t)-LINUX_ENOTTY;
-            if (sid >= 0) {
-                ret = copy_to_user(p, a2, &sid, sizeof(sid)) < 0 ? -EFAULT : 0;
-            } else {
-                ret = -LINUX_ENOTTY;
-            }
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCSCTTY) {
-            /* Session leader acquires the console as its controlling terminal */
-            ret = (p->sid == p->pid) ? 0 : -EPERM;
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCNOTTY || req == LINUX_TIOCEXCL || req == LINUX_TIOCNXCL) {
             ret = 0;
         } else if (req == LINUX_FIONBIO) {

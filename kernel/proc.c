@@ -11,6 +11,7 @@
 #include "smp.h"
 #include "spinlock.h"
 #include "syscall.h"
+#include "tty.h"
 #include "timer.h"
 
 static struct spinlock proc_lock = SPINLOCK_INIT;
@@ -21,21 +22,12 @@ static pid_t           next_pid = 1;
 static int             rr_cursor = 0;
 static int             dead_count = 0; /* PSTATE_DEAD slots awaiting reuse */
 
-/* Controlling terminal (the console): session that owns it + foreground pgrp */
-struct tty_state {
-    pid_t session;
-    pid_t fg_pgrp;
-};
-static struct tty_state console_tty;
-
 void proc_init(void) {
     spin_init(&proc_lock);
     memset(procs, 0, sizeof(procs));
     next_pid = 1;
     rr_cursor = 0;
     dead_count = 0;
-    console_tty.session = 0;
-    console_tty.fg_pgrp = 0;
 }
 
 void forkret_c(void) {
@@ -367,9 +359,11 @@ int sys_setsid_impl(struct proc *p) {
     }
     p->sid  = p->tgid;
     p->pgrp = p->tgid;
-    /* Claim the console as this session's controlling terminal */
-    console_tty.session = p->sid;
-    console_tty.fg_pgrp = p->pgrp;
+    /* Claim the console as this session's controlling terminal (Malix sh
+     * job control keeps working; the console keeps its raw behaviour) */
+    struct tty *con = tty_console();
+    tty_set_session(con, p->sid);
+    tty_set_fg_pgrp(con, p->pgrp);
     spin_unlock_irqrestore(&proc_lock, daif);
     return 0;
 }
@@ -480,18 +474,25 @@ pid_t sys_getsid_impl(struct proc *p, pid_t pid) {
     return sid_of_impl(pid, p->sid);
 }
 
-int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
-    struct file *f = NULL;
-    if (fd >= 0 && fd < NOFILE && p->fdtab) {
-        uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
-        f = p->fdtab->ofile[fd];
-        spin_unlock_irqrestore(&p->fdtab->lock, daif);
+/* Resolve the tty of an fd (any FT_TTY; masters control their slave) */
+static struct tty *tty_of_fd(struct proc *p, int fd) {
+    struct file *f = proc_get_file(p, fd);
+    if (!f || f->type != FT_TTY || !f->tty) {
+        return NULL;
     }
-    if (!f || !tty_is_console_file(f)) {
+    return f->tty;
+}
+
+int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
+    struct tty *t = tty_of_fd(p, fd);
+    if (!t) {
         return -ENOTTY;
     }
     if (pgrp <= 0) {
         return -EINVAL;
+    }
+    if (tty_session_of(t) != p->sid) {
+        return -ENOTTY;
     }
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     /* The new foreground group must belong to the caller's session */
@@ -505,29 +506,20 @@ int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
             break;
         }
     }
+    spin_unlock_irqrestore(&proc_lock, daif);
     if (!in_session) {
-        spin_unlock_irqrestore(&proc_lock, daif);
         return -EPERM;
     }
-    console_tty.fg_pgrp = pgrp;
-    spin_unlock_irqrestore(&proc_lock, daif);
+    tty_set_fg_pgrp(t, pgrp);
     return 0;
 }
 
 pid_t tty_tcgetpgrp(struct proc *p, int fd) {
-    struct file *f = NULL;
-    if (fd >= 0 && fd < NOFILE && p->fdtab) {
-        uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
-        f = p->fdtab->ofile[fd];
-        spin_unlock_irqrestore(&p->fdtab->lock, daif);
-    }
-    if (!f || !tty_is_console_file(f)) {
+    struct tty *t = tty_of_fd(p, fd);
+    if (!t) {
         return -ENOTTY;
     }
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    pid_t fg = console_tty.fg_pgrp;
-    spin_unlock_irqrestore(&proc_lock, daif);
-    return fg;
+    return tty_tcgetpgrp_tty(t);
 }
 
 /* --- Signal group-directed delivery helpers (proc_lock held) --- */
@@ -737,38 +729,24 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
     return -ESRCH;
 }
 
-/* Deliver a signal to the terminal's foreground group (Ctrl-C / Ctrl-Z) */
+/* Deliver a signal to the console's foreground group */
 void tty_signal_fg_pgrp(int sig) {
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    pid_t fg = console_tty.fg_pgrp;
-    bool woke = false;
+    struct tty *con = tty_console();
+    pid_t fg = tty_tcgetpgrp_tty(con);
     if (fg > 0) {
-        kill_pgrp_locked(fg, sig, &woke);
-    }
-    spin_unlock_irqrestore(&proc_lock, daif);
-    if (woke) {
-        smp_wakeup_others();
+        proc_kill_pgrp(fg, sig);
     }
 }
 
-/* True when a process would read the tty from a background group */
+/* True when a process would read the console from a background group */
 bool tty_background_reader(struct proc *p) {
-    if (!p || p->sid == 0) {
-        return false;
-    }
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    bool bg = console_tty.session == p->sid && console_tty.fg_pgrp != 0 &&
-              p->pgrp != console_tty.fg_pgrp;
-    spin_unlock_irqrestore(&proc_lock, daif);
-    return bg;
+    return tty_background_reader_tty(tty_console(), p);
 }
 
 /* True when a session owns the console and has a foreground group */
 bool tty_has_foreground(void) {
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    bool has = console_tty.session != 0 && console_tty.fg_pgrp != 0;
-    spin_unlock_irqrestore(&proc_lock, daif);
-    return has;
+    struct tty *con = tty_console();
+    return tty_session_of(con) != 0 && tty_tcgetpgrp_tty(con) != 0;
 }
 
 /* --- Scheduler & process lifecycle --- */
@@ -1767,8 +1745,11 @@ static void thread_exit_impl(int code) {
     leader->nthreads--;
 
     /* Console foreground group bookkeeping */
-    if (console_tty.fg_pgrp == p->tgid && leader->nthreads == 0) {
-        console_tty.fg_pgrp = 0;
+    if (leader->nthreads == 0) {
+        struct tty *con = tty_console();
+        if (tty_tcgetpgrp_tty(con) == p->tgid) {
+            tty_set_fg_pgrp(con, 0);
+        }
     }
 
     if (leader->nthreads > 0) {

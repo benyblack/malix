@@ -60,6 +60,8 @@ struct inode {
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
     uint64_t          mtime_s;    /* last modification (wall seconds) */
+    uint16_t          rdev_major; /* char devices: st_rdev */
+    uint16_t          rdev_minor;
 };
 
 struct pipe {
@@ -81,12 +83,16 @@ struct file {
     bool           pipe_write;
     struct socket *sock;
     void          *epoll;      /* FT_EPOLL: kernel epoll interest list */
+    struct tty    *tty;        /* FT_TTY: console or pty */
+    bool           tty_master; /* FT_TTY: master (ptmx) side of the pair */
 };
 
 void          fs_init(const void *initrd_start, size_t initrd_size);
 int           vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data);
 int           vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_fn,
                                dev_ioctl_fn ioctl_fn, void *priv);
+/* Register a character device under dev/<path> (one level) with an st_rdev */
+int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor);
 
 struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);

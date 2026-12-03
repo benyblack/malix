@@ -119,6 +119,7 @@ typedef void (*sighandler_t)(int);
 #define ENOSYS     38
 #define ENODEV     19
 #define ENOTTY     25
+#define ENXIO      6
 #define EACCES     13
 #define E2BIG      7
 #define ENAMETOOLONG 36

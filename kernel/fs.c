@@ -7,6 +7,7 @@
 #include "net.h"
 #include "pagecache.h"
 #include "poll.h"
+#include "tty.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "timer.h"
@@ -659,6 +660,63 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
     return 0;
 }
 
+int vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor) {
+    if (!path || !*path) {
+        return -EINVAL;
+    }
+    spin_lock(&fs_lock);
+    struct inode *dev_dir = mkdir_p("dev");
+    /* split "pts/0" -> dir "pts", leaf "0" */
+    char dirpart[NAME_MAX];
+    const char *leaf = path;
+    const char *slash = strchr(path, '/');
+    struct inode *parent = dev_dir;
+    if (slash) {
+        size_t dl = (size_t)(slash - path);
+        if (dl >= sizeof(dirpart)) {
+            spin_unlock(&fs_lock);
+            return -EINVAL;
+        }
+        memcpy(dirpart, path, dl);
+        dirpart[dl] = '\0';
+        struct inode *sub = find_child(dev_dir, dirpart);
+        if (!sub) {
+            sub = alloc_inode(FT_DIR, dirpart, dev_dir);
+            if (!sub) {
+                spin_unlock(&fs_lock);
+                return -ENOMEM;
+            }
+        }
+        parent = sub;
+        leaf = slash + 1;
+    }
+    struct inode *in = find_child(parent, leaf);
+    if (in && in->type == FT_DEV) {
+        in->rdev_major = major;
+        in->rdev_minor = minor;
+        spin_unlock(&fs_lock);
+        return 0;
+    }
+    if (!in) {
+        in = alloc_inode(FT_DEV, leaf, parent);
+        if (!in) {
+            spin_unlock(&fs_lock);
+            return -ENOMEM;
+        }
+    }
+    if (!in->dev) {
+        in->dev = (struct vfs_dev *)kzalloc(sizeof(*in->dev));
+        if (!in->dev) {
+            spin_unlock(&fs_lock);
+            return -ENOMEM;
+        }
+    }
+    in->rdev_major = major;
+    in->rdev_minor = minor;
+    spin_unlock(&fs_lock);
+    return 0;
+}
+
 int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_fn,
                      dev_ioctl_fn ioctl_fn, void *priv) {
     if (!name || !*name || strchr(name, '/') != NULL) {
@@ -700,26 +758,14 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
 /* Built-in character devices: /dev/console, /dev/null, /dev/zero */
 
 static ssize_t console_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
+    /* Unused for open() (the tty layer intercepts /dev/console), kept for
+     * any direct dev-table access */
     (void)priv;
     (void)off;
     if (len == 0) {
         return 0;
     }
-    char *d = (char *)dst;
-    int first = uart_getc();
-    if (first < 0) {
-        return first;
-    }
-    d[0] = (char)first;
-    size_t n = 1;
-    while (n < len) {
-        int c = uart_getc_nonblock();
-        if (c < 0) {
-            break;
-        }
-        d[n++] = (char)c;
-    }
-    return (ssize_t)n;
+    return tty_read_slave(tty_console(), dst, len, false);
 }
 
 static ssize_t console_dev_write(void *priv, uint32_t off, const void *src, size_t len) {
@@ -905,21 +951,26 @@ void fs_init(const void *initrd_start, size_t initrd_size) {
 }
 
 struct file *fs_open_console(uint32_t flags) {
+    /* The console is tty 0 (raw Malix behaviour preserved) */
+    struct tty *t = tty_console();
     spin_lock(&fs_lock);
     struct inode *in = resolve_locked(root_inode, "/dev/console", SYMLINK_MAX_DEPTH);
+    struct file *f = NULL;
     if (!in) {
         spin_unlock(&fs_lock);
         return NULL;
     }
-    struct file *f = alloc_file();
+    f = alloc_file();
     if (!f) {
         inode_put_locked(in);
         spin_unlock(&fs_lock);
         return NULL;
     }
-    f->type = FT_DEV;
+    f->type = FT_TTY;
     f->flags = flags;
     f->inode = in;
+    f->tty = t;
+    f->tty_master = false;
     spin_unlock(&fs_lock);
     return f;
 }
@@ -981,6 +1032,121 @@ static struct inode *open_follow_locked(struct inode *in, const char *canon,
     return in;
 }
 
+/* Intercept terminal device opens: console/tty -> tty0 slave; ptmx ->
+ * pty master; pts/N -> pty slave; tty -> the session's controlling tty
+ * (falling back to the console).  fs_lock held. */
+static struct file *tty_open_locked(const char *canon, uint32_t flags, int *err_out) {
+    struct file *f = NULL;
+    struct inode *in = NULL;
+    struct tty *t = NULL;
+    bool master = false;
+
+    if (strcmp(canon, "/dev/ptmx") == 0 || strcmp(canon, "/dev/ptc") == 0) {
+        t = tty_pty_alloc();
+        if (!t) {
+            if (err_out) *err_out = -ENXIO;
+            return NULL;
+        }
+        if (tty_master_open(t) < 0) {
+            if (err_out) *err_out = -ENXIO;
+            return NULL;
+        }
+        master = true;
+        in = resolve_locked(root_inode, "/dev/ptmx", SYMLINK_MAX_DEPTH);
+    } else if (strncmp(canon, "/dev/pts/", 9) == 0) {
+        int n = -1;
+        const char *q = canon + 9;
+        bool ok = *q != '\0';
+        while (*q) {
+            if (*q < '0' || *q > '9') {
+                ok = false;
+                break;
+            }
+            n = (n < 0 ? 0 : n) * 10 + (*q - '0');
+            q++;
+        }
+        if (!ok || n < 0 || n >= TTY_PTY_COUNT) {
+            if (err_out) *err_out = -ENXIO;
+            return NULL;
+        }
+        t = tty_get(n + 1);
+        if (tty_slave_open(t) < 0) {
+            if (err_out) *err_out = -ENXIO;
+            return NULL;
+        }
+        char pbuf[24];
+        strcpy(pbuf, "/dev/pts/");
+        char num[4];
+        int v = n;
+        int k = 0;
+        if (v == 0) {
+            num[k++] = '0';
+        } else {
+            char tmp[4];
+            int m = 0;
+            while (v > 0) {
+                tmp[m++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (m > 0) {
+                num[k++] = tmp[--m];
+            }
+        }
+        num[k] = '\0';
+        {
+            char *pp = pbuf;
+            while (*pp) {
+                pp++;
+            }
+            char *qq = num;
+            while (*qq) {
+                *pp++ = *qq++;
+            }
+            *pp = '\0';
+        }
+        in = resolve_locked(root_inode, pbuf, SYMLINK_MAX_DEPTH);
+    } else if (strcmp(canon, "/dev/console") == 0) {
+        t = tty_console();
+        in = resolve_locked(root_inode, "/dev/console", SYMLINK_MAX_DEPTH);
+    } else if (strcmp(canon, "/dev/tty") == 0) {
+        /* the session's controlling tty; fall back to the console */
+        struct proc *cur = proc_current();
+        t = NULL;
+        if (cur && cur->sid > 0) {
+            /* /dev/tty: the session's controlling tty */
+            for (int i = 0; i < TTY_COUNT; i++) {
+                struct tty *cand = tty_get(i);
+                if (cand && cand->used && cand->session == cur->sid) {
+                    t = cand;
+                    break;
+                }
+            }
+        }
+        if (!t) {
+            t = tty_console();
+        }
+        in = resolve_locked(root_inode, "/dev/tty", SYMLINK_MAX_DEPTH);
+        (void)0;
+    } else {
+        return NULL; /* not a tty path */
+    }
+
+    f = alloc_file();
+    if (!f) {
+        if (in) {
+            inode_put_locked(in);
+        }
+        if (err_out) *err_out = -EMFILE;
+        return NULL;
+    }
+    f->type = FT_TTY;
+    f->flags = flags;
+    f->inode = in;
+    f->tty = t;
+    f->tty_master = master;
+    return f;
+}
+
 struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out) {
     spin_lock(&fs_lock);
     char canon[PATH_MAX];
@@ -988,6 +1154,12 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
         spin_unlock(&fs_lock);
         if (err_out) *err_out = -EINVAL;
         return NULL;
+    }
+
+    struct file *tty_f = tty_open_locked(canon, flags, err_out);
+    if (tty_f) {
+        spin_unlock(&fs_lock);
+        return tty_f;
     }
 
     uint32_t acc = flags & O_ACCMODE;
@@ -1146,6 +1318,8 @@ void fs_close(struct file *f) {
     bool           pipe_write = f->pipe_write;
     struct socket *sock       = f->sock;
     void          *epoll_obj  = f->epoll;
+    struct tty    *tty        = f->tty;
+    bool           tty_master = f->tty_master;
     struct inode  *inode      = f->inode;
     uint32_t       acc        = f->flags & O_ACCMODE;
     memset(f, 0, sizeof(*f));
@@ -1153,6 +1327,13 @@ void fs_close(struct file *f) {
 
     if (type == FT_EPOLL && epoll_obj) {
         kfree(epoll_obj);
+    }
+    if (type == FT_TTY && tty) {
+        if (tty_master) {
+            tty_master_close(tty);
+        } else if (tty != tty_console()) {
+            tty_slave_close(tty);
+        }
     }
 
     if (type == FT_FILE && inode && inode->mount) {
@@ -1290,15 +1471,15 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
     if (acc == O_WRONLY) {
         return -EBADF;
     }
+    if (f->type == FT_TTY) {
+        ssize_t n = f->tty_master
+            ? tty_read_master(f->tty, buf, count, (f->flags & O_NONBLOCK) != 0)
+            : tty_read_slave(f->tty, buf, count, (f->flags & O_NONBLOCK) != 0);
+        return n;
+    }
     if (f->type == FT_DEV) {
         if (!f->inode || !f->inode->dev || !f->inode->dev->read) {
             return -EIO;
-        }
-        /* O_NONBLOCK console/tty: empty rx queue reports EAGAIN instead of
-         * parking the reader */
-        if ((f->flags & O_NONBLOCK) && f->inode->dev->read == console_dev_read &&
-            uart_rx_available() == 0) {
-            return -EAGAIN;
         }
         ssize_t n = f->inode->dev->read(f->inode->dev->priv, f->offset, buf, count);
         if (n > 0) {
@@ -1334,6 +1515,11 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
     uint32_t acc = f->flags & O_ACCMODE;
     if (acc == O_RDONLY) {
         return -EBADF;
+    }
+    if (f->type == FT_TTY) {
+        return f->tty_master
+            ? tty_write_master(f->tty, buf, count, (f->flags & O_NONBLOCK) != 0)
+            : tty_write_slave(f->tty, buf, count, (f->flags & O_NONBLOCK) != 0);
     }
     if (f->type == FT_DEV) {
         if (!f->inode || !f->inode->dev || !f->inode->dev->write) {
@@ -1696,10 +1882,7 @@ uint64_t inode_mtime_s(struct inode *in) {
     return in ? in->mtime_s : 0;
 }
 
-/* tty readiness hook (replaced by kernel/tty.c when ttys land) */
+/* tty readiness for the poll engine */
 uint32_t fs_tty_poll_events(struct file *f) {
-    if (f->type == FT_DEV && f->inode && uart_rx_available() > 0) {
-        return 0x0001U | 0x0040U; /* POLLIN | POLLRDNORM */
-    }
-    return 0x0004U | 0x0100U; /* POLLOUT | POLLWRNORM */
+    return tty_file_events(f->tty, f->tty_master);
 }
