@@ -220,6 +220,17 @@ void pagecache_put_page(void *page_va) {
     spin_unlock_irqrestore(&pc_lock, daif);
 }
 
+void pagecache_ref_pa(uint64_t pa) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    size_t idx = frame_idx_of(pa & PAGE_MASK);
+    struct pc_page *p = pc_owner[idx];
+    if (p && (uint64_t)VIRT_TO_PHYS((uintptr_t)p->page) == (pa & PAGE_MASK) &&
+        p->refcnt < UINT32_MAX - 1U) {
+        p->refcnt++;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
 void pagecache_mark_dirty(void *page_va) {
     uint64_t daif = spin_lock_irqsave(&pc_lock);
     struct pc_page *p = lookup_by_va_locked(page_va);

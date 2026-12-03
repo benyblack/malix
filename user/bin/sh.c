@@ -206,6 +206,12 @@ struct simple_cmd {
 static int run_builtin(struct simple_cmd *cmd);
 
 static void exec_cmd(struct simple_cmd *cmd) {
+    /* The shell ignores terminal signals interactively; forked children must
+     * run with the default dispositions restored (POSIX job control) */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGQUIT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
     if (cmd->redir_in) {
         int fd = open(cmd->redir_in, O_RDONLY);
         if (fd < 0) {
@@ -355,7 +361,15 @@ static int run_pipeline(char *seg) {
         if (pid == 0) {
             /* Own process group for the whole pipeline (avoid the setpgid
              * race by doing it in the child AND the parent) */
+            if (pgid == 0) {
+                pgid = getpid();
+            }
             setpgid(0, pgid);
+            /* Foreground pipelines take the terminal in the child as well so
+             * the first read cannot race the parent's tcsetpgrp (SIGTTIN) */
+            if (!background) {
+                tcsetpgrp(STDIN_FILENO, pgid);
+            }
             if (i > 0) {
                 dup2(pipes[i - 1][0], STDIN_FILENO);
             }

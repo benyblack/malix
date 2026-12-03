@@ -199,7 +199,8 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
         if (acc == O_RDONLY && shared && (prot & PROT_WRITE)) {
             return -EACCES;
         }
-        file = p->ofile[fd]->inode;
+        /* The VMA owns its own inode reference (released at munmap/exit) */
+        file = fs_inode_get(p->ofile[fd]->inode);
         file_off = offset;
         /* Snapshot of readable file data; the tail beyond EOF reads as zeros */
         uint64_t avail = file->size > offset ? (uint64_t)file->size - offset : 0;
@@ -290,9 +291,23 @@ int64_t vm_madvise_dontneed(struct proc *p, uint64_t addr, uint64_t length) {
     if (!vm_find_vma(p, addr) && !vm_find_vma(p, addr + len - 1)) {
         return -ENOMEM;
     }
-    /* Drop the pages but keep the VMAs: anon re-faults as zeros, private file
+    /* Drop the pages but KEEP the VMAs: anon re-faults as zeros, private file
      * pages re-fault from the page cache, shared pages are synced first. */
-    vma_remove_range(p, addr, len);
+    uint64_t end = addr + len;
+    for (int i = 0; i < MAX_VMAS; i++) {
+        struct vma *v = &p->vmas[i];
+        if (v->len == 0) {
+            continue;
+        }
+        uint64_t vs = v->start;
+        uint64_t ve = vs + v->len;
+        if (end <= vs || addr >= ve) {
+            continue;
+        }
+        uint64_t zap_from = addr > vs ? addr : vs;
+        uint64_t zap_to   = end < ve ? end : ve;
+        zap_range(p, zap_from, zap_to - zap_from, v);
+    }
     return 0;
 }
 
@@ -406,11 +421,13 @@ static int fault_in_file_page(struct proc *p, struct vma *v, uint64_t va, bool w
             mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg),
                         vma_pte_flags(v, rw), false);
         } else {
-            /* MAP_PRIVATE: always read-only + COW; writes copy to an anon page */
+            /* MAP_PRIVATE: always read-only + COW; writes copy to an anon page
+             * and release this reference at that point (see break_cow). */
             mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, false),
                         (v->prot & PROT_WRITE) != 0);
         }
-        pagecache_put_page(pg);
+        /* The PTE now owns the reference taken by pagecache_get_page; it is
+         * released by mmu_zap_user_page/mmu_destroy_user_pt at unmap/exit. */
     } else if (data_avail <= 0) {
         /* Entirely beyond file data: anonymous zero page (BSS-style tail) */
         if (write) {

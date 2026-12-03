@@ -277,8 +277,9 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
                 if (pagecache_owns_pa(pa)) {
                     /* Page-cache page (file mmap / ELF): keep permissions
                      * exactly (shared mappings stay writable for both sides,
-                     * private mappings stay RO+COW) and take a cache ref. */
-                    page_ref_inc((void *)PHYS_TO_VIRT(pa));
+                     * private mappings stay RO+COW); each PTE mapping holds
+                     * one page-cache reference, matching the teardown path. */
+                    pagecache_ref_pa(pa);
                     dst_l3[i3] = pte;
                     continue;
                 }

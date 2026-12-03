@@ -130,8 +130,8 @@ int sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid) {
         spin_unlock_irqrestore(&proc_lock, daif);
         return -ESRCH;
     }
-    if (pgid == 0) {
-        target->pgrp = target->pid;
+    if (pgid == 0 || pgid == target->pid) {
+        target->pgrp = target->pid; /* create/join own group */
     } else {
         /* pgid must name an existing group within the same session */
         bool found = false;
@@ -250,12 +250,14 @@ void tty_signal_fg_pgrp(int sig) {
                 p->pgrp != fg) {
                 continue;
             }
-            p->sig_pending |= (1U << (uint32_t)sig);
-            if (p->state == PSTATE_SLEEPING) {
-                p->sleep_chan = NULL;
-                p->wake_tick = 0;
-                p->state = PSTATE_RUNNABLE;
-                woke = true;
+            if (p->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+                p->sig_pending |= (1U << (uint32_t)sig);
+                if (p->state == PSTATE_SLEEPING) {
+                    p->sleep_chan = NULL;
+                    p->wake_tick = 0;
+                    p->state = PSTATE_RUNNABLE;
+                    woke = true;
+                }
             }
         }
     }
@@ -575,7 +577,9 @@ static int kill_pgrp_locked(pid_t pgrp, int sig, bool *woke_out) {
             *woke_out = true;
             continue;
         }
-        p->sig_pending |= (1U << (uint32_t)sig);
+        if (p->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+            p->sig_pending |= (1U << (uint32_t)sig);
+        }
         if (sig == SIGCONT) {
             /* DFL/IGN SIGCONT just discards pending stop signals */
             p->sig_pending &= ~((1U << SIGTSTP) | (1U << SIGTTIN) | (1U << SIGTTOU));
@@ -666,7 +670,9 @@ int proc_kill(pid_t pid, int sig) {
             }
             woke = true;
         } else {
-            p->sig_pending |= (1U << (uint32_t)sig);
+            if (p->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+                p->sig_pending |= (1U << (uint32_t)sig);
+            }
             if (sig == SIGCONT) {
                 p->sig_pending &= ~((1U << SIGTSTP) | (1U << SIGTTIN) | (1U << SIGTTOU));
             }

@@ -32,6 +32,9 @@ void     pagecache_set_flush(struct vfs_mount *mnt, pc_flush_fn flush);
  * when the page is not cached (readers of absent ramfs pages use zeros). */
 void    *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create);
 void     pagecache_put_page(void *page_va);   /* drop one reference from get */
+/* Take one reference on a cached page identified by physical address (used by
+ * fork: every user PTE mapping of a cache page holds exactly one ref) */
+void     pagecache_ref_pa(uint64_t pa);
 void     pagecache_mark_dirty(void *page_va);
 bool     pagecache_owns_pa(uint64_t pa);      /* reverse lookup pa -> cache */
 

@@ -136,9 +136,8 @@ static int test_stack_growth(void) {
      * killed with SIGSEGV on the guard page */
     pid_t pid = fork();
     if (pid == 0) {
-        for (;;) {
-            stack_walker(1, 0);
-        }
+        /* 10M frames far exceeds the 8 MiB stack: must die on the guard page */
+        stack_walker(10000000L, 0);
         exit(0);
     }
     int st = 0;
@@ -228,14 +227,21 @@ static int test_shared_file_mmap(void) {
             return 1;
         }
     }
-    /* ...and through read() on the same file */
+    /* ...and through read() on the same file (the child wrote 4 bytes) */
     uint8_t buf[8];
     if (file_read_at(shared_path, 4096, buf, sizeof(buf)) < 0) {
         return 1;
     }
-    for (size_t i = 0; i < sizeof(buf); i++) {
+    for (size_t i = 0; i < 4; i++) {
         if (buf[i] != 0xAB) {
             hexdump_byte_check_failed("shared read() visibility", 4096 + i, buf[i], 0xAB);
+            return 1;
+        }
+    }
+    for (size_t i = 4; i < sizeof(buf); i++) {
+        if (buf[i] != pattern_at(4096 + i)) {
+            hexdump_byte_check_failed("shared read() untouched tail", 4096 + i,
+                                      buf[i], pattern_at(4096 + i));
             return 1;
         }
     }
@@ -284,7 +290,7 @@ static int test_private_cow_mmap(void) {
     }
     uint8_t *m = mmap(NULL, shared_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     if (m == MAP_FAILED) {
-        printf("FAIL: mmap private\n");
+        printf("FAIL: mmap private (fd=%d)\n", fd);
         return 1;
     }
     if (m[0] != pattern_at(0)) {
@@ -528,6 +534,12 @@ int main(int argc, char **argv) {
     if (test_msync_persist() != 0) return 1;
     if (test_madvise() != 0) return 1;
     if (test_fork_cow_lazy() != 0) return 1;
+
+    /* Remove the test files so their pinned page-cache pages are released
+     * (keeps the before/after MemFree accounting clean for leak checks) */
+    unlink(shared_path);
+    unlink("/tmp/t2msync.bin");
+
     puts("[t2test] ALL PASS");
     return 0;
 }

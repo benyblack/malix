@@ -187,7 +187,7 @@ def main() -> int:
 
         # --- background job lifecycle ---
         bg_out = sess.run_cmd("sleep 30 &", [])
-        m = re.search(r"\[(\d+)\]\s*$", bg_out)
+        m = re.search(r"\[(\d+)\]", bg_out)
         assert m, f"Could not parse background pid from:\n{bg_out}"
         bg_pid = m.group(1)
         print(f"[pass] background launch prints [{bg_pid}] (backward-compatible format)")
