@@ -53,6 +53,7 @@ OBJCOPY := $(CROSS_COMPILE)objcopy
 OBJDUMP := $(CROSS_COMPILE)objdump
 
 COMMON_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror \
+                 -MMD -MP \
                  -ffreestanding -nostdlib -nostartfiles \
                  -fno-pie -no-pie -fno-stack-protector \
                  -mgeneral-regs-only -mno-outline-atomics \
@@ -70,9 +71,9 @@ KERNEL_ASM_SRCS := \
 KERNEL_C_SRCS := \
 	kernel/arch/aarch64/mmu.c \
 	kernel/arch/aarch64/psci.c \
-		kernel/drivers/uart.c \
-		kernel/drivers/virtio_console.c \
-		kernel/drivers/gic.c \
+	kernel/drivers/uart.c \
+	kernel/drivers/virtio_console.c \
+	kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
 	kernel/drivers/virtio.c \
 	kernel/drivers/virtio_blk.c \
@@ -110,8 +111,13 @@ USER_LIB_OBJS := \
 
 USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test smptest kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
+DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
+              $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
-.PHONY: all build image raspi4b applevz vm-build vm-run test-vm run test test-ext2 test-smp test-image test-raspi4 clean docker-image docker-shell
+.PHONY: all build image raspi4b applevz vm-build vm-run run \
+        test test-ext2 test-net test-gpu test-smp test-busybox test-mcc \
+        test-fdt test-image test-raspi4 test-vm test-all \
+        clean clean-all docker-image docker-shell
 .SECONDARY:
 
 all: build
@@ -157,8 +163,23 @@ test: build
 test-ext2: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-ext2
 
+test-net: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net
+
+test-gpu: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-gpu
+
 test-smp: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-smp
+
+test-busybox: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-busybox
+
+test-mcc: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
+
+test-fdt: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-fdt
 
 test-image: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-image
@@ -166,8 +187,17 @@ test-image: build
 test-raspi4: raspi4b
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-raspi4
 
+test-all: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
+	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
+		$(MAKE) test-vm; \
+	fi
+
 clean:
 	rm -rf $(BUILD_DIR)
+
+clean-all:
+	rm -rf build build-raspi4b build-applevz
 
 else
 
@@ -200,8 +230,23 @@ test: $(KERNEL_ELF)
 test-ext2: $(KERNEL_ELF) $(DISK_IMG)
 	python3 scripts/test_ext2.py $(KERNEL_ELF)
 
+test-net: $(KERNEL_ELF)
+	python3 scripts/test_net.py $(KERNEL_ELF)
+
+test-gpu: $(KERNEL_ELF)
+	python3 scripts/test_gpu.py $(KERNEL_ELF)
+
 test-smp: $(KERNEL_ELF)
 	python3 scripts/test_smp.py $(KERNEL_ELF)
+
+test-busybox: $(KERNEL_ELF)
+	python3 scripts/test_busybox.py $(KERNEL_ELF)
+
+test-mcc: $(KERNEL_ELF)
+	python3 scripts/test_mcc.py $(KERNEL_ELF)
+
+test-fdt:
+	sh scripts/test_fdt.sh
 
 test-image: $(KERNEL_IMG)
 	python3 scripts/test_image.py $(KERNEL_IMG)
@@ -210,6 +255,8 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
+test-all: test test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-fdt test-image test-raspi4
+
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
 	dd if=/dev/zero of=$@ bs=1M count=16 status=none
@@ -217,6 +264,9 @@ $(DISK_IMG):
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+clean-all:
+	rm -rf build build-raspi4b build-applevz
 
 # --- Userland ---
 
@@ -272,5 +322,7 @@ $(KERNEL_ELF): $(KERNEL_OBJS) kernel/linker.ld
 $(KERNEL_IMG): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 	@ls -lh $@
+
+-include $(DEPS)
 
 endif
