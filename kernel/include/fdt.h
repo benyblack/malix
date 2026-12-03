@@ -37,6 +37,7 @@ struct fdt_board_info {
     uint64_t pci_ecam_base;                  /* Generic PCIe ECAM base, or 0 */
     uint64_t pci_mmio32_base;                /* PCI MMIO32 window base, or 0 */
     uint64_t pci_mmio64_base;                /* PCI MMIO64 window base, or 0 */
+    uint32_t pci_irq_map[32];                /* PCI bus 0 dev 0..31 INTA -> GIC INTID, or 0 */
 };
 
 bool     fdt_valid(const void *dtb);

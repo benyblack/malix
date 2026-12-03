@@ -91,6 +91,9 @@ void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
     if (bi->pci_mmio64_base != 0) {
         b->pci_mmio64_pa = bi->pci_mmio64_base;
     }
+    for (uint32_t i = 0; i < 32U; i++) {
+        b->pci_irq_map[i] = bi->pci_irq_map[i];
+    }
     if (bi->timer_irq != 0) {
         b->timer_irq = bi->timer_irq;
     }

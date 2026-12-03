@@ -72,6 +72,7 @@ class FdtBoardInfo(ctypes.Structure):
         ("pci_ecam_base", ctypes.c_uint64),
         ("pci_mmio32_base", ctypes.c_uint64),
         ("pci_mmio64_base", ctypes.c_uint64),
+        ("pci_irq_map", ctypes.c_uint32 * 32),
     ]
 
 lib = ctypes.CDLL("/tmp/libfdt.so")
@@ -113,7 +114,9 @@ bases = [bi.virtio[i].base for i in range(bi.num_virtio)]
 irqs = [bi.virtio[i].irq for i in range(bi.num_virtio)]
 assert min(bases) == 0x0a000000 and max(bases) == 0x0a003e00
 assert min(irqs) == 48 and max(irqs) == 79
-print("[pass] QEMU virt DTB (hvc) assertions passed")
+# QEMU virt PCIe interrupt-map swizzles bus 0 INTA across SPIs 3..6 -> INTIDs 35..38
+assert [bi.pci_irq_map[d] for d in range(8)] == [35, 36, 37, 38, 35, 36, 37, 38], [bi.pci_irq_map[d] for d in range(8)]
+print("[pass] QEMU virt DTB (hvc + PCI interrupt-map) assertions passed")
 
 # Test 1b: real QEMU virt DTB with virtualization=on (EL2 -> psci=smc)
 virt_el2_data = open("/tmp/virt_el2.dtb", "rb").read()
@@ -277,17 +280,26 @@ prop3("interrupts", u32(1, 13, 0xF08, 1, 14, 0xF08, 1, 11, 0xF08, 1, 10, 0xF08))
 end_node3()
 begin_node3("intc@10000000")
 prop3("compatible", b"arm,gic-v3\x00")
+prop3("phandle", u32(1))
+prop3("#address-cells", u32(2))
+prop3("#interrupt-cells", u32(3))
 prop3("reg", u64(0x10000000, 0x10000, 0x10010000, 0x40000))
 end_node3()
 begin_node3("pcie@40000000")
 prop3("compatible", b"pci-host-ecam-generic\x00")
 prop3("#address-cells", u32(3))
 prop3("#size-cells", u32(2))
+prop3("#interrupt-cells", u32(1))
 prop3("reg", u64(0x40000000, 0x10000000))
 prop3("ranges",
       u32(0x01000000, 0, 0x6FFF0000, 0, 0x6FFF0000, 0, 0x10000) +
       u32(0x02000000, 0, 0x50000000, 0, 0x50000000, 0, 0x1FFF0000) +
       u32(0x43000000, 1, 0x00000000, 1, 0x00000000, 0, 0x40000000))
+prop3("interrupt-map-mask", u32(0xF800, 0, 0, 0x7))
+imap3 = bytearray()
+for dev in range(32):
+    imap3.extend(u32(dev << 11, 0, 0, 1, 1, 0, 0, 0, 32 + dev, 4))
+prop3("interrupt-map", bytes(imap3))
 end_node3()
 end_node3()
 st3.extend(struct.pack(">I", FDT_END))
@@ -315,6 +327,7 @@ assert bi3.num_cpus == 2 and bi3.timer_irq == 30 and bi3.psci_method == FDT_PSCI
 assert bi3.pci_ecam_base == 0x40000000
 assert bi3.pci_mmio32_base == 0x50000000
 assert bi3.pci_mmio64_base == 0x100000000
-print("[pass] Apple VZ GICv3, PCI ECAM/ranges, hypervisor model, and no-PL011 assertions passed")
+assert [bi3.pci_irq_map[d] for d in range(32)] == [64 + d for d in range(32)], [bi3.pci_irq_map[d] for d in range(8)]
+print("[pass] Apple VZ GICv3, PCI ECAM/ranges/interrupt-map, hypervisor model, and no-PL011 assertions passed")
 print("All FDT tests passed!")
 PY
