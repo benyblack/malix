@@ -599,7 +599,19 @@ static int64_t do_clock_nanosleep(struct proc *p, uint64_t clk, uint64_t flags,
     uint64_t delta_ns;
     if (flags & TIMER_ABSTIME) {
         struct linux_timespec now;
-        do_clock_gettime(p, clk, (uint64_t)&now);
+        switch (clk) {
+        case CLKID_REALTIME:
+        case CLKID_REAL_COARSE:
+            ts_realtime(&now);
+            break;
+        case CLKID_PROC_CPUTIME:
+        case CLKID_THREAD_CPUTIME:
+            ts_cputime(p, &now);
+            break;
+        default: /* monotonic family */
+            ts_monotonic(&now);
+            break;
+        }
         int64_t dsec  = ts.tv_sec - now.tv_sec;
         int64_t dnsec = ts.tv_nsec - now.tv_nsec;
         if (dnsec < 0) {
@@ -1770,12 +1782,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_TIMES: {
         struct linux_tms tms;
         memset(&tms, 0, sizeof(tms));
-        uint64_t tick_usecs = 1000000UL / TIMER_HZ;
+        tms.tms_utime = (int64_t)p->ticks; /* 100 Hz clock ticks */
         if (a0 && copy_to_user(p, a0, &tms, sizeof(tms)) < 0) {
             ret = -EFAULT;
             break;
         }
-        ret = (int64_t)timer_ticks() * (int64_t)(tick_usecs / 10000UL + 1UL);
+        ret = (int64_t)timer_ticks(); /* clock ticks since boot (USER_HZ=100) */
         break;
     }
 
