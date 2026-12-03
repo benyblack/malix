@@ -116,6 +116,8 @@ int           fs_stat_path(struct inode *cwd, const char *path, struct malix_sta
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);
 int           fs_mkdir(struct inode *cwd, const char *path);
 int           fs_unlink(struct inode *cwd, const char *path);
+/* rename(2): ramfs only; mounted filesystems return -ENOSYS */
+int           fs_rename(struct inode *cwd, const char *oldpath, const char *newpath);
 int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
 int           fs_truncate_inode(struct inode *in, uint32_t size);
 uint64_t      inode_mtime_s(struct inode *in);

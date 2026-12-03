@@ -1882,6 +1882,93 @@ uint64_t inode_mtime_s(struct inode *in) {
     return in ? in->mtime_s : 0;
 }
 
+/* rename(2)/rename(3) for the ramfs tree only: move (or overwrite) an
+ * inode within the same ramfs parent scope.  Mounted filesystems return
+ * -ENOSYS (documented; ext2 rename is out of scope). */
+int fs_rename(struct inode *cwd, const char *oldpath, const char *newpath) {
+    spin_lock(&fs_lock);
+    char canon_old[PATH_MAX];
+    char canon_new[PATH_MAX];
+    if (vfs_normalize_path_locked(cwd, oldpath, canon_old, sizeof(canon_old)) < 0 ||
+        vfs_normalize_path_locked(cwd, newpath, canon_new, sizeof(canon_new)) < 0) {
+        spin_unlock(&fs_lock);
+        return -EINVAL;
+    }
+    if (vfs_find_mount(canon_old, NULL) || vfs_find_mount(canon_new, NULL)) {
+        spin_unlock(&fs_lock);
+        return -ENOSYS; /* persistent mounts: rename not implemented */
+    }
+
+    char leaf_old[NAME_MAX];
+    char leaf_new[NAME_MAX];
+    struct inode *parent_old = ramfs_resolve_parent_canon(canon_old, leaf_old);
+    struct inode *parent_new = ramfs_resolve_parent_canon(canon_new, leaf_new);
+    if (!parent_old || !parent_new || parent_old->type != FT_DIR ||
+        parent_new->type != FT_DIR) {
+        spin_unlock(&fs_lock);
+        return -ENOENT;
+    }
+    if (strcmp(leaf_old, ".") == 0 || strcmp(leaf_old, "..") == 0 ||
+        strcmp(leaf_new, ".") == 0 || strcmp(leaf_new, "..") == 0) {
+        spin_unlock(&fs_lock);
+        return -EINVAL;
+    }
+
+    struct inode *in = find_child(parent_old, leaf_old);
+    if (!in) {
+        spin_unlock(&fs_lock);
+        return -ENOENT;
+    }
+    if (in->type == FT_DEV) {
+        spin_unlock(&fs_lock);
+        return -EPERM;
+    }
+    struct inode *existing = find_child(parent_new, leaf_new);
+    if (existing) {
+        if (existing->type == FT_DIR && in->type != FT_DIR) {
+            spin_unlock(&fs_lock);
+            return -EISDIR;
+        }
+        if (existing->type != FT_DIR && in->type == FT_DIR) {
+            spin_unlock(&fs_lock);
+            return -ENOTDIR;
+        }
+        if (existing->type == FT_DIR && existing->first_child != NULL) {
+            spin_unlock(&fs_lock);
+            return -ENOTEMPTY;
+        }
+        /* unlink the target (dev nodes cannot be renamed over) */
+        struct inode **pp = &parent_new->first_child;
+        while (*pp && *pp != existing) {
+            pp = &(*pp)->next_sibling;
+        }
+        if (*pp) {
+            *pp = existing->next_sibling;
+            existing->unlinked = true;
+            existing->parent = NULL;
+            existing->next_sibling = NULL;
+            inode_put_locked(existing);
+        }
+    }
+    /* unlink from the old parent and relink under the new one */
+    struct inode **pp = &parent_old->first_child;
+    while (*pp && *pp != in) {
+        pp = &(*pp)->next_sibling;
+    }
+    if (!*pp) {
+        spin_unlock(&fs_lock);
+        return -ENOENT;
+    }
+    *pp = in->next_sibling;
+    strncpy(in->name, leaf_new, NAME_MAX - 1);
+    in->name[NAME_MAX - 1] = '\0';
+    in->parent = parent_new;
+    in->next_sibling = parent_new->first_child;
+    parent_new->first_child = in;
+    spin_unlock(&fs_lock);
+    return 0;
+}
+
 /* tty readiness for the poll engine */
 uint32_t fs_tty_poll_events(struct file *f) {
     return tty_file_events(f->tty, f->tty_master);

@@ -144,6 +144,14 @@
 #define LNR_EPOLL_PWAIT     22
 #define LNR_ACCEPT4         242
 #define LNR_EPOLL_PWAIT2    441
+#define LNR_STATFS          43
+#define LNR_FSTATFS         44
+#define LNR_RENAMEAT        264
+#define LNR_RENAMEAT2       276
+#define LNR_MEMBARRIER      283
+#define LNR_SIGNALFD4       74
+#define LNR_PIDFD_OPEN      434
+#define LNR_IO_URING_SETUP  425
 #define LNR_CLONE3          435
 #define LNR_CLOSE_RANGE     436
 
@@ -431,8 +439,21 @@ static struct inode *dirfd_base(struct proc *p, int dirfd) {
     return NULL;
 }
 
+static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
+                                uint32_t size, uint64_t mtime_s,
+                                uint16_t dev_major, uint16_t dev_minor);
+static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
+                                 uint32_t size, uint64_t mtime_s,
+                                 uint16_t dev_major, uint16_t dev_minor);
+
 static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
                             uint32_t size, uint64_t mtime_s) {
+    fill_linux_stat_dev(lst, type, ino, size, mtime_s, 0, 0);
+}
+
+static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
+                                uint32_t size, uint64_t mtime_s,
+                                uint16_t dev_major, uint16_t dev_minor) {
     memset(lst, 0, sizeof(*lst));
     lst->st_dev     = 1;
     lst->st_ino     = ino ? ino : 1;
@@ -450,7 +471,11 @@ static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
         break;
     case FT_DEV:
         lst->st_mode  = LINUX_S_IFCHR | 0666U;
-        lst->st_rdev  = 0x0501;
+        if (dev_major != 0 || dev_minor != 0) {
+            lst->st_rdev = ((uint64_t)dev_major << 8) | dev_minor;
+        } else {
+            lst->st_rdev = 0x0501;
+        }
         break;
     case FT_PIPE:
         lst->st_mode  = LINUX_S_IFIFO | 0600U;
@@ -469,6 +494,12 @@ static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
 
 static void fill_linux_statx(struct linux_statx *sx, uint32_t type, uint32_t ino,
                              uint32_t size, uint64_t mtime_s) {
+    fill_linux_statx_dev(sx, type, ino, size, mtime_s, 0, 0);
+}
+
+static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
+                                 uint32_t size, uint64_t mtime_s,
+                                 uint16_t dev_major, uint16_t dev_minor) {
     memset(sx, 0, sizeof(*sx));
     uint32_t mode;
     switch (type) {
@@ -490,8 +521,12 @@ static void fill_linux_statx(struct linux_statx *sx, uint32_t type, uint32_t ino
     sx->stx_dev_major       = 0;
     sx->stx_dev_minor       = 1;
     if (type == FT_DEV) {
-        sx->stx_rdev_major = 5;
-        sx->stx_rdev_minor = 1;
+        sx->stx_rdev_major = dev_major;
+        sx->stx_rdev_minor = dev_minor;
+        if (dev_major == 0 && dev_minor == 0) {
+            sx->stx_rdev_major = 5;
+            sx->stx_rdev_minor = 1;
+        }
     }
     sx->stx_atime.tv_sec  = (int64_t)mtime_s;
     sx->stx_btime.tv_sec  = (int64_t)mtime_s;
@@ -1735,7 +1770,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_stat(&lst, in->type, in->ino, in->size, inode_mtime_s(in));
+            fill_linux_stat_dev(&lst, in->type, in->ino, in->size,
+                                inode_mtime_s(in), in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a2, &lst, sizeof(lst)) < 0 ? -EFAULT : 0;
@@ -1776,7 +1812,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_statx(&sx, in->type, in->ino, in->size, inode_mtime_s(in));
+            fill_linux_statx_dev(&sx, in->type, in->ino, in->size,
+                                 inode_mtime_s(in), in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a4, &sx, sizeof(sx)) < 0 ? -EFAULT : 0;
@@ -1808,8 +1845,67 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
+    case LNR_STATFS:
+    case LNR_FSTATFS: {
+        /* struct statfs (asm-generic, 120 bytes); shutil.disk_usage uses it */
+        struct linux_statfs {
+            int64_t  f_type;
+            int64_t  f_bsize;
+            int64_t  f_blocks;
+            int64_t  f_bfree;
+            int64_t  f_bavail;
+            int64_t  f_files;
+            int64_t  f_ffree;
+            uint8_t  f_fsid[8];
+            int64_t  f_namelen;
+            int64_t  f_frsize;
+            int64_t  f_flags;
+            int64_t  f_spare[4];
+        } sf;
+        memset(&sf, 0, sizeof(sf));
+        sf.f_type   = 0xEF53;          /* ext2 superblock magic */
+        sf.f_bsize  = 4096;
+        sf.f_namelen = NAME_MAX;
+        sf.f_frsize = 4096;
+        sf.f_flags  = 0;
+        sf.f_blocks = 128 * 1024UL;    /* fixed accounting: 512 MiB pool */
+        sf.f_bfree  = sf.f_blocks / 2;
+        sf.f_bavail = sf.f_bfree;
+        sf.f_files  = 65536;
+        sf.f_ffree  = 32768;
+        ret = copy_to_user(p, num == LNR_STATFS ? a1 : a2, &sf, sizeof(sf)) < 0
+                  ? -EFAULT : 0;
+        break;
+    }
+
+    case LNR_RENAMEAT:
+    case LNR_RENAMEAT2: {
+        /* renameat(olddirfd, oldpath, newdirfd, newpath[, flags]) */
+        struct inode *base_old = dirfd_base(p, (int)a0);
+        struct inode *base_new = dirfd_base(p, (int)a2);
+        char oldp[PATH_MAX];
+        char newp[PATH_MAX];
+        if (!base_old || !base_new) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, oldp, a1, sizeof(oldp)) < 0) { ret = -EFAULT; break; }
+        if (copy_str_from_user(p, newp, a3, sizeof(newp)) < 0) { ret = -EFAULT; break; }
+        if (num == LNR_RENAMEAT2 && a4 != 0) {
+            ret = -EINVAL; /* RENAME_* flag combinations unsupported */
+            break;
+        }
+        ret = fs_rename(base_old, oldp, newp);
+        break;
+    }
+
     case LNR_UTIMENSAT:
         ret = 0; /* timestamps accepted but not tracked per-file (documented) */
+        break;
+
+    case LNR_MEMBARRIER:
+    case LNR_SIGNALFD4:
+    case LNR_PIDFD_OPEN:
+    case LNR_IO_URING_SETUP:
+        ret = -ENOSYS; /* known-unimplemented: fail quietly (glibc/python
+                        * fall back without a kernel log) */
         break;
 
     case LNR_FCHOWNAT:
