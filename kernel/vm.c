@@ -676,6 +676,7 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
     }
 
     /* Trim the containing VMA to exactly [old_addr, old_end) */
+    bool own_tail = false;
     if (v->start < old_addr) {
         v = vma_split(m, v, old_addr);
         if (!v) {
@@ -686,8 +687,12 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
         if (!vma_split(m, v, old_end)) {
             return -ENOMEM;
         }
+        own_tail = true; /* the tail at old_end is our own split */
     }
-    /* `v` now covers exactly [old_addr, old_end) */
+    /* `own_tail`: the following VMA is a tail we split off ourselves (same
+     * mapping); only then may grow-in-place absorb it.  A foreign adjacent
+     * VMA must never be trimmed: its already-faulted head pages would fall
+     * outside any VMA and a later mmap could reuse that VA range. */
     if (new_pg == old_pg) {
         return (int64_t)old_addr;
     }
@@ -720,8 +725,9 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
             break;
         }
     }
-    bool attrs_match = next && next->prot == v->prot && next->flags == v->flags &&
-                       next->backing == v->backing && next->file == v->file;
+    bool attrs_match = next && own_tail && next->prot == v->prot &&
+                       next->flags == v->flags && next->backing == v->backing &&
+                       next->file == v->file;
     if (attrs_match && next->file &&
         next->file_off != v->file_off + old_pg) {
         attrs_match = false;
@@ -737,7 +743,8 @@ static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_le
         v->len += delta;
         return (int64_t)old_addr;
     }
-    if (!next && old_end + delta <= USER_STACK_GUARD &&
+    if ((!next || old_end + delta <= next->start) &&
+        old_end + delta <= USER_STACK_GUARD &&
         !vma_find_overlap(m, old_end, delta, NULL)) {
         v->len += delta;
         return (int64_t)old_addr;
@@ -876,6 +883,7 @@ int vm_mincore(struct proc *p, uint64_t addr, uint64_t length, uint8_t *kvec) {
 }
 
 int64_t vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg) {
+    (void)old_pg;
     struct mm *m = p->mm;
     uint64_t daif = spin_lock_irqsave(&m->lock);
     /* Locate or create the heap VMA anchored at ALIGN_UP(brk_start) */
@@ -908,6 +916,22 @@ int64_t vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg) {
             heap->file     = NULL;
             heap->file_off = 0;
             heap->file_len = 0;
+        } else {
+            /* Growing an existing heap VMA: refuse to collide with other
+             * mappings (mmap'd arenas above brk), like Linux ENOMEM. */
+            bool hit = false;
+            for (uint32_t k = 0; k < m->vma_cap; k++) {
+                struct vma *c = &m->vmas[k];
+                if (c->len > 0 && c != heap &&
+                    new_pg > c->start && heap_start < c->start + c->len) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                spin_unlock_irqrestore(&m->lock, daif);
+                return -ENOMEM;
+            }
         }
         heap->len = new_pg - heap_start;
     }
