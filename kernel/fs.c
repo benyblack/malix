@@ -1070,7 +1070,8 @@ static struct file *tty_open_locked(const char *canon, uint32_t flags, int *err_
             return NULL;
         }
         t = tty_get(n + 1);
-        if (tty_slave_open(t) < 0) {
+        struct proc *opener = proc_current();
+        if (tty_slave_open(t, opener ? opener->sid : 0) < 0) {
             if (err_out) *err_out = -ENXIO;
             return NULL;
         }

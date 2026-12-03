@@ -491,8 +491,13 @@ int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
     if (pgrp <= 0) {
         return -EINVAL;
     }
-    if (tty_session_of(t) != p->sid) {
+    pid_t tsid = tty_session_of(t);
+    if (tsid != 0 && tsid != p->sid) {
         return -ENOTTY;
+    }
+    if (tsid == 0) {
+        /* Unclaimed pty: the caller's session becomes the owner */
+        tty_set_session(t, p->sid);
     }
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     /* The new foreground group must belong to the caller's session */

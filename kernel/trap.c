@@ -82,8 +82,10 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
             kprintf("\n[fault] stack overflow (guard page) in pid %d (%s): ELR=0x%lx FAR=0x%lx\n",
                     p ? p->pid : -1, p ? p->name : "?", tf->elr_el1, far);
         } else {
-            kprintf("\n[fault] killing pid %d (%s): EC=0x%02x ELR=0x%lx FAR=0x%lx\n",
-                    p ? p->pid : -1, p ? p->name : "?", ec, tf->elr_el1, far);
+            kprintf("\n[fault] killing pid %d (%s): EC=0x%02x ESR=0x%lx ELR=0x%lx FAR=0x%lx\n",
+                    p ? p->pid : -1, p ? p->name : "?", ec, esr, tf->elr_el1, far);
+            kprintf("[fault]   x20=0x%lx x4=0x%lx x19=0x%lx sp=0x%lx\n",
+                    tf->x[20], tf->x[4], tf->x[19], tf->sp_el0);
         }
         proc_exit(128 + 11);
     }

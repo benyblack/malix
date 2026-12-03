@@ -337,9 +337,20 @@ static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
     return false;
 }
 
+static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len);
+
 static int send_ipv4(uint32_t dst_ip, uint8_t proto, const void *payload, size_t plen) {
     if (!virtio_net_present() || plen > 1480U) {
         return -EINVAL;
+    }
+    /* TCP hairpin: segments addressed to ourselves (loopback 127.0.0.1 or
+     * our own address) are delivered straight back into the RX path.  The
+     * recursion terminates: ACKs elicit no reply.  Callers may hold
+     * net_lock; handle_tcp does not re-acquire it. */
+    if (proto == IP_PROTO_TCP &&
+        (dst_ip == my_ip || dst_ip == IPV4_ADDR(127, 0, 0, 1))) {
+        handle_tcp(my_ip, (const uint8_t *)payload, plen);
+        return 0;
     }
     uint8_t dst_mac[6];
     if (!arp_resolve(dst_ip, dst_mac)) {

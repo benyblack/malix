@@ -146,7 +146,7 @@
 #define LNR_EPOLL_PWAIT2    441
 #define LNR_STATFS          43
 #define LNR_FSTATFS         44
-#define LNR_RENAMEAT        264
+#define LNR_RENAMEAT        38   /* aarch64: legacy renameat */
 #define LNR_RENAMEAT2       276
 #define LNR_MEMBARRIER      283
 #define LNR_SIGNALFD4       74
@@ -1873,8 +1873,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         sf.f_bavail = sf.f_bfree;
         sf.f_files  = 65536;
         sf.f_ffree  = 32768;
-        ret = copy_to_user(p, num == LNR_STATFS ? a1 : a2, &sf, sizeof(sf)) < 0
-                  ? -EFAULT : 0;
+        ret = copy_to_user(p, a1, &sf, sizeof(sf)) < 0 ? -EFAULT : 0; /* both take buf at x1 */
         break;
     }
 

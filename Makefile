@@ -123,7 +123,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
-        test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
+        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -193,6 +193,9 @@ test-busybox: build
 
 test-dyn: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-dyn
+
+test-python: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-python
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -273,6 +276,9 @@ test-busybox: $(KERNEL_ELF)
 test-dyn: $(KERNEL_ELF)
 	python3 scripts/test_dyn.py $(KERNEL_ELF)
 
+test-python: $(KERNEL_ELF)
+	python3 scripts/test_python.py $(KERNEL_ELF)
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -286,7 +292,7 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-fdt test-image test-raspi4
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-fdt test-image test-raspi4
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)

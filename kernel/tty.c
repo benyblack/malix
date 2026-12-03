@@ -500,7 +500,7 @@ int tty_master_open(struct tty *t) {
     return 0;
 }
 
-int tty_slave_open(struct tty *t) {
+int tty_slave_open(struct tty *t, pid_t opener_sid) {
     uint64_t daif = spin_lock_irqsave(&t->lock);
     if (!t->used || !t->is_pty || t->master_open == 0) {
         spin_unlock_irqrestore(&t->lock, daif);
@@ -508,6 +508,16 @@ int tty_slave_open(struct tty *t) {
     }
     t->slave_open++;
     t->hup_master = false;
+    if (t->session == 0 && opener_sid > 0) {
+        /* First open auto-claims the pair for the opener's session: bash
+         * under pty.spawn then owns the pty for job control without an
+         * explicit TIOCSCTTY (documented Malix extension). */
+        t->session = opener_sid;
+        if (t->fg_pgrp == 0) {
+            struct proc *opener = proc_current();
+            t->fg_pgrp = opener ? opener->pgrp : 0;
+        }
+    }
     spin_unlock_irqrestore(&t->lock, daif);
     return 0;
 }
