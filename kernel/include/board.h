@@ -16,7 +16,7 @@
 #define BOARD_NAME              "raspi4b"
 #define BOARD_DEFAULT_MODEL     "Raspberry Pi 4 Model B"
 #define BOARD_RAM_BASE          0x00000000
-#define BOARD_RAM_SIZE          0x3B400000
+#define BOARD_RAM_SIZE          0x3C000000
 #define BOARD_KERNEL_BASE       0x00080000
 #define BOARD_UART_PA           0xFE201000
 #define BOARD_UART_IRQ          153
