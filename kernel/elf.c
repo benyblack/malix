@@ -449,6 +449,9 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
     p->sig_alt_flags = 0;
     p->sig_in_sigsuspend = false;
     p->sig_saved_blocked = 0;
+
+    /* Close-on-exec fds close only once the new image is committed */
+    proc_close_cloexec_fds(p);
     p->fd_cloexec = 0;
 
     for (int s = 0; s < NSIG; s++) {
@@ -486,8 +489,8 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
         kfree(old_vmas);
     }
     if (old_exec) {
-        fs_inode_put(old_exec);
         struct pc_key key = { old_exec->mount, old_exec->ino };
+        fs_inode_put(old_exec);
         pagecache_evict_clean(key);
     }
     icache_flush_all();
@@ -962,9 +965,6 @@ int elf_execve_user(struct proc *p, uint64_t path_va, uint64_t argv_va,
         exec_vec_free(&ev);
         return -E2BIG;
     }
-
-    /* Close-on-exec fds close before the new image takes over */
-    proc_close_cloexec_fds(p);
 
     rc = elf_exec(p, path, argv, argc, ev.v, ev.c);
     exec_vec_free(&av);
