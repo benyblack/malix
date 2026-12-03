@@ -2,10 +2,13 @@
 #include "arch.h"
 #include "board.h"
 #include "gic.h"
+#include "kstring.h"
 #include "proc.h"
 #include "spinlock.h"
+#include "virtio_console.h"
 
 static uintptr_t uart_base;
+static bool      uart_use_pl011;
 
 #define UART_DR     (uart_base + 0x000UL)
 #define UART_FR     (uart_base + 0x018UL)
@@ -25,7 +28,7 @@ static uintptr_t uart_base;
 #define UART_INT_RX    (1U << 4)
 #define UART_INT_RT    (1U << 6)
 
-#define RX_BUF_SIZE 256U
+#define RX_BUF_SIZE 512U
 
 struct spinlock        uart_tx_lock = SPINLOCK_INIT;
 static struct spinlock uart_rx_lock = SPINLOCK_INIT;
@@ -37,67 +40,109 @@ static uint32_t rx_tail;
 static int uart_rx_chan;
 
 void uart_init(void) {
-    uart_base = PHYS_TO_VIRT(g_board.uart_pa);
-
     spin_init(&uart_tx_lock);
     spin_init(&uart_rx_lock);
 
-    /* Disable UART during configuration */
-    mmio_write32(UART_CR, 0);
-    /* Clear pending interrupts */
-    mmio_write32(UART_ICR, 0x7FFU);
-    /* 8N1, FIFO disabled so every RX byte fires RXIM immediately */
-    mmio_write32(UART_LCR_H, UART_LCR_WLEN8);
-    /* Mask interrupts until GIC is ready */
-    mmio_write32(UART_IMSC, 0);
-    /* Enable UART TX and RX */
-    mmio_write32(UART_CR, UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE);
-
     rx_head = 0;
     rx_tail = 0;
+    uart_base = 0;
+    uart_use_pl011 = false;
+
+    if (g_board.uart_is_pl011 && g_board.uart_pa != 0) {
+        uart_base = PHYS_TO_VIRT(g_board.uart_pa);
+        uart_use_pl011 = true;
+
+        /* Disable UART during configuration */
+        mmio_write32(UART_CR, 0);
+        /* Clear pending interrupts */
+        mmio_write32(UART_ICR, 0x7FFU);
+        /* 8N1, FIFO disabled so every RX byte fires RXIM immediately */
+        mmio_write32(UART_LCR_H, UART_LCR_WLEN8);
+        /* Mask interrupts until GIC is ready */
+        mmio_write32(UART_IMSC, 0);
+        /* Enable UART TX and RX */
+        mmio_write32(UART_CR, UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE);
+    } else if (g_board.pci_ecam_pa != 0) {
+        (void)virtio_console_init();
+    }
 }
 
 void uart_enable_irq(void) {
-    mmio_write32(UART_ICR, 0x7FFU);
-    mmio_write32(UART_IMSC, UART_INT_RX | UART_INT_RT);
-    if (g_board.uart_irq != 0) {
-        gic_enable_irq(g_board.uart_irq);
+    if (uart_use_pl011) {
+        mmio_write32(UART_ICR, 0x7FFU);
+        mmio_write32(UART_IMSC, UART_INT_RX | UART_INT_RT);
+        if (g_board.uart_irq != 0) {
+            gic_enable_irq(g_board.uart_irq);
+        }
+    } else if (virtio_console_active()) {
+        virtio_console_ack_isr();
+        if (g_board.uart_irq != 0) {
+            gic_enable_irq(g_board.uart_irq);
+        }
     }
 }
 
 void uart_putc_raw(char c) {
-    if (c == '\n') {
+    if (uart_use_pl011) {
+        if (c == '\n') {
+            while (mmio_read32(UART_FR) & UART_FR_TXFF) {
+            }
+            mmio_write32(UART_DR, '\r');
+        }
         while (mmio_read32(UART_FR) & UART_FR_TXFF) {
         }
-        mmio_write32(UART_DR, '\r');
+        mmio_write32(UART_DR, (uint32_t)(uint8_t)c);
+    } else if (virtio_console_active()) {
+        virtio_console_putc_raw(c);
     }
-    while (mmio_read32(UART_FR) & UART_FR_TXFF) {
-    }
-    mmio_write32(UART_DR, (uint32_t)(uint8_t)c);
 }
 
 void uart_puts_raw(const char *s) {
-    while (*s) {
-        uart_putc_raw(*s++);
+    if (!s) {
+        return;
+    }
+    if (uart_use_pl011) {
+        while (*s) {
+            uart_putc_raw(*s++);
+        }
+    } else if (virtio_console_active()) {
+        while (*s) {
+            virtio_console_putc_raw(*s++);
+        }
+    }
+}
+
+void uart_flush(void) {
+    if (!uart_use_pl011 && virtio_console_active()) {
+        virtio_console_flush();
     }
 }
 
 void uart_putc(char c) {
     uint64_t daif = spin_lock_irqsave(&uart_tx_lock);
     uart_putc_raw(c);
+    uart_flush();
     spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
 
 void uart_puts(const char *s) {
     uint64_t daif = spin_lock_irqsave(&uart_tx_lock);
-    uart_puts_raw(s);
+    if (uart_use_pl011) {
+        uart_puts_raw(s);
+    } else if (virtio_console_active() && s) {
+        virtio_console_write_raw(s, strlen(s));
+    }
     spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
 
 void uart_write_buf(const char *buf, size_t len) {
     uint64_t daif = spin_lock_irqsave(&uart_tx_lock);
-    for (size_t i = 0; i < len; i++) {
-        uart_putc_raw(buf[i]);
+    if (uart_use_pl011) {
+        for (size_t i = 0; i < len; i++) {
+            uart_putc_raw(buf[i]);
+        }
+    } else if (virtio_console_active()) {
+        virtio_console_write_raw(buf, len);
     }
     spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
@@ -110,26 +155,42 @@ static void uart_rx_push_locked(char c) {
     }
 }
 
-static bool uart_drain_hw_locked(bool *ctrlc_out) {
-    bool got = false;
-    while (!(mmio_read32(UART_FR) & UART_FR_RXFE)) {
-        char c = (char)(mmio_read32(UART_DR) & 0xFFU);
-        if (c == 0x03) {
-            pid_t fg = proc_get_fg_pid();
-            if (fg > 0) {
-                if (ctrlc_out) {
-                    *ctrlc_out = true;
-                }
-                continue;
+struct uart_rx_ctx {
+    bool *ctrlc_out;
+    bool  got;
+};
+
+static void uart_rx_accept_locked(char c, void *ctx_ptr) {
+    struct uart_rx_ctx *ctx = (struct uart_rx_ctx *)ctx_ptr;
+    if (c == 0x03) {
+        pid_t fg = proc_get_fg_pid();
+        if (fg > 0) {
+            if (ctx->ctrlc_out) {
+                *ctx->ctrlc_out = true;
             }
+            return;
         }
-        uart_rx_push_locked(c);
-        got = true;
     }
-    if (got) {
+    uart_rx_push_locked(c);
+    ctx->got = true;
+}
+
+static bool uart_drain_hw_locked(bool *ctrlc_out) {
+    struct uart_rx_ctx ctx = { .ctrlc_out = ctrlc_out, .got = false };
+
+    if (uart_use_pl011) {
+        while (!(mmio_read32(UART_FR) & UART_FR_RXFE)) {
+            char c = (char)(mmio_read32(UART_DR) & 0xFFU);
+            uart_rx_accept_locked(c, &ctx);
+        }
+    } else if (virtio_console_active()) {
+        virtio_console_drain_rx(uart_rx_accept_locked, &ctx);
+    }
+
+    if (ctx.got) {
         proc_wakeup(&uart_rx_chan);
     }
-    return got;
+    return ctx.got;
 }
 
 static void uart_handle_ctrlc(void) {
@@ -143,8 +204,29 @@ static void uart_handle_ctrlc(void) {
 void uart_handle_irq(void) {
     bool ctrlc = false;
     uint64_t daif = spin_lock_irqsave(&uart_rx_lock);
+    if (!uart_use_pl011 && virtio_console_active()) {
+        virtio_console_ack_isr();
+    }
     uart_drain_hw_locked(&ctrlc);
-    mmio_write32(UART_ICR, UART_INT_RX | UART_INT_RT);
+    if (uart_use_pl011) {
+        mmio_write32(UART_ICR, UART_INT_RX | UART_INT_RT);
+    }
+    spin_unlock_irqrestore(&uart_rx_lock, daif);
+    if (ctrlc) {
+        uart_handle_ctrlc();
+    }
+}
+
+void uart_poll_rx(void) {
+    if (uart_use_pl011 || !virtio_console_active()) {
+        return;
+    }
+    if (!virtio_console_has_rx()) {
+        return;
+    }
+    bool ctrlc = false;
+    uint64_t daif = spin_lock_irqsave(&uart_rx_lock);
+    uart_drain_hw_locked(&ctrlc);
     spin_unlock_irqrestore(&uart_rx_lock, daif);
     if (ctrlc) {
         uart_handle_ctrlc();

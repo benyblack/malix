@@ -9,8 +9,12 @@ else ifeq ($(BOARD),raspi4b)
   BUILD_DIR        := build-raspi4b
   BOARD_CFLAGS     := -DBOARD_RASPI4B
   KERNEL_PHYS_BASE := 0x00080000
+else ifeq ($(BOARD),applevz)
+  BUILD_DIR        := build-applevz
+  BOARD_CFLAGS     := -DBOARD_APPLEVZ=1
+  KERNEL_PHYS_BASE := 0x70000000
 else
-  $(error Unsupported BOARD=$(BOARD); expected virt or raspi4b)
+  $(error Unsupported BOARD=$(BOARD); expected virt, raspi4b, or applevz)
 endif
 
 KERNEL_ELF   := $(BUILD_DIR)/malix.elf
@@ -66,8 +70,9 @@ KERNEL_ASM_SRCS := \
 KERNEL_C_SRCS := \
 	kernel/arch/aarch64/mmu.c \
 	kernel/arch/aarch64/psci.c \
-	kernel/drivers/uart.c \
-	kernel/drivers/gic.c \
+		kernel/drivers/uart.c \
+		kernel/drivers/virtio_console.c \
+		kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
 	kernel/drivers/virtio.c \
 	kernel/drivers/virtio_blk.c \
@@ -106,7 +111,7 @@ USER_LIB_OBJS := \
 USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test smptest kill sleep vi gfx ping httpd wget mcc
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 
-.PHONY: all build image raspi4b run test test-ext2 test-smp test-image test-raspi4 clean docker-image docker-shell
+.PHONY: all build image raspi4b applevz vm-build vm-run test-vm run test test-ext2 test-smp test-image test-raspi4 clean docker-image docker-shell
 .SECONDARY:
 
 all: build
@@ -130,6 +135,18 @@ image: docker-ensure
 
 raspi4b: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=raspi4b build
+
+applevz: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build
+
+vm-build: applevz
+	$(MAKE) -C tools/malix-vm
+
+vm-run: vm-build
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
+
+test-vm: vm-build
+	python3 scripts/test_vm.py
 
 run: build
 	docker run --rm -it -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) run
@@ -160,6 +177,18 @@ image: $(KERNEL_IMG)
 
 raspi4b:
 	$(MAKE) BOARD=raspi4b build
+
+applevz:
+	$(MAKE) BOARD=applevz build
+
+vm-build: applevz
+	@if [ "$(HOST_OS)" = "Darwin" ]; then $(MAKE) -C tools/malix-vm; else echo "Note: tools/malix-vm requires macOS host"; fi
+
+vm-run:
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
+
+test-vm:
+	python3 scripts/test_vm.py
 
 run: $(KERNEL_ELF)
 	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."

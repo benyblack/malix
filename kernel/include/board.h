@@ -2,12 +2,12 @@
 #define MALIX_BOARD_H
 
 /*
- * Compile-time board defaults (selected via -DBOARD_VIRT or -DBOARD_RASPI4B).
+ * Compile-time board defaults (selected via -DBOARD_VIRT, -DBOARD_RASPI4B, or -DBOARD_APPLEVZ).
  * Safe to include from both assembly (boot.S) and C code.
  * At runtime, kmain() overrides these fields from the live FDT when present.
  */
 
-#if !defined(BOARD_VIRT) && !defined(BOARD_RASPI4B)
+#if !defined(BOARD_VIRT) && !defined(BOARD_RASPI4B) && !defined(BOARD_APPLEVZ)
 #define BOARD_VIRT 1
 #endif
 
@@ -20,8 +20,10 @@
 #define BOARD_KERNEL_BASE       0x00080000
 #define BOARD_UART_PA           0xFE201000
 #define BOARD_UART_IRQ          153
+#define BOARD_UART_IS_PL011     1
 #define BOARD_GICD_PA           0xFF841000
 #define BOARD_GICC_PA           0xFF842000
+#define BOARD_GICR_PA           0
 #define BOARD_GIC_VERSION       2
 #define BOARD_TIMER_IRQ         30
 #define BOARD_DEFAULT_CPUS      4
@@ -29,6 +31,9 @@
 #define BOARD_DEFAULT_SPIN_TBL  1
 #define BOARD_SPIN_TABLE_BASE   0x000000D8
 #define BOARD_HAS_DEF_VIRTIO    0
+#define BOARD_PCI_ECAM_PA       0
+#define BOARD_PCI_MMIO32_PA     0
+#define BOARD_PCI_MMIO64_PA     0
 
 /* TTBR1 early 1 GiB block layout: L1[0..2]=Normal RAM, L1[3]=Device MMIO (0xFC000000..) */
 #define BOARD_L1_0_IS_RAM       1
@@ -36,6 +41,44 @@
 #define BOARD_L1_2_IS_RAM       1
 #define BOARD_L1_3_IS_RAM       0
 #define BOARD_TTBR0_L1_SLOT     0
+
+#elif defined(BOARD_APPLEVZ)
+
+#define BOARD_NAME              "applevz"
+#define BOARD_DEFAULT_MODEL     "Apple Virtualization.framework"
+#define BOARD_RAM_BASE          0x70000000
+#define BOARD_RAM_SIZE          (128 * 1024 * 1024)
+#define BOARD_KERNEL_BASE       0x70000000
+#define BOARD_UART_PA           0
+#define BOARD_UART_IRQ          0
+#define BOARD_UART_IS_PL011     0
+#define BOARD_GICD_PA           0x10000000
+#define BOARD_GICR_PA           0x10010000
+#define BOARD_GICC_PA           BOARD_GICR_PA
+#define BOARD_GIC_VERSION       3
+#define BOARD_TIMER_IRQ         30
+#define BOARD_DEFAULT_CPUS      2
+#define BOARD_DEFAULT_PSCI      1 /* HVC */
+#define BOARD_DEFAULT_SPIN_TBL  0
+#define BOARD_HAS_DEF_VIRTIO    0
+#define BOARD_PCI_ECAM_PA       0x40000000
+#define BOARD_PCI_MMIO32_PA     0x50000000
+#define BOARD_PCI_MMIO64_PA     0x100000000
+
+/*
+ * TTBR1 early layout on Apple Virtualization.framework:
+ *   L1[0] (0x00000000..0x3FFFFFFF): Device MMIO (GICD, GICR, RTC, GPIO)
+ *   L1[1] (0x40000000..0x7FFFFFFF): L2 table (0x40000000..0x6FFFFFFF Device PCI,
+ *                                              0x70000000..0x7FFFFFFF Normal WB RAM)
+ *   L1[2] (0x80000000..0xBFFFFFFF): Normal WB RAM (for --mem > 256 MiB)
+ *   L1[3] (0xC0000000..0xFFFFFFFF): Device MMIO
+ *   L1[4] (0x100000000..0x13FFFFFFF): Device MMIO (PCI MMIO64 window)
+ */
+#define BOARD_L1_0_IS_RAM       0
+#define BOARD_L1_1_IS_RAM       1
+#define BOARD_L1_2_IS_RAM       1
+#define BOARD_L1_3_IS_RAM       0
+#define BOARD_TTBR0_L1_SLOT     1
 
 #else /* BOARD_VIRT (default) */
 
@@ -46,8 +89,10 @@
 #define BOARD_KERNEL_BASE       0x40200000
 #define BOARD_UART_PA           0x09000000
 #define BOARD_UART_IRQ          33
+#define BOARD_UART_IS_PL011     1
 #define BOARD_GICD_PA           0x08000000
 #define BOARD_GICC_PA           0x08010000
+#define BOARD_GICR_PA           0
 #define BOARD_GIC_VERSION       2
 #define BOARD_TIMER_IRQ         30
 #define BOARD_DEFAULT_CPUS      1
@@ -58,6 +103,9 @@
 #define BOARD_VIRTIO_STRIDE     0x00000200
 #define BOARD_VIRTIO_COUNT      32
 #define BOARD_VIRTIO_IRQ0       48
+#define BOARD_PCI_ECAM_PA       0
+#define BOARD_PCI_MMIO32_PA     0
+#define BOARD_PCI_MMIO64_PA     0
 
 /* TTBR1 early 1 GiB block layout: L1[0]=Device, L1[1..2]=Normal RAM, L1[3]=Device */
 #define BOARD_L1_0_IS_RAM       0
@@ -102,7 +150,8 @@ struct board {
     uint32_t               uart_irq;
     bool                   uart_is_pl011;
     uint64_t               gicd_pa;
-    uint64_t               gicc_pa;
+    uint64_t               gicc_pa; /* GICC on GICv2, GICR base on GICv3 */
+    uint64_t               gicr_pa; /* GICR base on GICv3 (0 on GICv2) */
     uint32_t               gic_version;
     uint32_t               timer_irq;
     uint32_t               num_cpus;
@@ -111,6 +160,9 @@ struct board {
     uint64_t               cpu_release_addr[BOARD_MAX_CPUS];
     struct board_virtio_dev virtio[FDT_MAX_VIRTIO];
     uint32_t               num_virtio;
+    uint64_t               pci_ecam_pa;
+    uint64_t               pci_mmio32_pa;
+    uint64_t               pci_mmio64_pa;
 };
 
 extern struct board g_board;

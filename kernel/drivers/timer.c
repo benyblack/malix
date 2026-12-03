@@ -4,6 +4,7 @@
 #include "gic.h"
 #include "proc.h"
 #include "smp.h"
+#include "uart.h"
 
 static uint64_t tick_interval;
 static volatile uint64_t g_ticks;
@@ -45,6 +46,7 @@ void timer_handle_irq(void) {
     c->ticks++;
     if (c->id == 0) {
         g_ticks++;
+        uart_poll_rx();
     }
     write_cntp_tval(tick_interval);
     proc_tick();

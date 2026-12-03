@@ -114,7 +114,7 @@ def verify_image_header(img_path: str) -> None:
     assert code1 == 0, f"expected code1=0, got 0x{code1:08x}"
     assert text_off == 0, f"expected text_offset=0, got 0x{text_off:x}"
     assert img_sz > len(data), f"image_size 0x{img_sz:x} must cover .bss (> 0x{len(data):x})"
-    assert flags == 0x2, f"expected flags=0x2 (LE, 4 KiB pages), got 0x{flags:x}"
+    assert flags == 0xA, f"expected flags=0xA (LE, 4 KiB pages, anywhere in RAM), got 0x{flags:x}"
     assert magic == b"ARM\x64", f"bad Image magic: {magic!r}"
     assert (r2, r3, r4, r5) == (0, 0, 0, 0), f"non-zero reserved header fields"
     print(f"[pass] ARM64 Linux Image header verified (image_size=0x{img_sz:x}, file=0x{len(data):x}, flags=0x{flags:x})")

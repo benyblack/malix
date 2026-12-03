@@ -27,7 +27,7 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
       --kernel <path>     Path to ARM64 Linux-format kernel Image (required)
       --initrd <path>     Path to initial ramdisk image
       --disk <path>       Path to raw disk image (virtio-blk, read-write)
-      --cmdline <str>     Kernel command line (default: "console=hvc0 earlycon=pl011")
+      --cmdline <str>     Kernel command line (default: "console=hvc0")
       --cpus <n>          Number of vCPUs (default: 2, clamped to host limits)
       --mem <MiB>         Guest memory size in MiB (default: 128)
       --net               Attach a NAT virtio-net device
@@ -44,7 +44,7 @@ private struct Options {
     var kernelPath: String?
     var initrdPath: String?
     var diskPaths: [String] = []
-    var cmdline: String = "console=hvc0 earlycon=pl011"
+    var cmdline: String = "console=hvc0"
     var cpus: Int = 2
     var memoryMiB: UInt64 = 128
     var enableNet: Bool = false

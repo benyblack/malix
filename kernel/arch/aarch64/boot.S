@@ -10,7 +10,7 @@ _start:
     .word   0                       /* 0x04: code1 */
     .quad   0                       /* 0x08: text_offset = 0 */
     .quad   __image_size            /* 0x10: image_size (includes .bss & boot stacks) */
-    .quad   (1 << 1)                /* 0x18: flags (LE, 4 KiB page size) */
+    .quad   (1 << 1) | (1 << 3)     /* 0x18: flags (LE, 4 KiB pages, anywhere in RAM) */
     .quad   0                       /* 0x20: res2 */
     .quad   0                       /* 0x28: res3 */
     .quad   0                       /* 0x30: res4 */
@@ -206,17 +206,50 @@ _start_entry:
     ldr x2, =0x0060000000000401
     ldr x3, =0x0040000000000705
 
-    /* Early identity map in TTBR0: 1 GiB Normal WB RAM covering BOARD_KERNEL_BASE */
-    mov x4, #(BOARD_TTBR0_L1_SLOT << 30)
-    orr x5, x4, x3
-    str x5, [x0, #(BOARD_TTBR0_L1_SLOT * 8)]
-
     /* High-half kernel direct map in TTBR1 (PA 0..4 GiB, per-board RAM vs Device layout) */
 #if BOARD_L1_0_IS_RAM
     str x3, [x1, #(0 * 8)]
 #else
     str x2, [x1, #(0 * 8)]
 #endif
+
+#ifdef BOARD_APPLEVZ
+    /*
+     * Apple Virtualization.framework splits L1[1] (0x40000000..0x7FFFFFFF):
+     *   L2[0..383]   (0x40000000..0x6FFFFFFF): 2 MiB Device-nGnRnE blocks (PCI ECAM/MMIO32/PIO)
+     *   L2[384..511] (0x70000000..0x7FFFFFFF): 2 MiB Normal WB RAM blocks
+     * Point both TTBR0[1] (early identity) and TTBR1[1] (high-half) to early_ttbr1_l2_1.
+     */
+    adrp x6, early_ttbr1_l2_1
+    add  x6, x6, :lo12:early_ttbr1_l2_1
+
+    mov  x7, x6
+    mov  x4, #0x40000000
+    mov  x8, #0x00200000
+    mov  x9, #384
+3:
+    orr  x5, x4, x2
+    str  x5, [x7], #8
+    add  x4, x4, x8
+    subs x9, x9, #1
+    b.ne 3b
+
+    mov  x9, #128
+4:
+    orr  x5, x4, x3
+    str  x5, [x7], #8
+    add  x4, x4, x8
+    subs x9, x9, #1
+    b.ne 4b
+
+    orr  x5, x6, #3                 /* Valid L1 table descriptor -> L2 */
+    str  x5, [x0, #(1 * 8)]
+    str  x5, [x1, #(1 * 8)]
+#else
+    /* Early identity map in TTBR0: 1 GiB Normal WB RAM covering BOARD_KERNEL_BASE */
+    mov x4, #(BOARD_TTBR0_L1_SLOT << 30)
+    orr x5, x4, x3
+    str x5, [x0, #(BOARD_TTBR0_L1_SLOT * 8)]
 
     mov x4, #0x40000000
 #if BOARD_L1_1_IS_RAM
@@ -225,6 +258,7 @@ _start_entry:
     orr x5, x4, x2
 #endif
     str x5, [x1, #(1 * 8)]
+#endif
 
     mov x4, #0x80000000
 #if BOARD_L1_2_IS_RAM
@@ -241,6 +275,13 @@ _start_entry:
     orr x5, x4, x2
 #endif
     str x5, [x1, #(3 * 8)]
+
+#ifdef BOARD_APPLEVZ
+    /* L1[4] (0x100000000..0x13FFFFFFF): PCI MMIO64 window for 64-bit BARs (Device-nGnRnE) */
+    mov x4, #0x100000000
+    orr x5, x4, x2
+    str x5, [x1, #(4 * 8)]
+#endif
 
     /* MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WB WA) */
     ldr x2, =0x000000000000FF00
@@ -405,5 +446,10 @@ early_ttbr0_l1:
 .align 12
 early_ttbr1_l1:
     .space 4096
+#ifdef BOARD_APPLEVZ
+.align 12
+early_ttbr1_l2_1:
+    .space 4096
+#endif
 
 .section .note.GNU-stack,"",@progbits

@@ -130,6 +130,7 @@ void kprintf(const char *fmt, ...) {
     va_start(ap, fmt);
     kvprintf(fmt, ap);
     va_end(ap);
+    uart_flush();
     spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
 
@@ -137,6 +138,7 @@ void kputs(const char *s) {
     uint64_t daif = spin_lock_irqsave(&uart_tx_lock);
     uart_puts_raw(s);
     uart_putc_raw('\n');
+    uart_flush();
     spin_unlock_irqrestore(&uart_tx_lock, daif);
 }
 
@@ -148,6 +150,7 @@ void kpanic(const char *fmt, ...) {
     kvprintf(fmt, ap);
     va_end(ap);
     uart_puts_raw("\nSystem halted.\n");
+    uart_flush();
     for (;;) {
         cpu_wfi();
     }
