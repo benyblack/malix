@@ -98,6 +98,7 @@ KERNEL_C_SRCS := \
 	kernel/proc.c \
 	kernel/elf.c \
 	kernel/fs.c \
+	kernel/futex.c \
 	kernel/ext2.c \
 	kernel/procfs.c \
 	kernel/syscall.c \

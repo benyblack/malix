@@ -33,7 +33,11 @@ static inline void spin_release_raw(volatile uint32_t *locked) {
 }
 
 static void push_off(void) {
+    /* Reads the previous IRQ state and MASKS interrupts: a plain spin_lock
+     * must behave like spin_lock_irqsave with respect to interrupt context
+     * lock users (timer tick, console signal delivery, network rx). */
     uint64_t daif = irq_save();
+    irq_disable();
     struct cpu *c = smp_cpu();
     if (c->noff == 0) {
         c->intena = (daif & DAIF_IRQ_BIT) == 0;

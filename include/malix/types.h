@@ -37,6 +37,8 @@ typedef uint32_t mode_t;
 #define FT_PIPE    4
 #define FT_SOCK    5
 #define FT_LNK     6
+#define FT_EPOLL   7   /* epoll interest-list pseudo-file */
+#define FT_TTY     8   /* tty (console, pty master, pty slave) */
 
 /* Reboot commands */
 #define MALIX_REBOOT_POWEROFF 1

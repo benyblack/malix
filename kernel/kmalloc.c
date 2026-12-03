@@ -41,6 +41,7 @@ _Static_assert(sizeof(struct large_hdr) == 32, "large_hdr must be 32 bytes");
 static struct spinlock   kmalloc_lock = SPINLOCK_INIT;
 static struct slab_page *slabs[SLAB_CLASSES];
 
+
 void kmalloc_init(void) {
     spin_init(&kmalloc_lock);
     memset(slabs, 0, sizeof(slabs));

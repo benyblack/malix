@@ -36,13 +36,15 @@ struct vma {
 };
 
 struct proc;
+struct mm;
 
 void      vm_init(void);
-/* Find the VMA covering va (or NULL) */
+/* Find the VMA covering va (or NULL).  The mm lock must be held when the
+ * result is kept across operations that can mutate the table. */
 struct vma *vm_find_vma(struct proc *p, uint64_t va);
-/* Ensure p->vmas can hold at least n slots (kmalloc'd, grows up to VMAS_MAX).
- * Returns 0 or -ENOMEM. */
-int       vm_ensure_vmas(struct proc *p, uint32_t n);
+/* Ensure mm->vmas can hold at least n slots (kmalloc'd, grows up to VMAS_MAX).
+ * Returns 0 or -ENOMEM.  mm->lock must be held. */
+int       vm_ensure_vmas(struct mm *m, uint32_t n);
 
 /* Create an anonymous mapping (backing VMA_BACK_ZERO) or file mapping
  * (VMA_BACK_FILE, inode ref transferred in).  Handles MAP_FIXED + hole scan.
@@ -73,12 +75,16 @@ int       vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool in
  * VMA).  Used by copy_*_user so signals/argv can land on a lazy stack. */
 int       vm_ensure_mapped(struct proc *p, uint64_t va, bool write);
 
-/* Release the whole address space (drop per-page refs; file pages go back to
- * the page cache) and free page tables.  Also drops VMA inode references. */
-void      vm_destroy_mm(struct proc *p);
+/* Release one reference on a shared address space; the pages, page tables
+ * and the VMA table are released when the last reference goes away. */
+void      vm_mm_release(struct mm *m);
+/* Take one reference on a shared address space */
+void      vm_mm_ref(struct mm *m);
+/* Allocate an empty address space (refcnt 1) or NULL */
+struct mm *vm_mm_create(void);
 
-/* Dup VMAs into a child (for fork); FILE vmas take their own inode refs.
+/* Dup VMAs into a fresh mm (for fork); FILE vmas take their own inode refs.
  * Returns 0 or negative errno (child must be torn down by caller). */
-int       vm_copy_vmas(struct proc *child, struct proc *parent);
+int       vm_copy_vmas(struct mm *child, struct mm *parent);
 
 #endif /* MALIX_VM_H */

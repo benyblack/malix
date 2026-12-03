@@ -119,6 +119,7 @@ void *palloc_zero(void) {
 }
 
 void *palloc_contiguous(size_t npages) {
+    (void)0;
     if (npages == 0) {
         return NULL;
     }

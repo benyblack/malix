@@ -8,17 +8,67 @@
 #include "trap.h"
 #include "vm.h"
 
-#define NPROC           32
+#define NPROC           160
 #define NOFILE          64
 #define KSTACK_PAGES    4
 #define KSTACK_SIZE     (KSTACK_PAGES * 4096UL)
+
+/* Internal process state for a slot that finished exiting but whose kernel
+ * stack is still in play, and for slots being initialized in fork/clone
+ * (deliberately outside the public PSTATE_* range) */
+#define PSTATE_EMBRYO   32U
+#define PSTATE_DEAD     33U
 
 /* rt_sigaction flags (Linux values) */
 #define SA_NOCLDSTOP    0x00000001UL
 #define SA_NOCLDWAIT    0x00000002UL
 #define SA_SIGINFO      0x00000004UL
+#define SA_ONSTACK      0x08000000UL
 #define SA_RESTART      0x10000000UL
 #define SA_RESTORER     0x04000000UL
+
+/* Linux clone(2) flag bits (aarch64) */
+#define CLONE_SIGNAL_MASK   0x000000FFUL /* CSIGNAL: exit signal in low byte */
+#define CLONE_PIDFD         0x00001000UL
+#define CLONE_VM            0x00000100UL
+#define CLONE_FS            0x00000200UL
+#define CLONE_FILES         0x00000400UL
+#define CLONE_SIGHAND       0x00000800UL
+#define CLONE_VFORK         0x00004000UL
+#define CLONE_PARENT        0x00008000UL
+#define CLONE_THREAD        0x00010000UL
+#define CLONE_SYSVSEM       0x00040000UL
+#define CLONE_SETTLS        0x00080000UL
+#define CLONE_PARENT_SETTID 0x00100000UL
+#define CLONE_CHILD_CLEARTID 0x00200000UL
+#define CLONE_DETACHED      0x00400000UL
+#define CLONE_UNTRACED      0x00800000UL
+#define CLONE_CHILD_SETTID  0x01000000UL
+#define CLONE_NEWNS         0x00020000UL
+#define CLONE_NEWUTS        0x04000000UL
+#define CLONE_NEWIPC        0x08000000UL
+#define CLONE_NEWUSER       0x10000000UL
+#define CLONE_NEWPID        0x20000000UL
+#define CLONE_NEWNET        0x40000000UL
+#define CLONE_IO            0x80000000UL
+
+/* futex(2) operations and flags */
+#define FUTEX_WAIT          0U
+#define FUTEX_WAKE          1U
+#define FUTEX_FD            2U
+#define FUTEX_REQUEUE       3U
+#define FUTEX_CMP_REQUEUE   4U
+#define FUTEX_WAKE_OP       5U
+#define FUTEX_LOCK_PI       6U
+#define FUTEX_UNLOCK_PI     7U
+#define FUTEX_TRYLOCK_PI    8U
+#define FUTEX_WAIT_BITSET   9U
+#define FUTEX_WAKE_BITSET   10U
+#define FUTEX_WAIT_REQUEUE_PI 11U
+#define FUTEX_CMP_REQUEUE_PI  12U
+#define FUTEX_PRIVATE_FLAG    128U
+#define FUTEX_CLOCK_REALTIME  256U
+#define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
 
 /* Callee-saved kernel context (must match arch/aarch64/swtch.S) */
 struct context {
@@ -49,56 +99,110 @@ struct fp_state {
 #define ABI_MALIX       0U
 #define ABI_LINUX       1U
 
+/* Shared address space (CLONE_VM): pagetable + VMA table + heap/mmap cursors.
+ * The VMA table is mutated only under `lock` (concurrent mmap/munmap from
+ * sibling threads); faults read it under the same lock briefly. */
+struct mm {
+    uint64_t          *pagetable;
+    struct vma        *vmas;       /* kmalloc'd array of vma_cap slots */
+    uint32_t           vma_cap;
+    uint64_t           brk_start;
+    uint64_t           brk_end;
+    uint64_t           mmap_next;
+    struct inode      *exec_inode; /* held ref on the executable (lazy ELF) */
+    int                refcnt;
+    struct spinlock    lock;
+};
+
+/* Shared open-file table (CLONE_FILES) */
+struct fdtable {
+    struct file       *ofile[NOFILE];
+    uint64_t           fd_cloexec; /* FD_CLOEXEC bit per fd (bit i = fd i) */
+    int                refcnt;
+    struct spinlock    lock;
+};
+
+/* Shared signal dispositions (CLONE_SIGHAND) */
+struct sighand {
+    uint64_t           sig_handlers[NSIG];
+    uint64_t           sig_act_flags[NSIG];
+    uint64_t           sig_sa_mask[NSIG]; /* mask added while handler runs */
+    uint64_t           sig_restorer[NSIG];
+    int                refcnt;
+    struct spinlock    lock;
+};
+
+/* Shared fs context (CLONE_FS): working directory + umask */
+struct fs_ctx {
+    struct inode      *cwd;
+    uint32_t           umask;
+    int                refcnt;
+    struct spinlock    lock;
+};
+
+/* One thread of execution. Threads of one process (CLONE_THREAD) share mm,
+ * fdtable, sighand, fs_ctx and the group bookkeeping anchored in the leader. */
 struct proc {
-    pid_t              pid;
-    pid_t              ppid;
+    pid_t              pid;       /* kernel thread id (gettid) */
+    pid_t              tgid;      /* thread-group id = the visible pid */
+    struct proc       *leader;    /* group leader (anchor for shared state) */
+    struct proc       *gnext;     /* next thread of this group (leader-anchored) */
+    int                nthreads;  /* leader only: live threads incl. self */
+    pid_t              ppid;      /* real parent's tgid */
     pid_t              pgrp;      /* process group id */
     pid_t              sid;       /* session id */
     uint32_t           state;
     uint32_t           abi;
     uint32_t           cpu_id;
-    int                exit_code;
+    int                exit_code; /* thread exit code; leader: group status */
     uint8_t            stop_sig;  /* signal that stopped us (PSTATE_STOPPED) */
     bool               stop_reported; /* stop already returned by waitpid */
     bool               continued; /* resumed since last waitpid report */
+    bool               dying;     /* exit_group in flight: die at next check */
+    bool               exec_orphan; /* detached from group by execve-from-thread */
+    bool               group_exiting; /* leader: exit_group code recorded */
     void              *sleep_chan;
     uint64_t           wake_tick;
     uint64_t           ticks;
     char               name[PROC_NAME_MAX];
     char               exec_path[PATH_MAX];
-    uint64_t           clear_child_tid;
 
-    uint64_t          *pagetable;
-    uint64_t           brk_start;
-    uint64_t           brk_end;
-    uint64_t           mmap_next;
-    struct vma        *vmas;       /* kmalloc'd array of vma_cap slots */
-    uint32_t           vma_cap;    /* slots available in vmas[] */
-    struct inode      *exec_inode; /* held ref on the executable (lazy ELF) */
-    uint64_t           fd_cloexec; /* FD_CLOEXEC bit per fd (bit i = fd i) */
+    uint64_t           clear_child_tid;   /* set_tid_address / CLONE_CHILD_CLEARTID */
+    uint64_t           child_settid_va;   /* pending CLONE_CHILD_SETTID address:
+                                           * written on the child's first entry
+                                           * (its COW space is RO before that) */
+    uint64_t           robust_head;
+    uint32_t           robust_len;
+
+    /* futex waiter bookkeeping (valid only while enqueued) */
+    uint64_t           futex_key;
+    uint32_t           futex_bits;
+    bool               futex_on_list;
+    struct proc       *futex_next;
+
+    struct mm         *mm;
+    struct fdtable    *fdtab;
+    struct sighand    *sighand;
+    struct fs_ctx     *fsx;
+
+    /* Per-thread signal state */
+    uint64_t           sig_pending;       /* thread-directed */
+    uint64_t           sig_pending_grp;   /* process-directed (leader only) */
+    uint64_t           sig_blocked;       /* signals blocked from delivery */
+    uint64_t           sig_saved_blocked; /* mask saved across rt_sigsuspend */
+    bool               sig_in_sigsuspend;
+    uint64_t           sig_alt_sp;        /* sigaltstack registration */
+    uint32_t           sig_alt_size;
+    int32_t            sig_alt_flags;
+    bool               sig_on_alt;        /* currently running on altstack */
+
+    /* vfork: parent blocked until we exec or die */
+    struct proc       *vfork_parent;
 
     uintptr_t          kstack_top;
     struct trap_frame *tf;
     struct context     ctx;
     struct fp_state    fp;
-
-    uint64_t           sig_pending;
-    uint64_t           sig_blocked; /* signals blocked from delivery */
-    uint64_t           sig_handlers[NSIG];
-    uint64_t           sig_act_flags[NSIG];
-    uint64_t           sig_sa_mask[NSIG]; /* mask added while handler runs */
-    uint64_t           sig_restorer[NSIG];
-    uint64_t           sig_saved_blocked; /* mask saved across rt_sigsuspend */
-    bool               sig_in_sigsuspend;
-    uint64_t           sig_alt_sp;        /* sigaltstack registration (not used
-                                           * for actual stack switching) */
-    uint32_t           sig_alt_size;
-    int32_t            sig_alt_flags;
-    uint64_t           robust_head;
-    uint32_t           robust_len;
-
-    struct inode      *cwd;
-    struct file       *ofile[NOFILE];
 };
 
 extern void swtch(struct context *old_ctx, struct context *new_ctx);
@@ -117,14 +221,33 @@ void         proc_sleep_ticks(uint64_t ticks);
 void         proc_wakeup(void *chan);
 void         proc_tick(void);
 
+/* Sleep on chan with a timeout (in ticks; 0 = none).  Caller holds `lk` (may
+ * be NULL or &proc_lock); it is released while sleeping and re-acquired on
+ * resume.  The waker must hold `lk` while changing the awaited condition AND
+ * calling proc_wakeup, so the wakeup can never land between the condition
+ * check and the sleep itself. */
+void         proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks);
+/* Wake one specific sleeper (futex); proc_lock must be held */
+void         proc_wake_one_locked(struct proc *w);
+/* Keep the per-CPU TTBR0 cache in sync after this proc's page table changed
+ * under it (exec).  Switches immediately when p is current. */
+void         proc_sync_cpu_pt(struct proc *p, uint64_t *pt);
+
 pid_t        proc_fork(struct trap_frame *tf);
-void         proc_exit(int code) __attribute__((noreturn));
+/* Linux clone(2): fork-style, vfork, and thread creation.  Returns child tid
+ * (0 in the child when it runs, like fork) or a negative errno. */
+pid_t        proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
+                        uint64_t parent_tid, uint64_t tls, uint64_t child_tid);
+void         proc_exit(int code) __attribute__((noreturn));  /* exit_group semantics */
+void         proc_thread_exit(int code) __attribute__((noreturn)); /* exit(2) */
+void         proc_exec_becomes_leader(void); /* execve from a sub-thread */
 pid_t        proc_waitpid(pid_t pid, int *status_out, int options);
 int          proc_kill(pid_t pid, int sig);
 int          proc_kill_pgrp(pid_t pgrp, int sig);
+int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
 void         proc_check_signals(struct trap_frame *tf);
 int          proc_sigreturn(struct trap_frame *tf);
-/* Signals currently actionable: pending, not blocked, not SIG_IGN'd */
+/* Signals currently actionable: thread+group pending, not blocked, not IGN'd */
 uint64_t     sig_actionable_mask(struct proc *p);
 /* True when SIGPIPE still has the default disposition and is unblocked */
 bool         proc_sigpipe_default(struct proc *p);
@@ -132,7 +255,21 @@ bool         proc_sigpipe_default(struct proc *p);
 void         sig_set_blocked(struct proc *p, uint64_t mask, int how);
 /* Close every fd with FD_CLOEXEC set; returns how many were closed */
 int          proc_close_cloexec_fds(struct proc *p);
+int          proc_alloc_fd(struct file *f);
 int          proc_list(struct malix_procinfo *out, int max_count);
+/* fd accessors on the (possibly shared) file table; NULL when fd is bad */
+struct file *proc_get_file(struct proc *p, int fd);
+void         proc_set_file(struct proc *p, int fd, struct file *f);
+/* Close the file occupying fd (if any) and clear the slot */
+void         proc_close_fd(struct proc *p, int fd);
+/* Working directory access (fs_ctx, CLONE_FS-shared) */
+struct inode *proc_get_cwd(struct proc *p);
+/* Swap in a new cwd (steals the caller's reference, drops the old one) */
+void         proc_set_cwd(struct proc *p, struct inode *in);
+
+/* umask (CLONE_FS shared) */
+uint32_t     proc_get_umask(struct proc *p);
+void         proc_set_umask(struct proc *p, uint32_t mask);
 
 /* POSIX job control: process groups, sessions, controlling terminal */
 int          sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid);
@@ -146,8 +283,5 @@ void         tty_signal_fg_pgrp(int sig); /* Ctrl-C / Ctrl-Z delivery */
 bool         tty_background_reader(struct proc *p); /* SIGTTIN check for reads */
 bool         tty_has_foreground(void);
 bool         tty_is_console_file(struct file *f);
-
-int          proc_alloc_fd(struct proc *p, struct file *f);
-int          proc_list(struct malix_procinfo *out, int max_count);
 
 #endif /* MALIX_PROC_H */

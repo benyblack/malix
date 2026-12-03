@@ -1,6 +1,9 @@
 #include "proc.h"
 #include "arch.h"
 #include "elf.h"
+#include "fs.h"
+#include "futex.h"
+#include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "mmu.h"
@@ -10,16 +13,13 @@
 #include "syscall.h"
 #include "timer.h"
 
-/* Internal process state for a slot being initialized in fork/spawn
- * (deliberately outside the public PSTATE_* range) */
-#define PSTATE_EMBRYO 32U
-
 static struct spinlock proc_lock = SPINLOCK_INIT;
 static struct proc     procs[NPROC];
 static uint8_t         kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(4096)));
 
 static pid_t           next_pid = 1;
 static int             rr_cursor = 0;
+static int             dead_count = 0; /* PSTATE_DEAD slots awaiting reuse */
 
 /* Controlling terminal (the console): session that owns it + foreground pgrp */
 struct tty_state {
@@ -33,12 +33,21 @@ void proc_init(void) {
     memset(procs, 0, sizeof(procs));
     next_pid = 1;
     rr_cursor = 0;
+    dead_count = 0;
     console_tty.session = 0;
     console_tty.fg_pgrp = 0;
 }
 
 void forkret_c(void) {
     /* Scheduler held proc_lock across swtch() into this new process */
+    struct proc *p = proc_current();
+    if (p && p->child_settid_va) {
+        /* CLONE_CHILD_SETTID: store the tid through the child's own mm now
+         * that it is current (the COW-fork space is read-only beforehand) */
+        uint32_t tid = (uint32_t)p->pid;
+        copy_to_user(p, p->child_settid_va, &tid, sizeof(tid));
+        p->child_settid_va = 0;
+    }
     spin_unlock(&proc_lock);
 }
 
@@ -64,14 +73,277 @@ struct proc *proc_current(void) {
     return smp_cpu()->current;
 }
 
-int proc_alloc_fd(struct proc *p, struct file *f) {
+/* --- Shared sub-objects: mm / fdtable / sighand / fs context --- */
+
+static struct mm *mm_create(void) {
+    return vm_mm_create();
+}
+
+static struct fdtable *fdtab_create(void) {
+    struct fdtable *t = (struct fdtable *)kzalloc(sizeof(*t));
+    if (!t) {
+        return NULL;
+    }
+    spin_init(&t->lock);
+    t->refcnt = 1;
+    return t;
+}
+
+static struct sighand *sighand_create(void) {
+    struct sighand *sh = (struct sighand *)kzalloc(sizeof(*sh));
+    if (!sh) {
+        return NULL;
+    }
+    spin_init(&sh->lock);
+    sh->refcnt = 1;
+    return sh;
+}
+
+static struct fs_ctx *fsx_create(void) {
+    struct fs_ctx *fx = (struct fs_ctx *)kzalloc(sizeof(*fx));
+    if (!fx) {
+        return NULL;
+    }
+    spin_init(&fx->lock);
+    fx->refcnt = 1;
+    return fx;
+}
+
+/* Drop one mm reference; the address space is released on the last one */
+static void mm_drop(struct mm *m) {
+    vm_mm_release(m);
+}
+
+static void fdtab_release(struct fdtable *t) {
+    if (!t) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&t->lock);
+    int rc = --t->refcnt;
+    spin_unlock_irqrestore(&t->lock, daif);
+    if (rc > 0) {
+        return;
+    }
     for (int fd = 0; fd < NOFILE; fd++) {
-        if (!p->ofile[fd]) {
-            p->ofile[fd] = f;
-            return fd;
+        if (t->ofile[fd]) {
+            fs_close(t->ofile[fd]);
+            t->ofile[fd] = NULL;
         }
     }
-    return -EMFILE;
+    kfree(t);
+}
+
+static void sighand_release(struct sighand *sh) {
+    if (!sh) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&sh->lock);
+    int rc = --sh->refcnt;
+    spin_unlock_irqrestore(&sh->lock, daif);
+    if (rc == 0) {
+        kfree(sh);
+    }
+}
+
+static void fsx_release(struct fs_ctx *fx) {
+    if (!fx) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&fx->lock);
+    int rc = --fx->refcnt;
+    spin_unlock_irqrestore(&fx->lock, daif);
+    if (rc > 0) {
+        return;
+    }
+    if (fx->cwd) {
+        fs_inode_put(fx->cwd);
+    }
+    kfree(fx);
+}
+
+/* Copy the shared sub-objects for a fork-style child: fresh copies of the
+ * fdtable (with file refs), sighand (dispositions preserved) and fs ctx
+ * (cwd ref).  The caller provides child->mm (fresh, COW pagetable already
+ * installed).  Returns 0 or -ENOMEM (caller tears down the child). */
+static int proc_share_copy(struct proc *child, struct proc *parent) {
+    child->fsx = fsx_create();
+    child->sighand = sighand_create();
+    child->fdtab = fdtab_create();
+    if (!child->fsx || !child->sighand || !child->fdtab || !child->mm) {
+        return -ENOMEM;
+    }
+    child->fsx->cwd = fs_inode_get(parent->fsx->cwd);
+    child->fsx->umask = parent->fsx->umask;
+    uint64_t daif = spin_lock_irqsave(&parent->sighand->lock);
+    memcpy(child->sighand->sig_handlers, parent->sighand->sig_handlers,
+           sizeof(child->sighand->sig_handlers));
+    memcpy(child->sighand->sig_act_flags, parent->sighand->sig_act_flags,
+           sizeof(child->sighand->sig_act_flags));
+    memcpy(child->sighand->sig_sa_mask, parent->sighand->sig_sa_mask,
+           sizeof(child->sighand->sig_sa_mask));
+    memcpy(child->sighand->sig_restorer, parent->sighand->sig_restorer,
+           sizeof(child->sighand->sig_restorer));
+    spin_unlock_irqrestore(&parent->sighand->lock, daif);
+    uint64_t d2 = spin_lock_irqsave(&parent->fdtab->lock);
+    for (int fd = 0; fd < NOFILE; fd++) {
+        if (parent->fdtab->ofile[fd]) {
+            child->fdtab->ofile[fd] = fs_file_dup(parent->fdtab->ofile[fd]);
+        }
+    }
+    spin_unlock_irqrestore(&parent->fdtab->lock, d2);
+    /* mm page tables are built by the caller (COW); copy the cursors */
+    uint64_t d3 = spin_lock_irqsave(&parent->mm->lock);
+    child->mm->brk_start = parent->mm->brk_start;
+    child->mm->brk_end   = parent->mm->brk_end;
+    child->mm->mmap_next = parent->mm->mmap_next;
+    if (parent->mm->exec_inode) {
+        child->mm->exec_inode = fs_inode_get(parent->mm->exec_inode);
+    }
+    spin_unlock_irqrestore(&parent->mm->lock, d3);
+    return vm_copy_vmas(child->mm, parent->mm);
+}
+
+/* Share the sub-objects with an existing process (CLONE_VM/FILES/SIGHAND/FS) */
+static void proc_share_ref(struct proc *child, struct proc *parent, uint64_t flags) {
+    uint64_t daif;
+    if (flags & CLONE_VM) {
+        daif = spin_lock_irqsave(&parent->mm->lock);
+        parent->mm->refcnt++;
+        spin_unlock_irqrestore(&parent->mm->lock, daif);
+        child->mm = parent->mm;
+    } else {
+        child->mm = NULL; /* caller (fork path) builds a fresh one */
+    }
+    if (flags & CLONE_FILES) {
+        daif = spin_lock_irqsave(&parent->fdtab->lock);
+        parent->fdtab->refcnt++;
+        spin_unlock_irqrestore(&parent->fdtab->lock, daif);
+        child->fdtab = parent->fdtab;
+    }
+    if (flags & CLONE_SIGHAND) {
+        daif = spin_lock_irqsave(&parent->sighand->lock);
+        parent->sighand->refcnt++;
+        spin_unlock_irqrestore(&parent->sighand->lock, daif);
+        child->sighand = parent->sighand;
+    }
+    if (flags & CLONE_FS) {
+        daif = spin_lock_irqsave(&parent->fsx->lock);
+        parent->fsx->refcnt++;
+        spin_unlock_irqrestore(&parent->fsx->lock, daif);
+        child->fsx = parent->fsx;
+    }
+}
+
+int proc_alloc_fd(struct file *f) {
+    struct proc *p = proc_current();
+    if (!p || !p->fdtab) {
+        return -EMFILE;
+    }
+    uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
+    int fd = -EMFILE;
+    for (int i = 0; i < NOFILE; i++) {
+        if (!p->fdtab->ofile[i]) {
+            p->fdtab->ofile[i] = f;
+            fd = i;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&p->fdtab->lock, daif);
+    return fd;
+}
+
+struct file *proc_get_file(struct proc *p, int fd) {
+    if (fd < 0 || fd >= NOFILE || !p->fdtab) {
+        return NULL;
+    }
+    uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
+    struct file *f = p->fdtab->ofile[fd];
+    spin_unlock_irqrestore(&p->fdtab->lock, daif);
+    return f;
+}
+
+void proc_set_file(struct proc *p, int fd, struct file *f) {
+    if (fd < 0 || fd >= NOFILE || !p->fdtab) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
+    p->fdtab->ofile[fd] = f;
+    spin_unlock_irqrestore(&p->fdtab->lock, daif);
+}
+
+void proc_close_fd(struct proc *p, int fd) {
+    struct file *f = NULL;
+    if (fd < 0 || fd >= NOFILE || !p->fdtab) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
+    f = p->fdtab->ofile[fd];
+    p->fdtab->ofile[fd] = NULL;
+    p->fdtab->fd_cloexec &= ~(1ULL << fd);
+    spin_unlock_irqrestore(&p->fdtab->lock, daif);
+    if (f) {
+        fs_close(f);
+    }
+}
+
+/* Keep the per-CPU TTBR0 cache in sync after this proc's page table changed
+ * under it (exec).  Switches immediately when p is current. */
+void proc_sync_cpu_pt(struct proc *p, uint64_t *pt) {
+    struct cpu *c = smp_cpu();
+    if (p == c->current) {
+        if (c->cur_pt != pt) {
+            mmu_switch(pt);
+        }
+        c->cur_pt = pt;
+    }
+}
+
+int proc_close_cloexec_fds(struct proc *p) {
+    int closed = 0;
+    struct fdtable *t = p->fdtab;
+    if (!t) {
+        return 0;
+    }
+    uint64_t daif = spin_lock_irqsave(&t->lock);
+    for (int fd = 0; fd < NOFILE; fd++) {
+        if (t->ofile[fd] && (t->fd_cloexec & (1ULL << fd))) {
+            struct file *f = t->ofile[fd];
+            t->ofile[fd] = NULL;
+            spin_unlock_irqrestore(&t->lock, daif);
+            fs_close(f);
+            closed++;
+            daif = spin_lock_irqsave(&t->lock);
+        }
+    }
+    t->fd_cloexec = 0;
+    spin_unlock_irqrestore(&t->lock, daif);
+    return closed;
+}
+
+struct inode *proc_get_cwd(struct proc *p) {
+    return p->fsx ? p->fsx->cwd : NULL;
+}
+
+/* Swap in a new cwd (steals the caller's reference, drops the old one) */
+void proc_set_cwd(struct proc *p, struct inode *in) {
+    struct inode *old = p->fsx->cwd;
+    p->fsx->cwd = in;
+    if (old) {
+        fs_inode_put(old);
+    }
+}
+
+uint32_t proc_get_umask(struct proc *p) {
+    uint64_t daif = spin_lock_irqsave(&p->fsx->lock);
+    uint32_t m = p->fsx->umask;
+    spin_unlock_irqrestore(&p->fsx->lock, daif);
+    return m;
+}
+
+void proc_set_umask(struct proc *p, uint32_t mask) {
+    uint64_t daif = spin_lock_irqsave(&p->fsx->lock);
+    p->fsx->umask = mask;
+    spin_unlock_irqrestore(&p->fsx->lock, daif);
 }
 
 /* --- Controlling terminal --- */
@@ -86,14 +358,15 @@ bool tty_is_console_file(struct file *f) {
 int sys_setsid_impl(struct proc *p) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
-            procs[i].pgrp == p->pid) {
+        struct proc *q = &procs[i];
+        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+            q->state != PSTATE_DEAD && q->leader == q && q->pgrp == p->tgid) {
             spin_unlock_irqrestore(&proc_lock, daif);
             return -EPERM; /* caller is a process group leader */
         }
     }
-    p->sid  = p->pid;
-    p->pgrp = p->pid;
+    p->sid  = p->tgid;
+    p->pgrp = p->tgid;
     /* Claim the console as this session's controlling terminal */
     console_tty.session = p->sid;
     console_tty.fg_pgrp = p->pgrp;
@@ -110,7 +383,8 @@ int sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid) {
     if (!target) {
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO && q->pid == pid) {
+            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+                q->state != PSTATE_DEAD && q->leader == q && q->tgid == pid) {
                 target = q;
                 break;
             }
@@ -120,7 +394,7 @@ int sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid) {
         spin_unlock_irqrestore(&proc_lock, daif);
         return -ESRCH;
     }
-    if (target != p && target->ppid != p->pid) {
+    if (target != p && target->ppid != p->tgid) {
         spin_unlock_irqrestore(&proc_lock, daif);
         return -ESRCH;
     }
@@ -132,14 +406,15 @@ int sys_setpgid_impl(struct proc *p, pid_t pid, pid_t pgid) {
         spin_unlock_irqrestore(&proc_lock, daif);
         return -ESRCH;
     }
-    if (pgid == 0 || pgid == target->pid) {
-        target->pgrp = target->pid; /* create/join own group */
+    if (pgid == 0 || pgid == target->tgid) {
+        target->pgrp = target->tgid; /* create/join own group */
     } else {
         /* pgid must name an existing group within the same session */
         bool found = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
             if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+                q->state != PSTATE_DEAD && q->leader == q &&
                 q->pgrp == pgid && q->sid == target->sid) {
                 found = true;
                 break;
@@ -164,7 +439,8 @@ static pid_t pgid_of_impl(pid_t pid, pid_t fallback) {
         res = -ESRCH;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO && q->pid == pid) {
+            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+                q->state != PSTATE_DEAD && q->leader == q && q->tgid == pid) {
                 res = q->pgrp;
                 break;
             }
@@ -190,7 +466,8 @@ static pid_t sid_of_impl(pid_t pid, pid_t fallback) {
     pid_t res = -ESRCH;
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
-        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO && q->pid == pid) {
+        if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+            q->state != PSTATE_DEAD && q->leader == q && q->tgid == pid) {
             res = q->sid;
             break;
         }
@@ -204,7 +481,13 @@ pid_t sys_getsid_impl(struct proc *p, pid_t pid) {
 }
 
 int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
-    if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || !tty_is_console_file(p->ofile[fd])) {
+    struct file *f = NULL;
+    if (fd >= 0 && fd < NOFILE && p->fdtab) {
+        uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
+        f = p->fdtab->ofile[fd];
+        spin_unlock_irqrestore(&p->fdtab->lock, daif);
+    }
+    if (!f || !tty_is_console_file(f)) {
         return -ENOTTY;
     }
     if (pgrp <= 0) {
@@ -216,6 +499,7 @@ int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
         if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+            q->state != PSTATE_DEAD && q->leader == q &&
             q->pgrp == pgrp && q->sid == p->sid) {
             in_session = true;
             break;
@@ -231,7 +515,13 @@ int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
 }
 
 pid_t tty_tcgetpgrp(struct proc *p, int fd) {
-    if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || !tty_is_console_file(p->ofile[fd])) {
+    struct file *f = NULL;
+    if (fd >= 0 && fd < NOFILE && p->fdtab) {
+        uint64_t daif = spin_lock_irqsave(&p->fdtab->lock);
+        f = p->fdtab->ofile[fd];
+        spin_unlock_irqrestore(&p->fdtab->lock, daif);
+    }
+    if (!f || !tty_is_console_file(f)) {
         return -ENOTTY;
     }
     uint64_t daif = spin_lock_irqsave(&proc_lock);
@@ -240,28 +530,220 @@ pid_t tty_tcgetpgrp(struct proc *p, int fd) {
     return fg;
 }
 
-/* Deliver a signal to every member of the terminal's foreground group */
+/* --- Signal group-directed delivery helpers (proc_lock held) --- */
+
+/* Set a process-directed signal on the group: stays pending until a thread
+ * that does not block it takes it at trap-return */
+static void group_signal_locked(struct proc *leader, int sig, bool *woke_out) {
+    struct sighand *sh = leader->sighand;
+    if (sh->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+        leader->sig_pending_grp |= (1ULL << (uint32_t)sig);
+    }
+    /* Wake the threads so one of them picks it up promptly */
+    for (struct proc *t = leader; t; t = t->gnext) {
+        if (t->state == PSTATE_SLEEPING) {
+            t->sleep_chan = NULL;
+            t->wake_tick = 0;
+            t->state = PSTATE_RUNNABLE;
+            *woke_out = true;
+        }
+    }
+}
+
+/* Resume every thread of a group that SIGCONT reaches */
+static void group_continue_locked(struct proc *leader, bool *woke_out) {
+    for (struct proc *t = leader; t; t = t->gnext) {
+        if (t->state == PSTATE_STOPPED) {
+            t->state = PSTATE_RUNNABLE;
+            *woke_out = true;
+        }
+        /* Stop signals are superseded by the continue */
+        t->sig_pending &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU) |
+                            (1ULL << SIGSTOP));
+    }
+    leader->continued = true;
+    leader->sig_pending_grp &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
+    if (leader->sighand->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_DFL &&
+        leader->sighand->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_IGN) {
+        leader->sig_pending_grp |= (1ULL << SIGCONT);
+    }
+}
+
+/* Mark every live thread of the group for death (SIGKILL semantics) */
+static void group_kill_locked(struct proc *leader, bool *woke_out) {
+    for (struct proc *t = leader; t; t = t->gnext) {
+        if (t->state == PSTATE_ZOMBIE || t->state == PSTATE_DEAD ||
+            t->state == PSTATE_UNUSED) {
+            continue;
+        }
+        t->dying = true;
+        t->sig_pending |= (1ULL << SIGKILL);
+        if (t->state == PSTATE_SLEEPING || t->state == PSTATE_STOPPED) {
+            t->sleep_chan = NULL;
+            t->wake_tick = 0;
+            t->state = PSTATE_RUNNABLE;
+            *woke_out = true;
+        }
+    }
+}
+
+/* Deliver a signal to every member of a process group (kill(-pgrp)/killpg).
+ * Must be called with proc_lock held. */
+static int kill_pgrp_locked(pid_t pgrp, int sig, bool *woke_out) {
+    int delivered = 0;
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *leader = &procs[i];
+        if (leader->state == PSTATE_UNUSED || leader->state == PSTATE_EMBRYO ||
+            leader->state == PSTATE_DEAD || leader->leader != leader ||
+            leader->pgrp != pgrp) {
+            continue;
+        }
+        if (leader->tgid == 1 && sig == SIGKILL) {
+            continue;
+        }
+        if (leader->state == PSTATE_ZOMBIE) {
+            continue;
+        }
+        delivered++;
+        if (sig == SIGCONT) {
+            group_continue_locked(leader, woke_out);
+        } else if (sig == SIGKILL) {
+            group_kill_locked(leader, woke_out);
+        } else {
+            group_signal_locked(leader, sig, woke_out);
+        }
+    }
+    return delivered > 0 ? 0 : -ESRCH;
+}
+
+int proc_kill_pgrp(pid_t pgrp, int sig) {
+    if (sig <= 0 || sig >= NSIG) {
+        return -EINVAL;
+    }
+    if (pgrp <= 0) {
+        return -EINVAL;
+    }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    int rc = kill_pgrp_locked(pgrp, sig, &woke);
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+    return rc;
+}
+
+int proc_kill(pid_t pid, int sig) {
+    if (sig <= 0 || sig >= NSIG) {
+        return -EINVAL;
+    }
+    if (pid == -1) {
+        /* Broadcast to every group except init and ourselves */
+        bool any = false;
+        bool woke = false;
+        uint64_t daif = spin_lock_irqsave(&proc_lock);
+        struct proc *me = proc_current();
+        pid_t me_tgid = me ? me->tgid : 0;
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *p = &procs[i];
+            if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
+                p->state == PSTATE_DEAD || p->leader != p ||
+                p->tgid <= 1 || p->tgid == me_tgid) {
+                continue;
+            }
+            any = true;
+            kill_pgrp_locked(p->pgrp, sig, &woke);
+        }
+        spin_unlock_irqrestore(&proc_lock, daif);
+        if (woke) {
+            smp_wakeup_others();
+        }
+        return any ? 0 : -ESRCH;
+    }
+    if (pid < 0) {
+        return proc_kill_pgrp(-pid, sig);
+    }
+
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &procs[i];
+        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
+            p->state == PSTATE_DEAD || p->leader != p || p->tgid != pid) {
+            continue;
+        }
+        if (p->tgid == 1 && sig == SIGKILL) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -EPERM;
+        }
+        if (p->state == PSTATE_ZOMBIE) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return 0;
+        }
+        if (sig == SIGCONT) {
+            group_continue_locked(p, &woke);
+        } else if (sig == SIGKILL) {
+            group_kill_locked(p, &woke);
+        } else {
+            group_signal_locked(p, sig, &woke);
+        }
+        spin_unlock_irqrestore(&proc_lock, daif);
+        if (woke) {
+            smp_wakeup_others();
+        }
+        return 0;
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return -ESRCH;
+}
+
+/* tgkill(tgid, tid, sig): thread-directed delivery */
+int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
+    if (sig <= 0 || sig >= NSIG || tgid <= 0 || tid <= 0) {
+        return -EINVAL;
+    }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *t = &procs[i];
+        if (t->state == PSTATE_UNUSED || t->state == PSTATE_EMBRYO ||
+            t->state == PSTATE_DEAD || t->state == PSTATE_ZOMBIE ||
+            t->pid != tid || t->tgid != tgid) {
+            continue;
+        }
+        if (t->tgid == 1 && sig == SIGKILL) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -EPERM;
+        }
+        if (t->sighand->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+            t->sig_pending |= (1ULL << (uint32_t)sig);
+        }
+        if (sig == SIGCONT && t->state == PSTATE_STOPPED) {
+            t->state = PSTATE_RUNNABLE;
+            woke = true;
+        } else if (t->state == PSTATE_SLEEPING) {
+            t->sleep_chan = NULL;
+            t->wake_tick = 0;
+            t->state = PSTATE_RUNNABLE;
+            woke = true;
+        }
+        spin_unlock_irqrestore(&proc_lock, daif);
+        if (woke) {
+            smp_wakeup_others();
+        }
+        return 0;
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return -ESRCH;
+}
+
+/* Deliver a signal to the terminal's foreground group (Ctrl-C / Ctrl-Z) */
 void tty_signal_fg_pgrp(int sig) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     pid_t fg = console_tty.fg_pgrp;
     bool woke = false;
     if (fg > 0) {
-        for (int i = 0; i < NPROC; i++) {
-            struct proc *p = &procs[i];
-            if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
-                p->pgrp != fg) {
-                continue;
-            }
-            if (p->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
-                p->sig_pending |= (1ULL << (uint32_t)sig);
-                if (p->state == PSTATE_SLEEPING) {
-                    p->sleep_chan = NULL;
-                    p->wake_tick = 0;
-                    p->state = PSTATE_RUNNABLE;
-                    woke = true;
-                }
-            }
-        }
+        kill_pgrp_locked(fg, sig, &woke);
     }
     spin_unlock_irqrestore(&proc_lock, daif);
     if (woke) {
@@ -296,14 +778,24 @@ void proc_spawn_init(const char *path) {
     if (!p) {
         kpanic("proc_spawn_init: no proc slot");
     }
+    p->tgid = p->pid;
+    p->leader = p;
+    p->nthreads = 1;
     p->ppid = 0;
     p->pgrp = p->pid; /* init is its own session/group leader */
     p->sid  = p->pid;
-    p->cwd = fs_inode_get(fs_root());
-    p->ofile[0] = fs_open_console(O_RDONLY);
-    p->ofile[1] = fs_open_console(O_WRONLY);
-    p->ofile[2] = fs_open_console(O_WRONLY);
-    if (!p->ofile[0] || !p->ofile[1] || !p->ofile[2]) {
+    p->fsx = fsx_create();
+    p->sighand = sighand_create();
+    p->fdtab = fdtab_create();
+    p->mm = mm_create();
+    if (!p->fsx || !p->sighand || !p->fdtab || !p->mm) {
+        kpanic("proc_spawn_init: out of memory");
+    }
+    p->fsx->cwd = fs_inode_get(fs_root());
+    p->fdtab->ofile[0] = fs_open_console(O_RDONLY);
+    p->fdtab->ofile[1] = fs_open_console(O_WRONLY);
+    p->fdtab->ofile[2] = fs_open_console(O_WRONLY);
+    if (!p->fdtab->ofile[0] || !p->fdtab->ofile[1] || !p->fdtab->ofile[2]) {
         kpanic("proc_spawn_init: failed to open console");
     }
 
@@ -323,9 +815,32 @@ void proc_spawn_init(const char *path) {
     smp_wakeup_others();
 }
 
+/* Scheduler reaper: free DEAD slots (dead threads whose kernel stack is no
+ * longer in play).  Leader slots in limbo (group still has live threads) are
+ * kept as the group anchor. */
+static void proc_reap_dead_locked(void) {
+    if (dead_count == 0) {
+        return;
+    }
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &procs[i];
+        if (p->state != PSTATE_DEAD) {
+            continue;
+        }
+        if (p->leader == p && p->nthreads > 0) {
+            continue; /* leader anchors a live group */
+        }
+        memset(p, 0, sizeof(*p));
+        dead_count--;
+    }
+}
+
+/* Scheduler: per-CPU TTBR0 tracking skips the write + TLB flush when
+ * switching between threads of the same address space */
 void proc_scheduler(void) {
     struct cpu *c = smp_cpu();
     irq_disable();
+    c->cur_pt = mmu_kernel_pt();
 
     for (;;) {
         struct proc *chosen = NULL;
@@ -344,7 +859,12 @@ void proc_scheduler(void) {
         }
 
         if (chosen) {
-            mmu_switch(chosen->pagetable);
+            struct mm *m = chosen->mm;
+            uint64_t *pt = m ? m->pagetable : NULL;
+            if (pt != c->cur_pt) {
+                mmu_switch(pt);
+                c->cur_pt = pt;
+            }
             fp_restore(&chosen->fp);
 
             /* Keep proc_lock held across swtch(); resumed process releases it */
@@ -353,7 +873,11 @@ void proc_scheduler(void) {
             /* Returned from process with proc_lock held */
             fp_save(&chosen->fp);
             c->current = NULL;
-            mmu_switch(mmu_kernel_pt());
+            if (c->cur_pt != mmu_kernel_pt()) {
+                mmu_switch(mmu_kernel_pt());
+                c->cur_pt = mmu_kernel_pt();
+            }
+            proc_reap_dead_locked();
             spin_unlock(&proc_lock);
         } else {
             spin_unlock(&proc_lock);
@@ -405,21 +929,52 @@ void proc_sleep(void *chan) {
     proc_sleep_unlock(chan, NULL);
 }
 
+/* Sleep on chan with an optional timeout; caller holds `lk` (the same lock
+ * the waker holds while changing the awaited condition) or NULL.  Lock
+ * discipline: proc_lock is taken first, then lk is released, so a waker
+ * holding lk cannot complete its wakeup until we are registered as sleeping. */
+void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
+    struct proc *p = proc_current();
+    if (!p) {
+        return;
+    }
+    if (lk != &proc_lock) {
+        spin_lock(&proc_lock);
+        /* A signal actionable now must not be lost inside the sleep */
+        if (lk) {
+            spin_unlock(lk);
+        }
+    }
+
+    p->sleep_chan = chan;
+    if (ticks > 0) {
+        p->wake_tick = timer_ticks() + ticks;
+    }
+    p->state = PSTATE_SLEEPING;
+    swtch(&p->ctx, &smp_cpu()->sched_ctx);
+    p->sleep_chan = NULL;
+    p->wake_tick = 0;
+
+    if (lk != &proc_lock) {
+        spin_unlock(&proc_lock);
+        if (lk) {
+            spin_lock(lk);
+        }
+    }
+}
+
 void proc_sleep_ticks(uint64_t ticks) {
     struct proc *p = proc_current();
     if (!p || ticks == 0) {
         return;
     }
     spin_lock(&proc_lock);
-    if (sig_actionable_mask(p) != 0) {
+    if (sig_actionable_mask(p) != 0 || p->dying) {
         spin_unlock(&proc_lock);
         return;
     }
-    p->wake_tick = timer_ticks() + ticks;
-    p->sleep_chan = NULL;
-    p->state = PSTATE_SLEEPING;
-    swtch(&p->ctx, &smp_cpu()->sched_ctx);
-    p->wake_tick = 0;
+    proc_sleep_timeout(NULL, &proc_lock, ticks);
+    /* Resumed (timeout or signal): proc_lock is still held by convention */
     spin_unlock(&proc_lock);
 }
 
@@ -431,6 +986,7 @@ static bool proc_wakeup_locked(void *chan) {
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state == PSTATE_SLEEPING && procs[i].sleep_chan == chan) {
             procs[i].sleep_chan = NULL;
+            procs[i].wake_tick = 0;
             procs[i].state = PSTATE_RUNNABLE;
             woke = true;
         }
@@ -447,6 +1003,15 @@ void proc_wakeup(void *chan) {
     spin_unlock_irqrestore(&proc_lock, daif);
     if (woke) {
         smp_wakeup_others();
+    }
+}
+
+/* Wake one specific sleeper (futex): must be called with proc_lock held */
+void proc_wake_one_locked(struct proc *w) {
+    if (w->state == PSTATE_SLEEPING) {
+        w->sleep_chan = NULL;
+        w->wake_tick = 0;
+        w->state = PSTATE_RUNNABLE;
     }
 }
 
@@ -478,74 +1043,171 @@ void proc_tick(void) {
     }
 }
 
+/* --- fork / clone --- */
+
 pid_t proc_fork(struct trap_frame *tf) {
+    return proc_clone(tf, 0, 0, 0, 0, 0);
+}
+
+pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
+                 uint64_t parent_tidptr, uint64_t tls, uint64_t child_tidptr) {
     struct proc *parent = proc_current();
+    bool thread = (flags & CLONE_THREAD) != 0;
+    bool share_vm = (flags & CLONE_VM) != 0;
     struct proc *child = alloc_proc();
     if (!child) {
         return -EAGAIN;
     }
 
-    uint64_t *pt = mmu_create_user_pt();
-    if (!pt) {
-        uint64_t daif = spin_lock_irqsave(&proc_lock);
-        child->state = PSTATE_UNUSED;
-        spin_unlock_irqrestore(&proc_lock, daif);
-        return -ENOMEM;
-    }
-    int rc = mmu_copy_user_space(pt, parent->pagetable);
-    if (rc < 0) {
-        mmu_destroy_user_pt(pt); /* ref-aware per-PTE release */
-        uint64_t daif = spin_lock_irqsave(&proc_lock);
-        child->state = PSTATE_UNUSED;
-        spin_unlock_irqrestore(&proc_lock, daif);
-        return rc;
-    }
-    rc = vm_copy_vmas(child, parent);
-    if (rc < 0) {
-        mmu_destroy_user_pt(pt);
-        uint64_t daif = spin_lock_irqsave(&proc_lock);
-        child->state = PSTATE_UNUSED;
-        spin_unlock_irqrestore(&proc_lock, daif);
-        return rc;
+    if (!share_vm) {
+        /* fork-style: fresh COW address space */
+        uint64_t *pt = mmu_create_user_pt();
+        if (!pt) {
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -ENOMEM;
+        }
+        int rc = mmu_copy_user_space(pt, parent->mm->pagetable);
+        if (rc < 0) {
+            mmu_destroy_user_pt(pt); /* ref-aware per-PTE release */
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return rc;
+        }
+        child->mm = mm_create();
+        if (!child->mm) {
+            mmu_destroy_user_pt(pt);
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -ENOMEM;
+        }
+        child->mm->pagetable = pt;
+        int rc2 = proc_share_copy(child, parent);
+        if (rc2 < 0) {
+            child->mm->refcnt = 0;
+            vm_mm_release(child->mm);
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return rc2;
+        }
+    } else {
+        /* Share the existing sub-objects */
+        proc_share_ref(child, parent, flags);
+        if (!child->fdtab) {
+            child->fdtab = parent->fdtab; /* vfork-style default: share files too */
+            uint64_t daif = spin_lock_irqsave(&parent->fdtab->lock);
+            parent->fdtab->refcnt++;
+            spin_unlock_irqrestore(&parent->fdtab->lock, daif);
+        }
+        if (!child->sighand) {
+            child->sighand = parent->sighand;
+            uint64_t daif = spin_lock_irqsave(&parent->sighand->lock);
+            parent->sighand->refcnt++;
+            spin_unlock_irqrestore(&parent->sighand->lock, daif);
+        }
+        if (!child->fsx) {
+            /* fs context is duplicated unless CLONE_FS (Linux behavior) */
+            child->fsx = fsx_create();
+            if (child->fsx) {
+                child->fsx->cwd = fs_inode_get(parent->fsx->cwd);
+                child->fsx->umask = parent->fsx->umask;
+            }
+        }
+        if (!child->mm) {
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -EINVAL;
+        }
     }
 
-    child->pagetable = pt;
-    child->brk_start = parent->brk_start;
-    child->brk_end   = parent->brk_end;
-    child->mmap_next = parent->mmap_next;
-    child->exec_inode = parent->exec_inode ? fs_inode_get(parent->exec_inode) : NULL;
-    memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
-    memcpy(child->sig_act_flags, parent->sig_act_flags, sizeof(child->sig_act_flags));
-    memcpy(child->sig_sa_mask, parent->sig_sa_mask, sizeof(child->sig_sa_mask));
-    memcpy(child->sig_restorer, parent->sig_restorer, sizeof(child->sig_restorer));
-    child->sig_pending = 0;
-    child->sig_blocked = parent->sig_blocked; /* blocked mask inherited */
-    child->fd_cloexec = 0;                    /* close-on-exec bits are NOT inherited */
-    /* sigaltstack / robust list are cleared in the child (Linux behavior) */
-
-    child->ppid = parent->pid;
-    child->pgrp = parent->pgrp; /* fork inherits process group + session */
+    child->tgid = thread ? parent->tgid : child->pid;
+    child->leader = thread ? parent->leader : child;
+    child->ppid = parent->tgid;
+    child->pgrp = parent->pgrp; /* fork/clone inherits process group + session */
     child->sid  = parent->sid;
     child->abi  = parent->abi;
-    child->cwd = fs_inode_get(parent->cwd);
     strncpy(child->name, parent->name, PROC_NAME_MAX - 1);
     strncpy(child->exec_path, parent->exec_path, PATH_MAX - 1);
 
-    for (int fd = 0; fd < NOFILE; fd++) {
-        if (parent->ofile[fd]) {
-            child->ofile[fd] = fs_file_dup(parent->ofile[fd]);
-        }
+    if (thread) {
+        uint64_t daif = spin_lock_irqsave(&proc_lock);
+        struct proc *leader = parent->leader;
+        child->gnext = leader->gnext;
+        leader->gnext = child;
+        leader->nthreads++;
+        spin_unlock_irqrestore(&proc_lock, daif);
     }
+
+    /* Per-thread signal state */
+    child->sig_pending = 0;
+    child->sig_blocked = parent->sig_blocked; /* blocked mask inherited */
+    /* sigaltstack / robust list / clear_child_tid are cleared in the child
+     * unless CLONE_CHILD_CLEARTID/SETTID below */
 
     /* Duplicate trap frame and live FP/SIMD + TLS state */
     fp_save(&parent->fp);
     child->fp = parent->fp;
     *child->tf = *tf;
     child->tf->x[0] = 0;
+    if (newsp) {
+        child->tf->sp_el0 = newsp;
+    }
+    if ((flags & CLONE_SETTLS) && tls) {
+        child->fp.tpidr_el0 = tls;
+    }
 
     memset(&child->ctx, 0, sizeof(child->ctx));
     child->ctx.sp  = (uint64_t)child->tf;
     child->ctx.x30 = (uint64_t)forkret_tramp;
+
+    /* CLONE_PARENT_SETTID: child tid stored through the parent's mm (same
+     * space when VM is shared) before the child runs */
+    if (flags & CLONE_PARENT_SETTID) {
+        uint32_t tid = (uint32_t)child->pid;
+        if (copy_to_user(parent, parent_tidptr, &tid, sizeof(tid)) < 0) {
+            /* Mirror Linux: EFAULT surfaces to the parent */
+            if (thread) {
+                uint64_t daif = spin_lock_irqsave(&proc_lock);
+                struct proc *leader = parent->leader;
+                /* unlink */
+                struct proc **pp = &leader->gnext;
+                while (*pp && *pp != child) {
+                    pp = &(*pp)->gnext;
+                }
+                if (*pp) {
+                    *pp = child->gnext;
+                    leader->nthreads--;
+                }
+                spin_unlock_irqrestore(&proc_lock, daif);
+            }
+            child->mm = NULL;
+            child->fdtab = NULL;
+            child->sighand = NULL;
+            child->fsx = NULL;
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -EFAULT;
+        }
+    }
+    if (flags & CLONE_CHILD_SETTID) {
+        /* The tid word is written on the child's first entry (forkret_c):
+         * a fork child's COW address space is read-only before it runs */
+        child->child_settid_va = child_tidptr;
+    }
+    if (flags & CLONE_CHILD_CLEARTID) {
+        child->clear_child_tid = child_tidptr;
+    }
+
+    /* CLONE_VFORK: block the parent until the child execve's or exits */
+    if (flags & CLONE_VFORK) {
+        child->vfork_parent = parent;
+    }
 
     pid_t cpid = child->pid;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
@@ -556,161 +1218,19 @@ pid_t proc_fork(struct trap_frame *tf) {
     return cpid;
 }
 
-/* Deliver a signal to every member of a process group (kill(-pgrp)/killpg).
- * Must be called with proc_lock held. */
-static int kill_pgrp_locked(pid_t pgrp, int sig, bool *woke_out) {
-    int delivered = 0;
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *p = &procs[i];
-        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO || p->pgrp != pgrp) {
-            continue;
-        }
-        if (p->pid == 1 && sig == SIGKILL) {
-            continue;
-        }
-        if (p->state == PSTATE_ZOMBIE) {
-            continue;
-        }
-        delivered++;
-        if (sig == SIGCONT && p->state == PSTATE_STOPPED) {
-            /* SIGCONT always resumes a stopped process */
-            p->state = PSTATE_RUNNABLE;
-            p->continued = true;
-            /* Stop signals are superseded by the continue */
-            p->sig_pending &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
-            if (p->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_DFL &&
-                p->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_IGN) {
-                p->sig_pending |= (1ULL << SIGCONT);
-            }
-            *woke_out = true;
-            continue;
-        }
-        if (p->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
-            p->sig_pending |= (1ULL << (uint32_t)sig);
-        }
-        if (sig == SIGCONT) {
-            /* DFL/IGN SIGCONT just discards pending stop signals */
-            p->sig_pending &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
-        }
-        if (sig == SIGKILL && p->state == PSTATE_STOPPED) {
-            /* SIGKILL must kill even stopped processes: wake them so the
-             * trap-return signal check can run proc_exit */
-            p->state = PSTATE_RUNNABLE;
-            *woke_out = true;
-        } else if (p->state == PSTATE_SLEEPING) {
-            p->sleep_chan = NULL;
-            p->wake_tick = 0;
-            p->state = PSTATE_RUNNABLE;
-            *woke_out = true;
-        }
-    }
-    return delivered > 0 ? 0 : -ESRCH;
-}
-
-int proc_kill_pgrp(pid_t pgrp, int sig) {
-    if (sig <= 0 || sig >= NSIG) {
-        return -EINVAL;
-    }
-    if (pgrp <= 0) {
-        return -EINVAL;
-    }
-    bool woke = false;
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    int rc = kill_pgrp_locked(pgrp, sig, &woke);
-    spin_unlock_irqrestore(&proc_lock, daif);
-    if (woke) {
-        smp_wakeup_others();
-    }
-    return rc;
-}
-
-int proc_kill(pid_t pid, int sig) {
-    if (sig <= 0 || sig >= NSIG) {
-        return -EINVAL;
-    }
-    if (pid == -1) {
-        /* Broadcast to everyone except init and ourselves */
-        bool any = false;
-        bool woke = false;
-        uint64_t daif = spin_lock_irqsave(&proc_lock);
-        pid_t me = proc_current() ? proc_current()->pid : 0;
-        for (int i = 0; i < NPROC; i++) {
-            struct proc *p = &procs[i];
-            if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
-                p->pid <= 1 || p->pid == me) {
-                continue;
-            }
-            any = true;
-            kill_pgrp_locked(p->pgrp, sig, &woke);
-        }
-        spin_unlock_irqrestore(&proc_lock, daif);
-        if (woke) {
-            smp_wakeup_others();
-        }
-        return any ? 0 : -ESRCH;
-    }
-    if (pid < 0) {
-        return proc_kill_pgrp(-pid, sig);
-    }
-
-    bool woke = false;
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *p = &procs[i];
-        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO || p->pid != pid) {
-            continue;
-        }
-        if (p->pid == 1 && sig == SIGKILL) {
-            spin_unlock_irqrestore(&proc_lock, daif);
-            return -EPERM;
-        }
-        if (p->state == PSTATE_ZOMBIE) {
-            spin_unlock_irqrestore(&proc_lock, daif);
-            return 0;
-        }
-        if (sig == SIGCONT && p->state == PSTATE_STOPPED) {
-            p->state = PSTATE_RUNNABLE;
-            p->continued = true;
-            p->sig_pending &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
-            if (p->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_DFL &&
-                p->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_IGN) {
-                p->sig_pending |= (1ULL << SIGCONT);
-            }
-            woke = true;
-        } else {
-            if (p->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
-                p->sig_pending |= (1ULL << (uint32_t)sig);
-            }
-            if (sig == SIGCONT) {
-                p->sig_pending &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
-            }
-            if (sig == SIGKILL && p->state == PSTATE_STOPPED) {
-                p->state = PSTATE_RUNNABLE;
-                woke = true;
-            } else if (p->state == PSTATE_SLEEPING) {
-                p->sleep_chan = NULL;
-                p->wake_tick = 0;
-                p->state = PSTATE_RUNNABLE;
-                woke = true;
-            }
-        }
-        spin_unlock_irqrestore(&proc_lock, daif);
-        if (woke) {
-            smp_wakeup_others();
-        }
-        return 0;
-    }
-    spin_unlock_irqrestore(&proc_lock, daif);
-    return -ESRCH;
-}
-
 /* --- Signal masks & helpers --- */
 
 uint64_t sig_actionable_mask(struct proc *p) {
-    uint64_t mask = p->sig_pending & ~p->sig_blocked;
-    for (int s = 1; s < NSIG; s++) {
-        if (p->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_IGN) {
-            mask &= ~(1ULL << s);
+    uint64_t mask = p->sig_pending;
+    struct proc *leader = p->leader ? p->leader : p;
+    mask |= leader->sig_pending_grp;
+    mask &= ~p->sig_blocked;
+    struct sighand *sh = p->sighand;
+    if (sh) {
+        for (int s = 1; s < NSIG; s++) {
+            if (sh->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_IGN) {
+                mask &= ~(1ULL << s);
+            }
         }
     }
     return mask;
@@ -719,10 +1239,10 @@ uint64_t sig_actionable_mask(struct proc *p) {
 /* True when SIGPIPE (or another signal) still has the default disposition
  * and is not blocked, i.e. an occurrence must kill the process */
 bool proc_sigpipe_default(struct proc *p) {
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    bool fatal = p->sig_handlers[SIGPIPE] == (uint64_t)(uintptr_t)SIG_DFL &&
+    uint64_t daif = spin_lock_irqsave(&p->sighand->lock);
+    bool fatal = p->sighand->sig_handlers[SIGPIPE] == (uint64_t)(uintptr_t)SIG_DFL &&
                  (p->sig_blocked & (1ULL << SIGPIPE)) == 0;
-    spin_unlock_irqrestore(&proc_lock, daif);
+    spin_unlock_irqrestore(&p->sighand->lock, daif);
     return fatal;
 }
 
@@ -738,28 +1258,17 @@ void sig_set_blocked(struct proc *p, uint64_t mask, int how) {
     p->sig_blocked &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
 }
 
-int proc_close_cloexec_fds(struct proc *p) {
-    int closed = 0;
-    for (int fd = 0; fd < NOFILE; fd++) {
-        if (p->ofile[fd] && (p->fd_cloexec & (1ULL << fd))) {
-            fs_close(p->ofile[fd]);
-            p->ofile[fd] = NULL;
-            closed++;
-        }
-    }
-    p->fd_cloexec = 0;
-    return closed;
-}
-
 /* Is the Linux-ABI syscall in x8 restartable after a SA_RESTART handler? */
 static bool sig_syscall_restartable(uint64_t nr) {
-    /* read, readv, wait4, nanosleep, clock_nanosleep (aarch64 numbers) */
-    return nr == 63UL || nr == 65UL || nr == 260UL || nr == 101UL || nr == 115UL;
+    /* read, readv, wait4, nanosleep, clock_nanosleep, epoll_wait (aarch64) */
+    return nr == 63UL || nr == 65UL || nr == 260UL || nr == 101UL || nr == 115UL ||
+           nr == 22UL;
 }
 
-/* Stop the calling process (SIGTSTP/SIGTTIN/SIGTTOU default disposition).
- * Called from the trap-return signal check: the trap frame is preserved so a
- * later SIGCONT resumes exactly where the process left off. */
+/* Stop the calling thread for a group stop (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP
+ * default disposition).  Called from the trap-return signal check: the trap
+ * frame is preserved so a later SIGCONT resumes exactly where the thread
+ * left off.  waitpid(WUNTRACED) reports once every live thread is stopped. */
 static void proc_stop_self(int sig) {
     struct proc *p = proc_current();
     if (!p) {
@@ -769,19 +1278,24 @@ static void proc_stop_self(int sig) {
     spin_lock(&proc_lock);
     p->state = PSTATE_STOPPED;
     p->stop_sig = (uint8_t)sig;
-    p->stop_reported = false;
-    p->continued = false;
+    struct proc *leader = p->leader;
+    leader->stop_sig = (uint8_t)sig;
+    leader->stop_reported = false;
+    leader->continued = false;
     /* Notify the parent so waitpid(WUNTRACED) can return promptly */
     for (int i = 0; i < NPROC; i++) {
         struct proc *q = &procs[i];
         if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-            q->pid == p->ppid) {
-            if (q->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL &&
-                q->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_IGN &&
-                !(q->sig_act_flags[SIGCHLD] & SA_NOCLDSTOP)) {
-                q->sig_pending |= (1ULL << SIGCHLD);
+            q->state != PSTATE_DEAD && q->leader == q && q->tgid == p->ppid) {
+            if (q->sighand->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL &&
+                q->sighand->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_IGN &&
+                !(q->sighand->sig_act_flags[SIGCHLD] & SA_NOCLDSTOP)) {
+                q->sig_pending_grp |= (1ULL << SIGCHLD);
             }
-            woke |= proc_wakeup_locked(q);
+            /* Wake any waiting thread of the parent group */
+            for (struct proc *t = q; t; t = t->gnext) {
+                woke |= proc_wakeup_locked(t);
+            }
             break;
         }
     }
@@ -793,6 +1307,206 @@ static void proc_stop_self(int sig) {
     }
 }
 
+/* True when every live thread of the group is stopped (for WUNTRACED) */
+static bool group_all_stopped_locked(struct proc *leader) {
+    if (leader->state != PSTATE_STOPPED) {
+        return false;
+    }
+    for (struct proc *t = leader->gnext; t; t = t->gnext) {
+        if (t->state != PSTATE_STOPPED) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* --- Linux AArch64 rt_sigframe (self-consistent layout shared with
+ * proc_sigreturn; offsets match the kernel's rt_sigframe so glibc handlers
+ * reading ucontext_t/siginfo_t see real data) --- */
+
+struct linux_siginfo_k {
+    int32_t si_signo;
+    int32_t si_errno;
+    int32_t si_code;
+    /* The union starts at offset 16 (8-byte alignment of _fault.addr), the
+     * same offsets glibc reads si_pid (16) / si_status (24) / si_addr (16) */
+    union {
+        uint8_t _pad[112];
+        struct {           /* SI_USER/SI_TKILL */
+            int32_t pid;
+            int32_t uid;
+        } kill;
+        struct {           /* SIGCHLD */
+            int32_t pid;
+            int32_t uid;
+            int32_t status;
+            int32_t utime;
+            int32_t stime;
+        } sigchld;
+        struct {
+            uint64_t addr;
+        } fault;
+    } _sifields;
+};
+
+struct linux_mcontext_k {
+    uint64_t fault_addr;
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+    uint8_t  __reserved[2040];
+};
+
+struct linux_ucontext_k {
+    uint64_t uc_flags;
+    uint64_t uc_link;
+    uint64_t uc_stack[3]; /* ss_sp, ss_flags+pad, ss_size */
+    struct linux_mcontext_k uc_mcontext;
+    uint64_t uc_sigmask[2];
+};
+
+struct linux_rt_sigframe_k {
+    struct linux_siginfo_k   si;
+    struct linux_ucontext_k  uc;
+    uint64_t                 retcode[2]; /* mov x8,#139; svc #0 */
+};
+
+_Static_assert(sizeof(struct linux_siginfo_k) == 128, "siginfo must be 128 bytes");
+_Static_assert(sizeof(struct linux_mcontext_k) == 2320, "mcontext must be 2320 bytes");
+_Static_assert(sizeof(struct linux_ucontext_k) == 2376, "ucontext must be 2376 bytes");
+_Static_assert(sizeof(struct linux_rt_sigframe_k) == 2520, "rt_sigframe must be 2520 bytes");
+
+#define SI_USER        0
+#define SI_TKILL       (-6)
+#define SI_KERNEL      0x80
+#define CLD_EXITED     1
+#define CLD_KILLED     2
+#define CLD_STOPPED    5
+#define CLD_CONTINUED  6
+
+/* Build + deliver a Linux-ABI signal frame; never returns (dies on failure) */
+static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
+                                uint64_t handler, uint64_t flags, int si_code,
+                                int si_status, uint64_t si_addr,
+                                bool want_siginfo) {
+    struct linux_rt_sigframe_k *frame = (struct linux_rt_sigframe_k *)kmalloc(sizeof(*frame));
+    if (!frame) {
+        proc_exit(128 + SIGSEGV);
+    }
+    memset(frame, 0, sizeof(*frame));
+
+    frame->si.si_signo = sig;
+    frame->si.si_errno = 0;
+    frame->si.si_code  = si_code;
+    if (sig == SIGCHLD) {
+        frame->si._sifields.sigchld.pid    = si_status >> 16; /* sender, when known */
+        frame->si._sifields.sigchld.uid    = 0;
+        frame->si._sifields.sigchld.status = si_status & 0xFFFF;
+        frame->si._sifields.sigchld.utime  = 0;
+        frame->si._sifields.sigchld.stime  = 0;
+    } else if (si_addr != 0) {
+        frame->si._sifields.fault.addr = si_addr;
+    } else {
+        frame->si._sifields.kill.pid = si_status; /* sender pid when known */
+        frame->si._sifields.kill.uid = 0;
+    }
+    (void)want_siginfo;
+
+    frame->uc.uc_flags = 0;
+    frame->uc.uc_link  = 0;
+    frame->uc.uc_stack[0] = p->sig_alt_sp;
+    frame->uc.uc_stack[1] = (uint64_t)(uint32_t)p->sig_alt_flags;
+    frame->uc.uc_stack[2] = p->sig_alt_size;
+
+    struct linux_mcontext_k *mc = &frame->uc.uc_mcontext;
+    mc->fault_addr = si_addr;
+    for (int i = 0; i < 31; i++) {
+        mc->regs[i] = tf->x[i];
+    }
+    mc->sp     = tf->sp_el0;
+    mc->pc     = tf->elr_el1;
+    mc->pstate = tf->spsr_el1 & 0xF0000000UL;
+
+    uint64_t deliver_mask = p->sig_blocked | p->sighand->sig_sa_mask[sig];
+    sig_set_blocked(p, deliver_mask, 2);
+    frame->uc.uc_sigmask[0] = p->sig_blocked;
+    frame->uc.uc_sigmask[1] = 0;
+
+    /* retcode: rt_sigreturn trampoline inside the frame (used when the
+     * installer did not provide SA_RESTORER) */
+    frame->retcode[0] = 0xD2801168UL; /* movz x8, #139 (rt_sigreturn) */
+    frame->retcode[1] = 0xD4000001UL; /* svc #0 */
+
+    uint64_t new_sp = ALIGN_DOWN(tf->sp_el0, 16);
+    if ((p->sighand->sig_act_flags[sig] & SA_ONSTACK) && p->sig_alt_sp != 0 &&
+        !p->sig_on_alt) {
+        new_sp = ALIGN_DOWN(p->sig_alt_sp + p->sig_alt_size, 16);
+        p->sig_on_alt = true;
+    }
+    new_sp -= sizeof(*frame);
+    new_sp = ALIGN_DOWN(new_sp, 16);
+
+    if (vm_ensure_mapped(p, new_sp, true) < 0 ||
+        copy_to_user(p, new_sp, frame, sizeof(*frame)) < 0) {
+        kfree(frame);
+        proc_exit(128 + SIGSEGV);
+    }
+    kfree(frame);
+
+    tf->sp_el0  = new_sp;
+    tf->x[0]    = (uint64_t)sig;
+    tf->x[1]    = new_sp + offsetof(struct linux_rt_sigframe_k, si);
+    tf->x[2]    = new_sp + offsetof(struct linux_rt_sigframe_k, uc);
+    /* Return path: SA_RESTORER stub when provided; otherwise the shared
+     * RO+X sigtramp page (svc #27 = SYS_SIGRETURN).  The in-frame retcode is
+     * written for layout compatibility, but the user stack is not +X. */
+    tf->x[30]   = (flags & SA_RESTORER) ? p->sighand->sig_restorer[sig]
+                                        : USER_SIGTRAMP_VA;
+    tf->elr_el1 = handler;
+}
+
+/* Simplified legacy frame (Malix ABI + fast Linux path): saved trap_frame
+ * followed by the 8-byte mask to restore at sigreturn */
+static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
+                                 uint64_t flags) {
+    uint64_t orig_ret = tf->x[0];
+    uint64_t orig_nr  = tf->x[8];
+    uint64_t handler  = p->sighand->sig_handlers[sig];
+    uint64_t deliver_mask = p->sig_blocked | p->sighand->sig_sa_mask[sig];
+    uint64_t new_sp = ALIGN_DOWN(tf->sp_el0 - sizeof(struct trap_frame), 16);
+    if (p->abi == ABI_LINUX) {
+        new_sp = ALIGN_DOWN(new_sp - 8, 16);
+    }
+    if (vm_ensure_mapped(p, new_sp, true) < 0 ||
+        copy_to_user(p, new_sp, tf, sizeof(struct trap_frame)) < 0) {
+        proc_exit(128 + SIGSEGV);
+    }
+    if (p->abi == ABI_LINUX) {
+        if (copy_to_user(p, new_sp + sizeof(struct trap_frame),
+                         &deliver_mask, sizeof(deliver_mask)) < 0) {
+            proc_exit(128 + SIGSEGV);
+        }
+    }
+
+    tf->sp_el0  = new_sp;
+    tf->x[0]    = (uint64_t)sig;
+    tf->x[1]    = 0;
+    tf->x[2]    = 0;
+    tf->x[30]   = (flags & SA_RESTORER) ? p->sighand->sig_restorer[sig] : USER_SIGTRAMP_VA;
+    tf->elr_el1 = handler;
+
+    /* Handler runs with the signal's own mask additionally blocked */
+    sig_set_blocked(p, deliver_mask, 2);
+
+    /* SA_RESTART: the interrupted syscall returned -EINTR; rewind elr to
+     * re-execute the svc when the handler returns. */
+    if (p->abi == ABI_LINUX && (flags & SA_RESTART) &&
+        orig_ret == (uint64_t)-EINTR && sig_syscall_restartable(orig_nr)) {
+        tf->elr_el1 -= 4;
+    }
+}
+
 void proc_check_signals(struct trap_frame *tf) {
     struct proc *p = proc_current();
     if (!p) {
@@ -801,6 +1515,10 @@ void proc_check_signals(struct trap_frame *tf) {
 
     for (;;) {
         uint64_t daif = spin_lock_irqsave(&proc_lock);
+        if (p->dying) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            proc_exit(128 + SIGKILL);
+        }
         uint64_t pending = sig_actionable_mask(p);
         if (pending == 0) {
             spin_unlock_irqrestore(&proc_lock, daif);
@@ -810,27 +1528,35 @@ void proc_check_signals(struct trap_frame *tf) {
         /* Always deliver SIGKILL first if pending */
         if (pending & (1ULL << SIGKILL)) {
             p->sig_pending &= ~(1ULL << SIGKILL);
+            p->leader->sig_pending_grp &= ~(1ULL << SIGKILL);
             spin_unlock_irqrestore(&proc_lock, daif);
             proc_exit(128 + SIGKILL);
         }
 
         int sig = 0;
+        bool from_group = false;
         for (int s = 1; s < NSIG; s++) {
             uint64_t bit = 1ULL << s;
             if (pending & bit) {
-                p->sig_pending &= ~bit;
+                if (p->sig_pending & bit) {
+                    p->sig_pending &= ~bit;
+                } else {
+                    p->leader->sig_pending_grp &= ~bit;
+                    from_group = true;
+                }
                 sig = s;
                 break;
             }
         }
+        (void)from_group;
         spin_unlock_irqrestore(&proc_lock, daif);
 
         if (sig == 0) {
             return;
         }
 
-        uint64_t handler = p->sig_handlers[sig];
-        uint64_t flags   = p->sig_act_flags[sig];
+        uint64_t handler = p->sighand->sig_handlers[sig];
+        uint64_t flags   = p->sighand->sig_act_flags[sig];
         if (handler == (uint64_t)(uintptr_t)SIG_IGN) {
             continue;
         }
@@ -841,50 +1567,35 @@ void proc_check_signals(struct trap_frame *tf) {
             if (sig == SIGCONT) {
                 continue; /* running already: nothing to resume */
             }
-            if (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU || sig == SIGSTOP) {
+            if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
                 proc_stop_self(sig);
                 continue;
             }
             proc_exit(128 + sig);
         }
 
-        /* Deliver to user signal handler: frame = saved trap_frame followed by
-         * the mask to restore at rt_sigreturn (Linux ABI). */
-        uint64_t orig_ret = tf->x[0];
-        uint64_t orig_nr  = tf->x[8];
-        uint64_t deliver_mask = p->sig_blocked | p->sig_sa_mask[sig];
-        uint64_t new_sp = ALIGN_DOWN(tf->sp_el0 - sizeof(struct trap_frame), 16);
+        /* Deliver to a user handler.  Linux ABI: full rt_sigframe with real
+         * siginfo/ucontext; Malix ABI keeps the compact legacy frame. */
         if (p->abi == ABI_LINUX) {
-            new_sp = ALIGN_DOWN(new_sp - 8, 16);
-        }
-        if (vm_ensure_mapped(p, new_sp, true) < 0 ||
-            copy_to_user(p, new_sp, tf, sizeof(struct trap_frame)) < 0) {
-            proc_exit(128 + SIGSEGV);
-        }
-        if (p->abi == ABI_LINUX) {
-            if (copy_to_user(p, new_sp + sizeof(struct trap_frame),
-                             &deliver_mask, sizeof(deliver_mask)) < 0) {
-                proc_exit(128 + SIGSEGV);
+            uint64_t orig_ret = tf->x[0];
+            uint64_t orig_nr  = tf->x[8];
+            bool want_si = (flags & SA_SIGINFO) != 0;
+            int si_code = SI_KERNEL;
+            int si_status = 0;
+            uint64_t si_addr = 0;
+            if (sig == SIGCHLD) {
+                si_code = CLD_EXITED;
             }
-        }
-
-        tf->sp_el0  = new_sp;
-        tf->x[0]    = (uint64_t)sig;
-        tf->x[1]    = 0;
-        tf->x[2]    = 0;
-        /* SA_RESTORER (always set by glibc) jumps back via the provided
-         * stub; otherwise the shared kernel trampoline page */
-        tf->x[30]   = (flags & SA_RESTORER) ? p->sig_restorer[sig] : USER_SIGTRAMP_VA;
-        tf->elr_el1 = handler;
-
-        /* Handler runs with the signal's own mask additionally blocked */
-        p->sig_blocked = deliver_mask;
-
-        /* SA_RESTART: the interrupted syscall returned -EINTR; rewind elr to
-         * re-execute the svc when the handler returns. */
-        if (p->abi == ABI_LINUX && (flags & SA_RESTART) &&
-            orig_ret == (uint64_t)-EINTR && sig_syscall_restartable(orig_nr)) {
-            tf->elr_el1 -= 4;
+            deliver_linux_frame(p, tf, sig, handler, flags, si_code, si_status,
+                                si_addr, want_si);
+            /* SA_RESTART: the interrupted syscall returned -EINTR; rewind elr
+             * to re-execute the svc when the handler returns. */
+            if ((flags & SA_RESTART) &&
+                orig_ret == (uint64_t)-EINTR && sig_syscall_restartable(orig_nr)) {
+                tf->elr_el1 -= 4;
+            }
+        } else {
+            deliver_simple_frame(p, tf, sig, flags);
         }
         return;
     }
@@ -892,6 +1603,30 @@ void proc_check_signals(struct trap_frame *tf) {
 
 int proc_sigreturn(struct trap_frame *tf) {
     struct proc *p = proc_current();
+
+    if (p->abi == ABI_LINUX) {
+        /* Linux rt_sigframe: restore the full context + mask from the frame
+         * at sp (see deliver_linux_frame for the layout) */
+        struct linux_rt_sigframe_k frame;
+        if (copy_from_user(p, &frame, tf->sp_el0, sizeof(frame)) < 0) {
+            proc_exit(128 + SIGSEGV);
+        }
+        struct trap_frame saved;
+        memset(&saved, 0, sizeof(saved));
+        for (int i = 0; i < 31; i++) {
+            saved.x[i] = frame.uc.uc_mcontext.regs[i];
+        }
+        saved.sp_el0  = frame.uc.uc_mcontext.sp;
+        saved.elr_el1 = frame.uc.uc_mcontext.pc;
+        saved.spsr_el1 = frame.uc.uc_mcontext.pstate;
+        sig_set_blocked(p, frame.uc.uc_sigmask[0], 2);
+        /* Preserve safe EL0t mode bits (clear privileged/DAIF bits) */
+        saved.spsr_el1 &= 0xF0000000UL;
+        *tf = saved;
+        p->sig_on_alt = false;
+        return 0;
+    }
+
     struct trap_frame saved;
     if (copy_from_user(p, &saved, tf->sp_el0, sizeof(saved)) < 0) {
         proc_exit(128 + SIGSEGV);
@@ -928,7 +1663,8 @@ static void notify_orphaned_pgrp_locked(struct proc *p, bool *woke_out) {
         for (int j = 0; j < NPROC; j++) {
             struct proc *par = &procs[j];
             if (par->state == PSTATE_UNUSED || par->state == PSTATE_EMBRYO ||
-                par->pid != q->ppid) {
+                par->state == PSTATE_DEAD || par->leader != par ||
+                par->tgid != q->ppid) {
                 continue;
             }
             if (par->sid == q->sid && par->pgrp != q->pgrp) {
@@ -948,85 +1684,150 @@ static void notify_orphaned_pgrp_locked(struct proc *p, bool *woke_out) {
     }
 }
 
-void proc_exit(int code) {
+/* vfork protocol: the blocked parent resumes when the child execs or dies */
+static void vfork_wake_parent(struct proc *child) {
+    struct proc *parent = child->vfork_parent;
+    child->vfork_parent = NULL;
+    if (parent) {
+        proc_wakeup(parent);
+    }
+}
+
+/* Thread exit: release per-thread state; the last live thread of the group
+ * finalizes it (parent notification, tty hangup, slot state). */
+static void thread_exit_impl(int code) __attribute__((noreturn));
+
+static void thread_exit_impl(int code) {
     struct proc *p = proc_current();
-    if (!p || p->pid == 1) {
+    if (!p) {
+        kpanic("thread_exit: no current");
+    }
+    if (p->tgid == 1 || p->pid == 1) {
         kpanic("init process exited (code=%d)", code);
     }
 
-    /* Release open files, address space and exec inode before proc_lock */
-    for (int fd = 0; fd < NOFILE; fd++) {
-        if (p->ofile[fd]) {
-            fs_close(p->ofile[fd]);
-            p->ofile[fd] = NULL;
-        }
+    /* clear_child_tid: clear the child tid word and futex-wake one waiter
+     * while our mm is still alive */
+    if (p->clear_child_tid) {
+        uint32_t zero = 0;
+        copy_to_user(p, p->clear_child_tid, &zero, sizeof(zero));
+        futex_wake_addr(p, p->clear_child_tid, 1, FUTEX_BITSET_MATCH_ANY);
     }
-    if (p->cwd) {
-        fs_inode_put(p->cwd);
-        p->cwd = NULL;
-    }
-    vm_destroy_mm(p);
-    if (p->exec_inode) {
-        struct pc_key key = { p->exec_inode->mount, p->exec_inode->ino };
-        fs_inode_put(p->exec_inode);
-        p->exec_inode = NULL;
-        pagecache_evict_clean(key);
-    }
+    vfork_wake_parent(p);
 
+    /* Drop this thread's references to the shared sub-objects */
+    mm_drop(p->mm);
+    p->mm = NULL;
+    fdtab_release(p->fdtab);
+    p->fdtab = NULL;
+    sighand_release(p->sighand);
+    p->sighand = NULL;
+    fsx_release(p->fsx);
+    p->fsx = NULL;
+
+    bool woke = false;
     spin_lock(&proc_lock);
 
-    /* Reparent any children to PID 1 (init) */
-    struct proc *initp = NULL;
-    for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
-            procs[i].pid == 1) {
-            initp = &procs[i];
-            break;
+    struct proc *leader = p->leader;
+    /* Unlink from the group list */
+    struct proc **pp = &leader->gnext;
+    bool was_leader = (leader == p);
+    if (!was_leader) {
+        while (*pp && *pp != p) {
+            pp = &(*pp)->gnext;
+        }
+        if (*pp) {
+            *pp = p->gnext;
         }
     }
-    bool notify_init = false;
-    for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
-            procs[i].ppid == p->pid) {
-            procs[i].ppid = 1;
-            if (procs[i].state == PSTATE_ZOMBIE) {
-                notify_init = true;
-            }
-        }
-    }
-    bool woke = false;
-    if (notify_init && initp) {
-        woke |= proc_wakeup_locked(initp);
-    }
+    leader->nthreads--;
 
-    if (console_tty.fg_pgrp == p->pid) {
+    /* Console foreground group bookkeeping */
+    if (console_tty.fg_pgrp == p->tgid && leader->nthreads == 0) {
         console_tty.fg_pgrp = 0;
     }
 
-    /* Orphaned process group rule: resume + hang up stopped group members */
-    notify_orphaned_pgrp_locked(p, &woke);
+    if (leader->nthreads > 0) {
+        /* Other threads still alive: linger as the group anchor */
+        p->state = PSTATE_DEAD;
+        dead_count++;
+    } else {
+        /* Last thread out: finalize the group */
+        if (!leader->group_exiting) {
+            leader->exit_code = code;
+        }
+        /* Drop group-level resources: any remaining refs belong to the leader
+         * slot bookkeeping only (thread refs already released above) */
 
-    /* SA_NOCLDWAIT / SIGCHLD-ignored: children auto-reap (no zombie, no
-     * SIGCHLD) — Linux releases the slot here instead of at waitpid */
-    bool auto_reap = false;
-    for (int i = 0; i < NPROC; i++) {
-        if (procs[i].state != PSTATE_UNUSED && procs[i].state != PSTATE_EMBRYO &&
-            procs[i].pid == p->ppid) {
-            auto_reap = procs[i].sig_handlers[SIGCHLD] == (uint64_t)(uintptr_t)SIG_IGN ||
-                        (procs[i].sig_act_flags[SIGCHLD] & SA_NOCLDWAIT) != 0;
-            if (!auto_reap &&
-                procs[i].sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL) {
-                procs[i].sig_pending |= (1ULL << SIGCHLD);
+        /* Reparent any children to PID 1 (init) */
+        struct proc *initp = NULL;
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *q = &procs[i];
+            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+                q->state != PSTATE_DEAD && q->leader == q && q->tgid == 1) {
+                initp = q;
+                break;
             }
-            if (!auto_reap) {
-                woke |= proc_wakeup_locked(&procs[i]);
+        }
+        bool notify_init = false;
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *q = &procs[i];
+            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+                q->state != PSTATE_DEAD && q->leader == q && q->ppid == p->tgid) {
+                q->ppid = 1;
+                if (q->state == PSTATE_ZOMBIE) {
+                    notify_init = true;
+                }
             }
-            break;
+        }
+        if (notify_init && initp) {
+            /* Wake any waiting thread of the init group */
+            for (struct proc *t = initp; t; t = t->gnext) {
+                woke |= proc_wakeup_locked(t);
+            }
+        }
+
+        /* Orphaned process group rule: resume + hang up stopped group members */
+        notify_orphaned_pgrp_locked(leader, &woke);
+
+        /* SA_NOCLDWAIT / SIGCHLD-ignored: children auto-reap (no zombie, no
+         * SIGCHLD) — Linux releases the slot here instead of at waitpid */
+        bool auto_reap = false;
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *q = &procs[i];
+            if (q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
+                q->state != PSTATE_DEAD && q->leader == q && q->tgid == p->ppid) {
+                auto_reap = q->sighand->sig_handlers[SIGCHLD] == (uint64_t)(uintptr_t)SIG_IGN ||
+                            (q->sighand->sig_act_flags[SIGCHLD] & SA_NOCLDWAIT) != 0;
+                if (!auto_reap &&
+                    q->sighand->sig_handlers[SIGCHLD] != (uint64_t)(uintptr_t)SIG_DFL) {
+                    q->sig_pending_grp |= (1ULL << SIGCHLD);
+                }
+                if (!auto_reap) {
+                    /* Wake any waiting thread of the parent group */
+                    for (struct proc *t = q; t; t = t->gnext) {
+                        woke |= proc_wakeup_locked(t);
+                    }
+                }
+                break;
+            }
+        }
+
+        leader->exit_code = leader->group_exiting ? leader->exit_code : code;
+        leader->state = auto_reap ? PSTATE_UNUSED : PSTATE_ZOMBIE;
+        /* The leader slot is done with its shared pointers */
+        leader->mm = NULL;
+        leader->fdtab = NULL;
+        leader->sighand = NULL;
+        leader->fsx = NULL;
+        if (was_leader) {
+            /* The exiting thread IS the leader slot: it becomes the zombie */
+            p->state = leader->state;
+        } else {
+            p->state = PSTATE_DEAD;
+            dead_count++;
         }
     }
-
-    p->exit_code = code;
-    p->state = auto_reap ? PSTATE_UNUSED : PSTATE_ZOMBIE;
 
     if (woke) {
         smp_wakeup_others();
@@ -1038,6 +1839,97 @@ void proc_exit(int code) {
     kpanic("proc_exit: zombie resumed");
 }
 
+/* exit(2) syscall: terminate just the calling thread */
+void proc_thread_exit(int code) {
+    thread_exit_impl(code);
+}
+
+/* exit_group(2) + all kernel-internal fatal paths: kill the whole group */
+void proc_exit(int code) {
+    struct proc *p = proc_current();
+    if (!p) {
+        kpanic("proc_exit: no current");
+    }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct proc *leader = p->leader;
+    if (!leader->group_exiting) {
+        leader->group_exiting = true;
+        leader->exit_code = code;
+    }
+    /* Mark every other live thread for death; they die at their next
+     * trap-return signal check */
+    for (struct proc *t = leader; t; t = t->gnext) {
+        if (t == p) {
+            continue;
+        }
+        if (t->state == PSTATE_ZOMBIE || t->state == PSTATE_DEAD ||
+            t->state == PSTATE_UNUSED) {
+            continue;
+        }
+        t->dying = true;
+        t->sig_pending |= (1ULL << SIGKILL);
+        if (t->state == PSTATE_SLEEPING || t->state == PSTATE_STOPPED) {
+            t->sleep_chan = NULL;
+            t->wake_tick = 0;
+            t->state = PSTATE_RUNNABLE;
+            woke = true;
+        }
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+    thread_exit_impl(code);
+}
+
+/* execve from a sub-thread: kill the other threads; this thread becomes the
+ * group leader (its tid adopts the tgid). */
+void proc_exec_becomes_leader(void) {
+    struct proc *p = proc_current();
+    if (!p) {
+        return; /* exec before any thread exists (kernel init spawn) */
+    }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct proc *leader = p->leader;
+    if (leader != p) {
+        /* Unlink p from the old group; the remaining threads (including the
+         * old leader) are marked exec_orphan: they keep draining off the OLD
+         * leader anchor and die silently.  p becomes a fresh single-thread
+         * group leader adopting the tgid. */
+        struct proc **pp = &leader->gnext;
+        while (*pp && *pp != p) {
+            pp = &(*pp)->gnext;
+        }
+        if (*pp) {
+            *pp = p->gnext;
+        }
+        leader->nthreads--;
+        for (struct proc *t = leader; t; t = t->gnext) {
+            t->exec_orphan = true;
+            t->dying = true;
+            t->sig_pending |= (1ULL << SIGKILL);
+            if (t->state == PSTATE_SLEEPING || t->state == PSTATE_STOPPED) {
+                t->sleep_chan = NULL;
+                t->wake_tick = 0;
+                t->state = PSTATE_RUNNABLE;
+                woke = true;
+            }
+        }
+        p->leader = p;
+        p->pid = p->tgid;
+        p->nthreads = 1;
+        p->gnext = NULL;
+        p->sig_pending_grp = 0;
+        p->group_exiting = false;
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+}
+
 pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
     struct proc *cur = proc_current();
     spin_lock(&proc_lock);
@@ -1046,40 +1938,36 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
         for (int i = 0; i < NPROC; i++) {
             struct proc *c = &procs[i];
             if (c->state == PSTATE_UNUSED || c->state == PSTATE_EMBRYO ||
-                c->ppid != cur->pid) {
+                c->state == PSTATE_DEAD || c->leader != c ||
+                c->ppid != cur->tgid) {
                 continue;
             }
-            if (pid > 0 && c->pid != pid) {
+            if (pid > 0 && c->tgid != pid) {
                 continue;
             }
             if (pid < -1 && c->pgrp != -pid) {
                 continue;
             }
-            if (pid == -1 || pid == 0) {
-                /* any child (0: any in our group is subsumed by -1 here) */
+            if (pid == 0 && c->pgrp != cur->pgrp) {
+                continue;
             }
             has_child = true;
             if (c->state == PSTATE_ZOMBIE) {
-                pid_t cpid = c->pid;
+                pid_t cpid = c->tgid;
                 int code = c->exit_code;
-                uint64_t *pt = c->pagetable;
-                struct inode *exec_in = c->exec_inode;
-                memset(c, 0, sizeof(*c));
                 spin_unlock(&proc_lock);
-
-                mmu_destroy_user_pt(pt);
-                if (exec_in) {
-                    struct pc_key key = { exec_in->mount, exec_in->ino };
-                    fs_inode_put(exec_in);
-                    pagecache_evict_clean(key);
-                }
+                /* The exiting thread already dropped all shared resources */
                 if (status_out) {
                     *status_out = code;
                 }
+                uint64_t daif = spin_lock_irqsave(&proc_lock);
+                memset(c, 0, sizeof(*c));
+                spin_unlock_irqrestore(&proc_lock, daif);
                 return cpid;
             }
-            if (c->state == PSTATE_STOPPED && (options & WUNTRACED) && !c->stop_reported) {
-                pid_t cpid = c->pid;
+            if (c->state == PSTATE_STOPPED && group_all_stopped_locked(c) &&
+                (options & WUNTRACED) && !c->stop_reported) {
+                pid_t cpid = c->tgid;
                 int st = (0x7F << 8) | c->stop_sig;
                 c->stop_reported = true;
                 spin_unlock(&proc_lock);
@@ -1089,7 +1977,7 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
                 return cpid;
             }
             if (c->state != PSTATE_STOPPED && c->continued && (options & WCONTINUED)) {
-                pid_t cpid = c->pid;
+                pid_t cpid = c->tgid;
                 c->continued = false;
                 spin_unlock(&proc_lock);
                 if (status_out) {
@@ -1118,17 +2006,19 @@ int proc_list(struct malix_procinfo *out, int max_count) {
     int count = 0;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC && count < max_count; i++) {
-        if (procs[i].state == PSTATE_UNUSED || procs[i].state == PSTATE_EMBRYO) {
-            continue;
+        struct proc *p = &procs[i];
+        if (p->state == PSTATE_UNUSED || p->state == PSTATE_EMBRYO ||
+            p->state == PSTATE_DEAD || p->leader != p) {
+            continue; /* thread-group leaders only */
         }
-        out[count].pid    = procs[i].pid;
-        out[count].ppid   = procs[i].ppid;
-        out[count].pgrp   = procs[i].pgrp;
-        out[count].sid    = procs[i].sid;
-        out[count].state  = procs[i].state;
-        out[count].cpu_id = procs[i].cpu_id;
-        out[count].ticks  = procs[i].ticks;
-        strncpy(out[count].name, procs[i].name, PROC_NAME_MAX - 1);
+        out[count].pid    = p->tgid;
+        out[count].ppid   = p->ppid;
+        out[count].pgrp   = p->pgrp;
+        out[count].sid    = p->sid;
+        out[count].state  = p->state;
+        out[count].cpu_id = p->cpu_id;
+        out[count].ticks  = p->ticks;
+        strncpy(out[count].name, p->name, PROC_NAME_MAX - 1);
         out[count].name[PROC_NAME_MAX - 1] = '\0';
         count++;
     }
