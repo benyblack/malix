@@ -141,15 +141,42 @@ def create_ext2_disk(disk_path: str) -> None:
     )
     disk_dir = os.path.dirname(os.path.abspath(disk_path))
     disk_name = os.path.basename(disk_path)
+    # Stage unmodified Debian bash/dash + glibc onto the disk so the native
+    # Apple Silicon run also exercises dynamically linked ELF (PT_INTERP).
+    stage = os.path.join(disk_dir, "malix_dyn_stage")
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(os.path.join(stage, "bin"))
+    os.makedirs(os.path.join(stage, "lib/aarch64-linux-gnu"))
+    docker_stage = subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "-v", f"{stage}:/stage",
+            DOCKER_IMAGE,
+            "sh", "-c",
+            "cp /bin/bash /bin/dash /bin/busybox /stage/bin/ && "
+            "cp /lib/aarch64-linux-gnu/libc.so.6 /lib/aarch64-linux-gnu/libm.so.6 "
+            "/stage/lib/aarch64-linux-gnu/ && "
+            "cp /lib/aarch64-linux-gnu/libtinfo.so.6.5 /stage/lib/aarch64-linux-gnu/libtinfo.so.6 && "
+            "printf '#!/disk/bin/bash\\necho script-shebang-ok\\n' > /stage/t1.sh && "
+            "chmod 755 /stage/t1.sh",
+        ],
+        capture_output=True, text=True,
+    )
+    assert docker_stage.returncode == 0, docker_stage.stderr
     if shutil.which("mke2fs"):
-        subprocess.run(["mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q", disk_path], check=True)
+        subprocess.run(
+            ["mke2fs", "-t", "ext2", "-b", "4096", "-d", stage, "-F", "-q", disk_path],
+            check=True,
+        )
     else:
         subprocess.run(
             [
                 "docker", "run", "--rm",
                 "-v", f"{disk_dir}:/work",
+                "-v", f"{stage}:/stage",
                 DOCKER_IMAGE,
-                "mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q", f"/work/{disk_name}",
+                "mke2fs", "-t", "ext2", "-b", "4096", "-d", "/stage",
+                "-F", "-q", f"/work/{disk_name}",
             ],
             check=True,
         )
@@ -258,6 +285,21 @@ def main() -> int:
             assert big_size > 65536, f"Expected /disk/big.bin > 64 KiB, got {big_size}"
 
             sess1.run_cmd("/disk/sh_copy", [])
+
+            # 1b. unmodified Debian bash + dash (dynamic, PT_INTERP -> ld.so)
+            sess1.run_cmd(
+                "/disk/bin/bash -c 'echo \"vmfull-bash-$BASH_VERSION\"; echo $((3*7))'",
+                ["vmfull-bash-5.", "21"],
+                timeout=40.0,
+            )
+            print("[pass] Boot 1: unmodified Debian bash (glibc 2.41) via PT_INTERP")
+            sess1.run_cmd(
+                "/disk/bin/dash -c 'echo dash-on-applevz'",
+                ["dash-on-applevz"],
+                timeout=40.0,
+            )
+            sess1.run_cmd("/disk/t1.sh", ["script-shebang-ok"], timeout=40.0)
+            print("[pass] Boot 1: dash + kernel shebang re-exec")
             sess1.run_cmd("echo exec_on_applevz_ext2_ok", ["exec_on_applevz_ext2_ok"])
             sess1.run_cmd("exit", [])
             print(f"[pass] Boot 1: ext2 R/W, /disk/big.bin ({big_size} B indirect blocks), ELF exec (/disk/sh_copy {sh_size} B)")
