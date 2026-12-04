@@ -1,6 +1,6 @@
 # Malix
 
-A Unix/Linux-like operating system kernel and self-hosting userland written from scratch in **C** and **AArch64 assembly**, running on **QEMU `virt`** (GICv2 & GICv3, up to 4 cores), **Raspberry Pi 4B** (QEMU `raspi4b`, 4 Cortex-A72 cores, booting from an SD card image), and **natively on Apple Silicon macOS** via Apple's `Virtualization.framework`. It runs unmodified Debian 13 binaries (`busybox`, `bash`, `dash`, `python3`) and carries a C compiler that rebuilds the whole userland, itself included.
+A Unix/Linux-like operating system kernel and self-hosting userland written from scratch in **C** and **AArch64 assembly**, running on **QEMU `virt`** (GICv2 & GICv3, up to 4 cores), **Raspberry Pi 4B** (QEMU `raspi4b`, 4 Cortex-A72 cores, booting from an SD card image), and **natively on Apple Silicon macOS** via Apple's `Virtualization.framework`. It runs unmodified Debian 13 binaries (`busybox`, `bash`, `dash`, `python3`) and carries a C compiler that rebuilds the whole userland, itself included. On top of that sits a small windowing desktop with a terminal, a file manager and a system monitor.
 
 ## Capabilities
 
@@ -9,14 +9,16 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - **Physical page refcounting & Copy-on-Write `fork()`**: `page_ref[]` reference counting, contiguous physical allocation (`palloc_contiguous`), `PTE_COW` write-fault splitting, and slab + page-backed `kmalloc` / `kfree` with boot selftest.
 - **Demand-paged memory & page cache**: `brk`, `mmap`/`munmap`/`madvise`/`msync`/`mlock`, and a user-space `malloc`/`free` allocator in `ulibc`. Anonymous memory is committed on first touch. File reads, writes and mappings share one page cache per file: `MAP_PRIVATE` mappings are copy-on-write views of it, `MAP_SHARED` writes go back to the file, dirty pages are written back every ~2 s and on `close`/`msync`, and clean pages that nothing maps are dropped again (`kernel/vm.c`, `kernel/pagecache.c`).
 - **POSIX job control**: sessions and process groups (`setsid`, `setpgid`, `getpgid`, `getpgrp`, `killpg`), a terminal's foreground process group (`tcsetpgrp`/`tcgetpgrp`), `SIGTSTP`/`SIGCONT`/`SIGTTIN`/`SIGTTOU` raised by the console's line discipline, `waitpid` with `WUNTRACED`/`WCONTINUED`/`WNOHANG`, and `/bin/sh` builtins `jobs`, `fg`, `bg` and `kill %n`. Plus `kill`, `sigaction`, and `sigreturn` through a shared read-only trampoline page (`0x7FFF0000`).
-- **Dynamic VFS & pseudo-filesystems**: mount table (`vfs_register_mount`), a block-device layer with MBR partitions, device registry (`/dev/console`, `/dev/null`, `/dev/zero`, `/dev/fb0`, `/dev/input`, `/dev/ptmx`, `/dev/pts/N`), USTAR initrd ramfs, and `/proc` (`/proc/version`, `/proc/uptime`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/<pid>/status`, `/proc/<pid>/cmdline`).
+- **Dynamic VFS & pseudo-filesystems**: mount table (`vfs_register_mount`), a block-device layer with MBR partitions, device registry (`/dev/console`, `/dev/null`, `/dev/zero`, `/dev/fb0`, `/dev/input`, `/dev/ptmx`, `/dev/pts/N`), USTAR initrd ramfs, and `/proc` (`/proc/version`, `/proc/uptime`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/cmdline`, `/proc/<pid>/status`, `/proc/<pid>/cmdline`).
+- **Readiness and unix sockets for Malix programs**: `poll()` over files, pipes, pseudo-terminals, `/dev/input` and sockets, with device drivers reporting real readiness; named AF_UNIX stream sockets (`bind_path`, `connect_path`, `listen`, `accept`, blocking sends, EOF when the peer closes); `fcntl` for descriptor flags, `O_NONBLOCK` and `F_DUPFD`; the terminal ioctls on `/dev/ptmx` and the console.
 - **Interactive userland**: `/bin/init`, `/bin/sh` (pipelines `|`, redirections `<`/`>`/`>>`, `&&`/`;`, background jobs `&` under job control, builtins), `vi` modal text editor, `kill`, `sleep`, `cmp`, plus coreutils (`ls`, `cat`, `echo`, `mkdir`, `rm`, `touch`, `ps`, `uname`, `free`, `uptime`, `poweroff`, `reboot`).
 
 ### Tier 2 — VirtIO Hardware & Multi-Core SMP
 - **4-core SMP (`-smp 4`)**: PSCI `CPU_ON` (`hvc` or `smc`) and spin-table secondary bring-up, per-CPU state in `TPIDR_EL1`, AArch64 `ldaxr`/`stlxr` spinlocks, SGI cross-CPU wakeups, and per-CPU preemptive round-robin scheduling (`ps` shows `CPU`, `/proc/cpuinfo` lists all online cores).
 - **Persistent `ext2` storage**: one VirtIO layer over two transports, VirtIO-MMIO (QEMU `virt`) and VirtIO-PCI Modern (Apple Silicon); `virtio-blk` behind a block-device layer that also carries SD card partitions; and a page-cached `ext2` mounted at `/disk` (directories, files, direct + single/double-indirect blocks, reads and writes, verified clean by `e2fsck -fn` across reboots). On the Raspberry Pi 4B the same filesystem runs on an SD card partition.
 - **Networking & BSD sockets**: `virtio-net` driver, Ethernet/ARP/IPv4/ICMP/UDP/TCP stack, BSD socket syscalls (`socket`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom`), and userland `ping`, `wget`, and `httpd`.
-- **Framebuffer GUI & input**: `virtio-gpu` (640x480x32 BGRA `/dev/fb0` + `ioctl` flush), `virtio-input` (`/dev/input` keyboard events), and `/bin/gfx` interactive 3D raycaster desktop.
+- **Framebuffer and input**: `virtio-gpu` at the host's resolution (up to 1280x800; `/dev/fb0` with whole-frame and rectangle blits), every `virtio-input` device (keyboard and tablet) merging into one `/dev/input` evdev stream, a poll-driven `xHCI` host driver with HID keyboards and pointers on the same stream, and `/bin/gfx` interactive 3D raycaster.
+- **Windowing desktop**: one process as window manager and display server, apps as clients over a named unix socket, a bitmap font, a panel, a mouse cursor: its own section below.
 - **SD card stack on the Raspberry Pi 4B**: SDHCI host driver, SD card protocol, MBR, read-only FAT `/boot` and ext2 `/disk`: its own section below.
 
 ### Tier 3 — Linux AArch64 ABI, Debian's binaries & a self-hosting compiler
@@ -29,7 +31,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - **Standard ARM64 Linux `Image` + FDT/DTB**: 64-byte `ARM\x64` boot header (`build/malix.img`), EL2-to-EL1 drop, position-independent self-relocation with DTB overlap protection, and live Flattened Device Tree parsing (`kernel/fdt.c`, `kernel/board.c`).
 - **Pluggable GICv2 & GICv3**: runtime-selected GICv2 (QEMU `virt`, Raspberry Pi 4B GIC-400) and GICv3 system-register + per-CPU redistributor backend (Apple Silicon `Virtualization.framework` and QEMU `virt,gic-version=3`).
 - **Raspberry Pi 4B (`BOARD=raspi4b`)**: boots in `qemu-system-aarch64 -M raspi4b` with 4 Cortex-A72 cores brought online via spin-table, PL011 UART0 (`0xFE201000`, IRQ 153), GIC-400 (`0xFF841000`/`0xFF842000`), live BCM2711 DTB support, and an SD card stack (next section).
-- **Native Apple Silicon macOS VM (`BOARD=applevz` + `tools/malix-vm`)**: Swift `Virtualization.framework` launcher (`build/malix-vm`) booting Malix natively on Apple Silicon hardware virtualization: split 2 MiB L2 early page tables, GICv3, PCIe ECAM with VirtIO-PCI Modern devices (console, block, network, entropy, GPU), USB keyboard and pointer, multi-core SMP via PSCI `hvc`, and clean PSCI poweroff. `make vm-gui` puts the framebuffer in a native macOS window.
+- **Native Apple Silicon macOS VM (`BOARD=applevz` + `tools/malix-vm`)**: Swift `Virtualization.framework` launcher (`build/malix-vm`) booting Malix natively on Apple Silicon hardware virtualization: split 2 MiB L2 early page tables, GICv3, PCIe ECAM with VirtIO-PCI Modern devices (console, block, network, entropy, GPU), multi-core SMP via PSCI `hvc`, and clean PSCI poweroff. `make vm-gui` opens a native macOS window and boots into the desktop.
 
 ### Honest limits
 - The Linux ABI layer implements the syscalls the Debian binaries above call, not the whole Linux surface; a program that steps outside it fails at that call.
@@ -37,6 +39,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - `ext2` is the only writable filesystem; the FAT boot partition on the Raspberry Pi is read-only.
 - The self-hosting loop closes for the compiler, not for the C library: `ulibc` is still built by gcc on the host (details in the Self-hosting section).
 - On the Raspberry Pi 4B only the QEMU path is tested; nothing has been verified against physical hardware.
+- The desktop is small by design (no window resize or minimise, text and solid rectangles only, no wall clock), and its keyboard and mouse do not work in the native macOS window yet: see the desktop section.
 
 ## Raspberry Pi 4B SD card boot (`make sdcard`, `make test-sdcard`)
 
@@ -63,6 +66,46 @@ python3 scripts/make_sdcard.py sdcard.img build-raspi4b/malix.img --firmware-dir
 The `dtoverlay=disable-bt` line matters on real hardware: the Pi 4 wires the PL011 UART to the Bluetooth chip by default, and the overlay routes it back to GPIO14/15 on the 40-pin header, where Malix's PL011 driver (`0xFE201000`) expects the serial console; `enable_uart=1` enables it.
 
 **Honest status**: the QEMU path (`-M raspi4b -sd`, card on the EMMC SDHCI at `0xFE300000`, SDSC and SDHC, FAT32/16/12) is covered by `make test-sdcard`. The EMMC2 path (`0xFE340000`, GIC SPI 62) that real Pi 4 hardware uses is implemented from the SD Host Controller and SD card specifications and the BCM2711 device tree bindings, and is probed at runtime, but is **untested on real hardware**: nothing here has been verified against a physical Pi 4 or a physical card's timing.
+
+## Desktop (`make vm-gui`, `make test-desktop`)
+
+Malix has a small windowing desktop, written from scratch in the same C subset as the rest of the userland, so `mcc` rebuilds it with everything else. One process, `/bin/desktop`, owns the framebuffer and the input device: it is the window manager and the display server at once. The apps are separate processes that talk to it over a named unix socket.
+
+![The Malix desktop: a terminal on the left, the Files and Monitor windows on the right, the panel with its Menu button, one task button per window and the uptime clock](docs/desktop.png)
+
+```bash
+make vm-gui          # native macOS window on Apple Silicon: boots straight into the desktop
+```
+
+Under QEMU, with QEMU installed on the host, the same machine opens in a QEMU window that takes the host's keyboard and mouse:
+
+```bash
+qemu-system-aarch64 -M virt,gic-version=2 -cpu cortex-a53 -m 256M -smp 1 -nic none \
+  -device virtio-gpu-device,xres=1024,yres=768 \
+  -device virtio-keyboard-device -device virtio-tablet-device \
+  -kernel build/malix.elf -append 'desktop'
+```
+
+There is no display inside Docker, so `make test-desktop` runs the headless form instead (`-display none -serial stdio`) and drives the mouse and keyboard through QEMU's monitor. `desktop` on the kernel command line makes `init` start the session with a terminal and leaves the serial console usable next to it; without the token, run `desktop gterm` from the shell. For USB input instead of virtio-input, replace the two input devices with `-device qemu-xhci -device usb-kbd -device usb-tablet`.
+
+**What you get**
+
+- A 1024x768 desktop: wallpaper, a top panel with a Menu button (Terminal, Files, Monitor, Exit), one task button per window and an uptime clock, windows with a title bar and a close button, and a mouse cursor.
+- Mouse: click to focus and raise, drag a title bar to move a window, click the close box to close it, click outside the menu to dismiss it, the wheel goes to the window under the pointer. Keyboard: US layout with Shift, Caps and Ctrl, Ctrl+letter as a control character, software auto-repeat; Menu → Exit or Ctrl-Alt-Backspace leaves the desktop.
+- **Terminal** (`gterm`): an 80x25 terminal running `/bin/sh` on a pseudo-terminal, with a scrollback (Shift-PgUp/PgDn), colours, scroll regions and the alternate screen, enough for `vi`, `sh` and Debian's programs.
+- **Files** (`gfile`): a directory listing to navigate with the keyboard or the mouse, and a text preview pane.
+- **Monitor** (`gmon`): memory use and the process list, refreshed every second.
+- The serial console keeps working next to it: apps can be started from any shell (`gfile`, `gmon`, `gterm`), and `desktop -v` logs every routed event there, which is what the tests read.
+
+**How it works**
+
+- `/bin/desktop` keeps a screen-sized canvas and one backing store per window. Clients only send drawing requests (`FILL`, `TEXT`); the server composites dirty rectangles and uploads them with two framebuffer ioctls, `FBIO_BLIT` and `FBIO_FLUSH_RECT` (`<malix/fb.h>`). Text is an 8x16 bitmap font (Unscii 16, public domain).
+- The protocol (`user/lib/gui.h`, `user/lib/gui.c`): 32-byte requests and 16-byte events over an AF_UNIX stream socket bound to the name `/tmp/.malix-gui`; events are key presses, characters, pointer moves, buttons, wheel, focus and close. The server never waits on a client: its sockets are non-blocking (`fcntl`), undelivered events wait in a per-client queue, and a client that stops reading them is dropped.
+- The kernel pieces it needed are the readiness and socket bullet in Tier 1, every virtio-input device feeding one `/dev/input`, rectangle blits at the host's resolution, `/proc/cmdline`, and the USB driver (`kernel/drivers/xhci.c`, `kernel/drivers/usbhid.c`): xHCI without interrupts, its event ring serviced from the timer tick and from `/dev/input` reads and `poll` scans; boot-protocol keyboards and a HID report-descriptor parser for absolute and relative pointers.
+
+`make test-desktop` drives it under QEMU in both input configurations (virtio keyboard and tablet, then `qemu-xhci` with USB keyboard and tablet) and checks pixels, the event log and page leaks; `make test-apps` does the same for the two apps; `make test-usb` covers the USB driver on its own.
+
+**Honest limits**: no window resize or minimise; a client cannot blit pixels, only fill rectangles and draw text in the one font; the panel shows uptime, not the time of day (the kernel has no RTC driver); US keyboard layout only. In the native macOS window the desktop starts and draws, but **the keyboard and mouse do not work there yet**: Apple's `Virtualization.framework` attaches them as USB devices behind its own xHCI controller, and on the current macOS that controller stops the virtual machine as soon as the driver addresses a device, so the driver detects it and leaves it alone. The serial console is the interactive path there; a `usbforce` token on the kernel command line makes the driver try anyway.
 
 ## Supported Boards
 
@@ -98,12 +141,12 @@ mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
 
 ### What the tests prove
 
-- **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 100 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
+- **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 101 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
 - **`make test-bootstrap`** (`scripts/test_bootstrap.py`) boots Malix and checks the story on the target:
   1. `/bin/mcc` compiles a program to an object and an executable.
   2. `/bin/mcc` compiles `/src/mcc.c` into `mcc2`; `mcc2` compiles it into `mcc3`; `cmp` on Malix finds the two identical.
   3. `mcc2`'s object and executable for `cat.c` are identical to `/bin/mcc`'s.
-  4. `/bin/mcc` compiles the 25 other userland programs. The 14 with comparable output (`echo`, `uname`, `ls`, `cat`, `sh` reading a script, `t1test`, the file utilities, `free`, `ps`, ...) run next to their gcc-built `/bin` counterparts and must print the same stdout and exit with the same status.
+  4. `/bin/mcc` compiles the 31 other userland programs. The 18 with comparable output (`echo`, `uname`, `ls`, `cat`, `sh` reading a script, `t1test`, the file utilities, `free`, `ps`, and the desktop programs, which stop at their first step because there is no display) run next to their gcc-built `/bin` counterparts and must print the same stdout and exit with the same status.
   5. The workload leaks no pages and the machine powers off cleanly.
   6. On the host, the images read back from the disk are byte for byte what `mcc-host` builds from the same sources, and `readelf` confirms the executable layout.
 
@@ -125,7 +168,7 @@ make raspi4b        # -> build-raspi4b/malix.img (Raspberry Pi 4B)
 make sdcard         # -> build/sdcard.img: boot card for a Raspberry Pi 4B (MBR, FAT32 /boot, ext2 /disk)
 make vm-build       # -> build-applevz/malix.img + build/malix-vm (macOS on Apple Silicon)
 make vm-run         # Boot Malix natively on Apple Silicon via Virtualization.framework
-make vm-gui         # Same, in a native macOS window showing the framebuffer
+make vm-gui         # Same, in a native macOS window: boots into the desktop
 make mcc-host       # -> build/mcc-host: the C compiler as a native Linux binary
 
 # Automated test suites
@@ -134,16 +177,20 @@ make test-vmjob     # Tier 1 demand paging (anonymous and file mappings, page ca
 make test-smp       # Tier 2 4-core SMP (-smp 4) parallel burn & stress test
 make test-ext2      # Tier 2 virtio-blk + ext2 persistence + e2fsck -fn
 make test-net       # Tier 2 virtio-net: ICMP ping, outbound wget, inbound httpd
-make test-gpu       # Tier 2 virtio-gpu 640x480 raycaster + virtio-input keyboard
+make test-gpu       # Tier 2 virtio-gpu (pinned 640x480): raycaster, rectangle blits, keyboard + tablet
+make test-usb       # Tier 2 xHCI + USB HID keyboard and tablet on /dev/input
+make test-poll-sock # Tier 2 poll(), named unix sockets, fcntl, tty ioctls, /proc/cmdline
+make test-desktop   # Desktop: windows, focus, drag, typing, close box, menu, cursor (virtio and USB input)
 make test-busybox   # Tier 3 unmodified Debian busybox-static
 make test-dyn       # Tier 3 unmodified Debian bash and dash, dynamically linked
 make test-python    # Tier 3 unmodified Debian python3: threads, sockets, subprocess, ptys (1 and 4 vCPUs)
 make test-mcc       # Tier 3 /bin/mcc compiling programs inside Malix
 make test-bootstrap # Tier 3 self-hosting on Malix: mcc -> mcc2 -> mcc3 byte-identical, the userland rebuilt
-make test-mcc-native # Tier 3 the 100 programs of tests/mcc compiled by mcc and by gcc behave the same (native)
+make test-mcc-native # Tier 3 the 101 programs of tests/mcc compiled by mcc and by gcc behave the same (native)
 make test-fdt       # Tier 4 FDT/DTB parser (virt, raspi4b, applevz)
 make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)
+make test-apps      # Desktop apps: Files and Monitor under real input, exit paths, page leaks
 make test-sdcard    # Tier 4 Raspberry Pi 4B SD card boot: SDHCI/SD card driver, MBR, FAT /boot, ext2 /disk
 make test-vm        # Tier 4 native Apple Silicon VM (2 & 4 vCPUs)
 make test-vm-full   # Tier 4 native Apple Silicon VM with disk, network and GPU, persistence across reboot
