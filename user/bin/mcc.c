@@ -4360,6 +4360,7 @@ static void declaration(Token **rest, Token *t,
                 if (!is_extern) {
                     /* completes an earlier extern declaration of the same object */
                     existing->is_extern_proto = false;
+                    existing->is_definition = true;
                 }
                 if (has_init) {
                     gvar_apply_init(existing, &t, false);
@@ -4416,7 +4417,10 @@ static void declaration(Token **rest, Token *t,
             } else if (!existing) {
                 Obj *var = create_gvar(name->str, ty);
                 var->is_static = is_static;
+                /* "extern T x;" only declares: some other translation unit
+                 * defines it ("extern T x = e;" is a definition) */
                 var->is_extern_proto = is_extern && !has_init;
+                var->is_definition = !var->is_extern_proto;
                 if (has_init) {
                     t = probe;
                     gvar_apply_init(var, &t, false);
