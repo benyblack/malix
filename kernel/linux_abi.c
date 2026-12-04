@@ -1009,6 +1009,13 @@ struct linux_sockaddr {
     char     sa_data[14];
 };
 
+/* AF_UNIX bind/connect argument (Linux sys/un.h); sun_path holds at most
+ * UNIX_PATH_MAX-1 characters plus the NUL this ABI requires */
+struct linux_sockaddr_un {
+    uint16_t sun_family;
+    char     sun_path[UNIX_PATH_MAX];
+};
+
 /* fd -> socket file (NULL when fd is not a socket) */
 static struct file *sock_file_of(struct proc *p, int fd) {
     struct file *f = proc_get_file(p, fd);
@@ -2625,8 +2632,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 ret = -EAFNOSUPPORT;
                 break;
             }
-            /* AF_UNIX: socket objects exist (socketpair-only semantics);
-             * path-based connect fails with ECONNREFUSED */
+            /* AF_UNIX: an unconnected stream end; bind/connect give it a
+             * name (sock_bind_unix / sock_connect_unix, shared with the
+             * Malix ABI's bind_path/connect_path) */
             struct socket *s = sock_create(-1 /* unix */, (int)a1 & 0xFF, 0);
             if (!s) {
                 ret = -ENOMEM;
@@ -2826,6 +2834,19 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_BIND: {
         struct file *f = sock_file_of(p, (int)a0);
         if (!f) { ret = -ENOTSOCK; break; }
+        if (sock_get_type(f->sock) == SOCK_UNIX) {
+            /* sockaddr_un { family, sun_path[108] }: a name for the socket
+             * table (same path sock_bind_unix serves to the Malix ABI) */
+            struct linux_sockaddr_un sun;
+            if (a2 < 2) { ret = -EINVAL; break; }
+            memset(&sun, 0, sizeof(sun));
+            uint32_t salen = a2 < sizeof(sun) ? (uint32_t)a2 : (uint32_t)sizeof(sun);
+            if (copy_from_user(p, &sun, a1, salen) < 0) { ret = -EFAULT; break; }
+            if (sun.sun_family != AF_UNIX) { ret = -EAFNOSUPPORT; break; }
+            sun.sun_path[UNIX_PATH_MAX - 1] = '\0';
+            ret = sock_bind_unix(f->sock, sun.sun_path);
+            break;
+        }
         if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
             /* sockaddr_nl { family, pad, pid, groups }: 12 bytes */
             uint8_t nl[12];
@@ -2978,6 +2999,20 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_CONNECT: {
         struct file *f = sock_file_of(p, (int)a0);
         if (!f) { ret = -ENOTSOCK; break; }
+        if (a2 < 2) { ret = -EINVAL; break; }
+        uint16_t family = 0;
+        if (copy_from_user(p, &family, a1, sizeof(family)) < 0) { ret = -EFAULT; break; }
+        if (family == AF_UNIX) {
+            /* sockaddr_un { family, sun_path[108] }: a name in the socket
+             * table; needs no network link */
+            struct linux_sockaddr_un sun;
+            memset(&sun, 0, sizeof(sun));
+            uint32_t salen = a2 < sizeof(sun) ? (uint32_t)a2 : (uint32_t)sizeof(sun);
+            if (copy_from_user(p, &sun, a1, salen) < 0) { ret = -EFAULT; break; }
+            sun.sun_path[UNIX_PATH_MAX - 1] = '\0';
+            ret = sock_connect_unix(f->sock, sun.sun_path);
+            break;
+        }
         if (!net_has_link()) {
             ret = -ENETUNREACH; /* fail fast: bash probes sockets at startup */
             break;
@@ -2988,7 +3023,6 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (a2 < 8) { ret = -EINVAL; break; }
         uint8_t sa[8]; /* sockaddr_in { family, port(be16), ip(be32) } */
         if (copy_from_user(p, sa, a1, sizeof(sa)) < 0) { ret = -EFAULT; break; }
-        uint16_t family = (uint16_t)(sa[0] | ((uint16_t)sa[1] << 8));
         if (family != 2) { ret = -EAFNOSUPPORT; break; }
         uint16_t port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
         uint32_t ip = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) |

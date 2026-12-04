@@ -159,9 +159,12 @@ struct socket {
     uint32_t       remote_ip;
     uint16_t       remote_port;
 
-    /* AF_UNIX socketpair: bidirectional byte channel to the peer */
+    /* AF_UNIX socketpair / named sockets: bidirectional byte channel to
+     * the peer, plus the name while a bound (listening) socket holds it */
     struct socket *unix_peer;
     bool           peer_dead; /* peer closed its end */
+    char           unix_path[UNIX_PATH_MAX];
+    bool           unix_named;
 
     uint32_t       snd_nxt;
     uint32_t       rcv_nxt;
@@ -442,14 +445,10 @@ static int tcp_send_seg(uint32_t dst_ip, uint16_t sport, uint16_t dport,
     return send_ipv4(dst_ip, IP_PROTO_TCP, seg, total);
 }
 
-#define SOCK_UNIX 3
-
 static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
                                   bool nonblock);
 static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
                                   bool nonblock);
-
-#define SOCK_UNIX 3
 
 #define TCP_FIN_WAIT_TICKS 600UL  /* give up on a peer that never finishes */
 #define TCP_TIME_WAIT_TICKS 20UL  /* 200 ms: enough for retransmitted FINs */
@@ -1127,7 +1126,9 @@ bool net_has_link(void) {
 }
 
 struct socket *sock_create(int domain, int type, int proto) {
-    bool unix_dom = (domain < 0); /* AF_UNIX: socketpair-style objects */
+    /* AF_UNIX: an unconnected end, ready for bind/connect or socketpair
+     * (domain < 0 keeps working as the internal "just a unix socket"). */
+    bool unix_dom = (domain < 0 || domain == AF_UNIX);
     if (!unix_dom && domain != AF_INET && domain != AF_NETLINK) {
         return NULL;
     }
@@ -1137,6 +1138,8 @@ struct socket *sock_create(int domain, int type, int proto) {
             return NULL;
         }
         type = SOCK_NETLINK;
+    } else if (unix_dom) {
+        type = SOCK_UNIX; /* stream semantics; DGRAM is accepted and ignored */
     } else if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         return NULL;
     }
@@ -1245,6 +1248,13 @@ uint32_t sock_poll_events(struct socket *s) {
     }
     uint32_t ev = 0;
     if (s->type == SOCK_UNIX) {
+        if (s->state == TCP_LISTEN) {
+            /* listening on a name: readable while connections wait */
+            if (s->accept_tail != s->accept_head) {
+                ev |= POLLIN | POLLRDNORM;
+            }
+            return ev;
+        }
         if (s->rx_rpos != s->rx_wpos) {
             ev |= POLLIN | POLLRDNORM;
         }
@@ -1331,12 +1341,109 @@ int sock_listen(struct socket *s, int backlog) {
         return -EINVAL;
     }
     uint64_t daif = spin_lock_irqsave(&net_lock);
-    if (!s->used || s->type != SOCK_STREAM || s->local_port == 0) {
+    if (!s->used) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EINVAL;
+    }
+    if (s->type == SOCK_UNIX) {
+        /* a named unix socket listens on the name bind gave it */
+        if (!s->unix_named) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EINVAL;
+        }
+    } else if (s->type != SOCK_STREAM || s->local_port == 0) {
         spin_unlock_irqrestore(&net_lock, daif);
         return -EINVAL;
     }
     s->state = TCP_LISTEN;
     spin_unlock_irqrestore(&net_lock, daif);
+    return 0;
+}
+
+/* AF_UNIX stream sockets under a name (see net.h).  The name lives in the
+ * socket slot, so it is released by any close (the slot reads as unused). */
+
+static bool unix_name_taken(const char *path, const struct socket *except) {
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        const struct socket *t = &sockets[i];
+        if (t->used && t->unix_named && t != except &&
+            strcmp(t->unix_path, path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int sock_bind_unix(struct socket *s, const char *path) {
+    if (!s || !path || path[0] == '\0') {
+        return -EINVAL;
+    }
+    size_t len = strlen(path);
+    if (len >= UNIX_PATH_MAX) {
+        return -ENAMETOOLONG;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (!s->used || s->type != SOCK_UNIX) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EINVAL;
+    }
+    if (s->unix_named) {
+        /* this socket already holds a name (bind is not rebind) */
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EINVAL;
+    }
+    if (unix_name_taken(path, s)) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EADDRINUSE;
+    }
+    strcpy(s->unix_path, path);
+    s->unix_named = true;
+    spin_unlock_irqrestore(&net_lock, daif);
+    return 0;
+}
+
+int sock_connect_unix(struct socket *s, const char *path) {
+    if (!s || !path || path[0] == '\0') {
+        return -EINVAL;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (!s->used || s->type != SOCK_UNIX) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EINVAL;
+    }
+    if (s->unix_peer) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EISCONN;
+    }
+    struct socket *listener = NULL;
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        struct socket *t = &sockets[i];
+        if (t->used && t->type == SOCK_UNIX && t->unix_named &&
+            t->state == TCP_LISTEN && strcmp(t->unix_path, path) == 0) {
+            listener = t;
+            break;
+        }
+    }
+    uint32_t qcount = listener ? listener->accept_tail - listener->accept_head : 0;
+    if (!listener || qcount >= ACCEPT_Q_CAP) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -ECONNREFUSED;
+    }
+    /* The server's end, linked exactly as sock_pair_create links two ends */
+    struct socket *srv = alloc_sock(SOCK_UNIX);
+    if (!srv) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -ENOMEM;
+    }
+    s->unix_peer = srv;
+    srv->unix_peer = s;
+    s->state = TCP_ESTABLISHED;
+    srv->state = TCP_ESTABLISHED;
+    listener->accept_q[listener->accept_tail % ACCEPT_Q_CAP] = srv;
+    listener->accept_tail++;
+    spin_unlock_irqrestore(&net_lock, daif);
+    proc_wakeup(listener);
+    poll_wake();
     return 0;
 }
 
@@ -1604,32 +1711,50 @@ ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
 
 static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
                                   bool nonblock) {
-    (void)nonblock; /* unix sends always fit or fail; TCP fire-and-forget */
     if (!s || !s->used) {
         return -EBADF;
     }
     if (s->type == SOCK_UNIX) {
-        if (!s->unix_peer || s->unix_peer->peer_dead) {
-            return -EPIPE;
+        /* Blocking sends wait for space in the peer's ring: sleep on the
+         * peer (the socket whose recv frees the space wakes it), give up
+         * with -EINTR on an actionable signal or -EPIPE if the peer died */
+        if (len == 0) {
+            return 0;
         }
-        struct socket *peer = s->unix_peer;
-        uint64_t daif = spin_lock_irqsave(&net_lock);
-        if (!peer->used) {
+        for (;;) {
+            uint64_t daif = spin_lock_irqsave(&net_lock);
+            if (!s->used) {
+                spin_unlock_irqrestore(&net_lock, daif);
+                return -EBADF;
+            }
+            struct socket *peer = s->unix_peer;
+            if (!peer || peer->peer_dead || !peer->used) {
+                spin_unlock_irqrestore(&net_lock, daif);
+                return -EPIPE;
+            }
+            size_t space = SOCK_RX_CAP - (peer->rx_wpos - peer->rx_rpos);
+            if (space == 0 && !nonblock) {
+                struct proc *prc = proc_current();
+                if (prc && sig_actionable_mask(prc) != 0) {
+                    spin_unlock_irqrestore(&net_lock, daif);
+                    return -EINTR;
+                }
+                proc_sleep_unlock(peer, &net_lock);
+                spin_unlock_irqrestore(&net_lock, daif);
+                continue;
+            }
+            size_t n = len < space ? len : space;
+            for (size_t i = 0; i < n; i++) {
+                peer->rx_buf[peer->rx_wpos % SOCK_RX_CAP] = ((const uint8_t *)buf)[i];
+                peer->rx_wpos++;
+            }
             spin_unlock_irqrestore(&net_lock, daif);
-            return -EPIPE;
+            if (n > 0) {
+                proc_wakeup(peer);
+                poll_wake();
+            }
+            return (ssize_t)n;
         }
-        size_t space = SOCK_RX_CAP - (peer->rx_wpos - peer->rx_rpos);
-        size_t n = len < space ? len : space;
-        for (size_t i = 0; i < n; i++) {
-            peer->rx_buf[peer->rx_wpos % SOCK_RX_CAP] = ((const uint8_t *)buf)[i];
-            peer->rx_wpos++;
-        }
-        spin_unlock_irqrestore(&net_lock, daif);
-        if (n > 0) {
-            proc_wakeup(peer);
-            poll_wake();
-        }
-        return (ssize_t)n;
     }
     if (s->type == SOCK_NETLINK) {
         return netlink_send(s, buf, len);
@@ -1706,7 +1831,9 @@ static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
                 s->rx_rpos++;
             }
             spin_unlock_irqrestore(&net_lock, daif);
-            poll_wake(); /* space freed on our rx ring */
+            /* Space freed on our ring: wake a unix writer blocked on us */
+            proc_wakeup(s);
+            poll_wake();
             return (ssize_t)n;
         }
         bool eof = (s->type == SOCK_UNIX)

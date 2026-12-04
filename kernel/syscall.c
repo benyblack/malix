@@ -842,6 +842,37 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = sys_read(p, (int)a0, a1, (size_t)a2);
         break;
 
+    case SYS_BIND_PATH:
+    case SYS_CONNECT_PATH: {
+        /* bind_path(fd, name) / connect_path(fd, name): AF_UNIX stream
+         * sockets under a kernel-internal name; copied in from user */
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) ||
+            proc_get_file(p, fd)->type != FT_SOCK) {
+            ret = -EBADF;
+            break;
+        }
+        /* Room above UNIX_PATH_MAX so an over-long name reaches
+         * sock_bind_unix as a length error, not a silent truncation */
+        char name[UNIX_PATH_MAX + 4];
+        int crc = copy_str_from_user(p, name, a1, sizeof(name));
+        if (crc == -EINVAL) {
+            ret = -ENAMETOOLONG; /* no NUL inside the window: too long */
+            break;
+        }
+        if (crc < 0) {
+            ret = crc; /* -EFAULT: unmapped user memory */
+            break;
+        }
+        struct socket *s = proc_get_file(p, fd)->sock;
+        if (num == SYS_BIND_PATH) {
+            ret = sock_bind_unix(s, name);
+        } else {
+            ret = sock_connect_unix(s, name);
+        }
+        break;
+    }
+
     case SYS_PING: {
         uint32_t rtt = 0;
         int rc = net_ping((uint32_t)a0, (uint16_t)a1, &rtt);
