@@ -23,6 +23,19 @@ $CC -std=gnu11 -O2 -Wall -Wextra -Werror \
     -Iinclude -Ikernel/include \
     kernel/fdt.c kernel/kstring.c -o /tmp/libfdt.so
 
+# and the size the compiler gave struct fdt_board_info: the Python copy of
+# the structure below must match it (a stale, smaller copy let the parser
+# write past it and abort this test with a corrupted heap)
+cat > /tmp/fdt_shim.c <<'EOF'
+#include "fdt.h"
+uint64_t fdt_test_board_info_size(void) { return sizeof(struct fdt_board_info); }
+EOF
+$CC -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -ffreestanding -nostdlib -nostartfiles -fPIC -shared \
+    -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics \
+    -Iinclude -Ikernel/include \
+    /tmp/fdt_shim.c -o /tmp/libfdt_shim.so
+
 # 3. Dump real QEMU virt DTBs (EL1/hvc and EL2/smc)
 qemu-system-aarch64 -M virt,gic-version=2,dumpdtb=/tmp/virt.dtb -smp 4 -m 128M -nic none
 qemu-system-aarch64 -M virt,gic-version=2,virtualization=on,dumpdtb=/tmp/virt_el2.dtb -smp 4 -m 128M -nic none
@@ -76,9 +89,16 @@ class FdtBoardInfo(ctypes.Structure):
         ("sdhci_base", ctypes.c_uint64 * 2),
         ("sdhci_irq", ctypes.c_uint32 * 2),
         ("num_sdhci", ctypes.c_uint32),
+        ("bootargs", ctypes.c_char * 256),
     ]
 
 lib = ctypes.CDLL("/tmp/libfdt.so")
+shim = ctypes.CDLL("/tmp/libfdt_shim.so")
+shim.fdt_test_board_info_size.restype = ctypes.c_uint64
+real_size = shim.fdt_test_board_info_size()
+assert ctypes.sizeof(FdtBoardInfo) == real_size, (
+    f"FdtBoardInfo above is {ctypes.sizeof(FdtBoardInfo)} bytes, struct fdt_board_info "
+    f"is {real_size}: update the copy before the parser writes through it")
 lib.fdt_valid.argtypes = [ctypes.c_void_p]
 lib.fdt_valid.restype = ctypes.c_bool
 lib.fdt_total_size.argtypes = [ctypes.c_void_p]
@@ -94,6 +114,7 @@ assert lib.fdt_valid(virt_buf), "virt DTB invalid"
 assert lib.fdt_total_size(virt_buf) <= len(virt_data)
 assert lib.fdt_parse_board(virt_buf, ctypes.byref(bi)) == 0
 assert bi.valid
+assert bi.bootargs == b"", bi.bootargs  # dumped without -append
 
 print(f"[virt] model={bi.model.decode()!r} ram={hex(bi.ram_base)}+{bi.ram_size // (1024*1024)}M "
       f"cpus={bi.num_cpus} uart={hex(bi.uart_base)}(irq={bi.uart_irq},pl011={bi.uart_is_pl011}) "
@@ -268,6 +289,9 @@ prop3("#size-cells", u32(2))
 begin_node3("hypervisor")
 prop3("compatible", b"apple,virtualization-generic-platform\x00")
 end_node3()
+begin_node3("chosen")
+prop3("bootargs", b"console=hvc0 desktop\x00")
+end_node3()
 begin_node3("memory@70000000")
 prop3("device_type", b"memory\x00")
 prop3("reg", u64(0x70000000, 0x08000000))
@@ -332,6 +356,7 @@ print(f"[applevz] model={bi3.model.decode()!r} ram={hex(bi3.ram_base)}+{hex(bi3.
       f"pci=(ecam={hex(bi3.pci_ecam_base)},m32={hex(bi3.pci_mmio32_base)},m64={hex(bi3.pci_mmio64_base)})")
 
 assert bi3.model.decode() == "apple,virtualization-generic-platform"
+assert bi3.bootargs == b"console=hvc0 desktop", bi3.bootargs
 assert bi3.ram_base == 0x70000000 and bi3.ram_size == 0x08000000
 assert bi3.uart_base == 0 and bi3.uart_is_pl011 is False
 assert bi3.gic_version == 3 and bi3.gicd_base == 0x10000000 and bi3.gicc_base == 0x10010000
