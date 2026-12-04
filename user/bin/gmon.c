@@ -227,10 +227,17 @@ static void draw_procs(void) {
     }
 }
 
-static void refresh(void) {
-    gui_fill(fd, 0, 0, WIN_W, WIN_H, C_BG);
+/* Repaint the whole window; -1 when the desktop connection is gone.  The
+ * desktop normally drops the socket on exit so gui_events fails, but a
+ * desktop that dies without closing leaves this socket silent: the tick's
+ * first send failing is the reliable signal. */
+static int refresh(void) {
+    if (gui_fill(fd, 0, 0, WIN_W, WIN_H, C_BG) < 0) {
+        return -1;
+    }
     draw_mem();
     draw_procs();
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -253,7 +260,11 @@ int main(int argc, char **argv) {
         gui_close(fd);
         return 1;
     }
-    refresh();
+    if (refresh() < 0) {
+        dprintf(STDERR_FILENO, "gmon: desktop gone\n");
+        gui_close(fd);
+        return 0;
+    }
     int64_t  t0   = uptime_ms();
     uint64_t next = (uint64_t)(t0 < 0 ? 0 : t0) + 1000;
 
@@ -303,7 +314,9 @@ int main(int argc, char **argv) {
         t0  = uptime_ms();
         now = (uint64_t)(t0 < 0 ? 0 : t0);
         if (n == 0 || do_refresh || now >= next) {
-            refresh();
+            if (refresh() < 0) {
+                break; /* a send failed: the desktop is gone */
+            }
             next = now + 1000;
         }
     }
