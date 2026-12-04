@@ -105,7 +105,6 @@ uint64_t virtio_blk_capacity_sectors(void) {
     return blk_capacity;
 }
 
-
 static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_write) {
     size_t bytes = (size_t)count * VIRTIO_BLK_SECTOR_SIZE;
 
