@@ -15,22 +15,26 @@
 #define ALIGN_UP(x, a)   (((x) + ((a) - 1UL)) & ~((a) - 1UL))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1UL))
 
-/* Pure EL0 virtual address space under TTBR0_EL1 (L1[0..1], 0..2 GiB) */
+/* Pure EL0 virtual address space under TTBR0_EL1: the whole 39-bit range
+ * (512 GiB, L1[0..511]).  The main stack sits at the very top with the
+ * signal trampoline page above it; mmap grows up from USER_MMAP_BASE and
+ * stops below the stack guard.  glibc reserves 64 MiB per thread stack and
+ * per malloc arena, so a small mmap window starves threaded programs. */
 #define USER_VA_MIN      0x00001000UL
 #define USER_VA_BASE     USER_VA_MIN
-#define USER_VA_LIMIT    0x80000000UL
+#define USER_VA_LIMIT    0x8000000000UL
 
 #define USER_MMAP_BASE   0x40000000UL
-#define USER_MMAP_LIMIT  0x70000000UL
+#define USER_MMAP_LIMIT  USER_STACK_GUARD
 
 /* 8 MiB demand-grown stack region; the guard page below it is never mapped */
 #define USER_STACK_PAGES 2048UL
-#define USER_STACK_TOP   0x7FFF0000UL
+#define USER_STACK_TOP   (USER_VA_LIMIT - PAGE_SIZE)
 #define USER_STACK_BASE  (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
 #define USER_STACK_GUARD (USER_STACK_BASE - PAGE_SIZE)
 
 /* Read-only executable signal return trampoline page */
-#define USER_SIGTRAMP_VA 0x7FFF0000UL
+#define USER_SIGTRAMP_VA USER_STACK_TOP
 
 /* Architectural SGI used for inter-processor scheduler wakeup */
 #define IRQ_SGI_WAKEUP   0U

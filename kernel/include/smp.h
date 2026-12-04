@@ -11,6 +11,7 @@ struct cpu {
     volatile bool  online;
     struct proc   *current;
     struct context sched_ctx;
+    uint64_t      *cur_pt;   /* user page table currently loaded in TTBR0 */
     uint64_t       ticks;
     int            noff;
     bool           intena;

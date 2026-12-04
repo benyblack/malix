@@ -243,9 +243,14 @@ static int exec_vec_from_kernel(char *const *arr, int count, struct exec_vec *ou
     return 0;
 }
 
+/* Slots in the loader's VMA table: the executable's and the interpreter's
+ * PT_LOADs (64 phdrs each at most) plus the stack.  The new mm starts with
+ * this capacity and grows on demand (see VMAS_MAX). */
+#define EXEC_VMAS_MAX 160
+
 /* Release the file references held by a partially-built VMA table */
 static void tmp_vmas_release(struct vma *vmas) {
-    for (int i = 0; i < VMAS_MAX; i++) {
+    for (int i = 0; i < EXEC_VMAS_MAX; i++) {
         if (vmas[i].len > 0 && vmas[i].file) {
             fs_inode_put(vmas[i].file);
             vmas[i].file = NULL;
@@ -287,7 +292,7 @@ static int add_load_vma(struct vma *tmp, int *count, struct inode *in,
     if ((ph->p_vaddr & (PAGE_SIZE - 1UL)) != (ph->p_offset & (PAGE_SIZE - 1UL))) {
         return -ENOEXEC;
     }
-    if (*count + 1 > VMAS_MAX) {
+    if (*count + 1 > EXEC_VMAS_MAX) {
         return -ENOMEM;
     }
     uint64_t va_start = ALIGN_DOWN(seg_va, PAGE_SIZE);
@@ -411,87 +416,133 @@ static int parse_shebang(const uint8_t *buf, size_t buflen, char *interp,
 }
 
 /* Finalize an exec: commit the new address space + trap frame.  `new_vmas`
- * (VMAS_MAX-sized kmalloc'd table with all refs held) replaces p->vmas; the
- * old tables/arrays are released here. */
+ * (EXEC_VMAS_MAX-sized kmalloc'd table with all refs held) becomes the basis of a
+ * FRESH mm (exec drops CLONE_VM sharing); the old mm is released here. */
 static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
                        struct vma *new_vmas, uint64_t entry_va, uint64_t init_x0,
                        uint64_t init_x1, uint64_t sp, uint64_t max_elf_vaddr,
                        bool linux_abi) {
-    uint64_t *old_pt   = p->pagetable;
-    struct inode *old_exec = p->exec_inode;
-    struct vma *old_vmas   = p->vmas;
-    uint32_t old_vcap      = p->vma_cap;
+    /* execve from a sub-thread: other threads die, this one adopts the
+     * leader identity (Linux de_thread + leader-adoption semantics) */
+    proc_exec_becomes_leader();
+
+    struct mm *old_mm = p->mm;
+    struct mm *new_mm = vm_mm_create();
+    if (!new_mm) {
+        kpanic("elf_commit: out of mm memory");
+    }
 
     /* Sync dirty pages of shared file mappings before the old mm dies */
-    if (old_vmas) {
-        for (uint32_t i = 0; i < old_vcap; i++) {
-            struct vma *ov = &old_vmas[i];
+    if (old_mm && old_mm->vmas) {
+        uint64_t daif = spin_lock_irqsave(&old_mm->lock);
+        for (uint32_t i = 0; i < old_mm->vma_cap; i++) {
+            struct vma *ov = &old_mm->vmas[i];
             if (ov->len > 0 && ov->file && ov->file->mount &&
                 (ov->flags & VMA_MAP_SHARED)) {
                 struct pc_key okey = { ov->file->mount, ov->file->ino };
                 pagecache_sync_key(okey);
             }
         }
+        spin_unlock_irqrestore(&old_mm->lock, daif);
     }
 
-    p->pagetable = new_pt;
-    p->vmas      = new_vmas;
-    p->vma_cap   = VMAS_MAX;
-    p->abi       = linux_abi ? ABI_LINUX : ABI_MALIX;
-    p->brk_start = ALIGN_UP(max_elf_vaddr, PAGE_SIZE);
-    p->brk_end   = p->brk_start;
-    p->mmap_next = USER_MMAP_BASE;
+    new_mm->pagetable = new_pt;
+    new_mm->vmas      = new_vmas;
+    new_mm->vma_cap   = EXEC_VMAS_MAX;
+    new_mm->refcnt    = 1;
+    new_mm->brk_start = ALIGN_UP(max_elf_vaddr, PAGE_SIZE);
+    new_mm->brk_end   = new_mm->brk_start;
+    new_mm->mmap_next = USER_MMAP_BASE;
+    p->abi = linux_abi ? ABI_LINUX : ABI_MALIX;
     p->clear_child_tid = 0;
     p->robust_head = 0;
     p->robust_len  = 0;
     p->sig_alt_sp   = 0;
     p->sig_alt_size = 0;
     p->sig_alt_flags = 0;
+    p->sig_on_alt = false;
     p->sig_in_sigsuspend = false;
     p->sig_saved_blocked = 0;
+    p->sig_blocked  = 0;
+    p->sig_pending  = 0;
+    if (p == p->leader) {
+        p->sig_pending_grp = 0;
+    }
 
     /* Close-on-exec fds close only once the new image is committed */
     proc_close_cloexec_fds(p);
-    p->fd_cloexec = 0;
 
-    for (int s = 0; s < NSIG; s++) {
-        if (p->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
-            p->sig_handlers[s] = (uint64_t)(uintptr_t)SIG_DFL;
+    {
+        /* Unshare first: if our sighand is still shared (thread-group
+         * siblings not yet reaped), exec must reset dispositions on a
+         * PRIVATE copy, never in place under a live sharer. */
+        struct sighand *sh = p->sighand;
+        struct sighand *nsh = sighand_create();
+        if (!nsh) {
+            kpanic("elf_commit: out of sighand memory");
         }
-        p->sig_act_flags[s] = 0;
-        p->sig_sa_mask[s]   = 0;
-        p->sig_restorer[s]  = 0;
-    }
+        uint64_t daif = spin_lock_irqsave(&sh->lock);
+        memcpy(nsh->sig_handlers, sh->sig_handlers, sizeof(nsh->sig_handlers));
+        memcpy(nsh->sig_act_flags, sh->sig_act_flags, sizeof(nsh->sig_act_flags));
+        memcpy(nsh->sig_sa_mask, sh->sig_sa_mask, sizeof(nsh->sig_sa_mask));
+        spin_unlock_irqrestore(&sh->lock, daif);
+        p->sighand = nsh;
+        sighand_release(sh); /* drops our ref; frees at zero */
 
-    if (p == proc_current()) {
-        mmu_switch(new_pt);
-    }
-    if (old_pt) {
-        /* Drop the old address space's PTE page references first so the old
-         * image's cache pages fall back to cache-only (evictable) */
-        mmu_destroy_user_pt(old_pt);
-    }
-    if (old_vmas) {
-        for (uint32_t i = 0; i < old_vcap; i++) {
-            struct vma *ov = &old_vmas[i];
-            if (ov->len > 0 && ov->file) {
-                /* The replaced image's pages must not stay cached forever:
-                 * evict clean pages, then release the VMA inode reference
-                 * (fork copies hold their own refs) */
-                if (ov->file->mount) {
-                    struct pc_key okey = { ov->file->mount, ov->file->ino };
-                    pagecache_evict_clean(okey);
-                }
-                fs_inode_put(ov->file);
-                ov->file = NULL;
+        daif = spin_lock_irqsave(&p->sighand->lock);
+        for (int s = 0; s < NSIG; s++) {
+            if (p->sighand->sig_handlers[s] != (uint64_t)(uintptr_t)SIG_IGN) {
+                p->sighand->sig_handlers[s] = (uint64_t)(uintptr_t)SIG_DFL;
             }
+            p->sighand->sig_act_flags[s] = 0;
+            p->sighand->sig_sa_mask[s]   = 0;
         }
-        kfree(old_vmas);
+        spin_unlock_irqrestore(&p->sighand->lock, daif);
     }
-    if (old_exec) {
-        struct pc_key key = { old_exec->mount, old_exec->ino };
-        fs_inode_put(old_exec);
-        pagecache_evict_clean(key);
+
+    p->mm = new_mm;
+    if (p == proc_current()) {
+        proc_sync_cpu_pt(p, new_pt);
+    }
+
+    /* Release the old address space: a shared (CLONE_VM) mm only loses our
+     * reference — the vfork parent keeps using it.  Its PTE page references
+     * are dropped first so the old image's cache pages fall back to
+     * cache-only (evictable). */
+    if (old_mm) {
+        if (old_mm->refcnt > 1) {
+            if (old_mm->vmas) {
+                uint64_t daif = spin_lock_irqsave(&old_mm->lock);
+                for (uint32_t i = 0; i < old_mm->vma_cap; i++) {
+                    struct vma *ov = &old_mm->vmas[i];
+                    if (ov->len > 0 && ov->file && ov->file->mount) {
+                        struct pc_key okey = { ov->file->mount, ov->file->ino };
+                        pagecache_evict_clean(okey);
+                    }
+                }
+                spin_unlock_irqrestore(&old_mm->lock, daif);
+            }
+            vm_mm_release(old_mm);
+        } else {
+            struct vma *old_vmas = old_mm->vmas;
+            uint32_t old_vcap = old_mm->vma_cap;
+            if (old_vmas) {
+                for (uint32_t i = 0; i < old_vcap; i++) {
+                    struct vma *ov = &old_vmas[i];
+                    if (ov->len > 0 && ov->file) {
+                        /* The replaced image's pages must not stay cached
+                         * forever: evict clean pages, then release the VMA
+                         * inode reference */
+                        if (ov->file->mount) {
+                            struct pc_key okey = { ov->file->mount, ov->file->ino };
+                            pagecache_evict_clean(okey);
+                        }
+                    }
+                }
+            }
+            /* vm_mm_release syncs SHARED file pages + drops inode refs */
+            vm_mm_release(old_mm);
+        }
     }
     icache_flush_all();
 
@@ -511,6 +562,12 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
     p->tf->sp_el0   = sp;
     p->tf->elr_el1  = entry_va;
     p->tf->spsr_el1 = 0;
+
+    /* vfork protocol: the blocked parent resumes once the new image runs
+     * (it sleeps on vfork_child, so that is the channel to wake) */
+    if (p->vfork_parent) {
+        vfork_wake_parent(p);
+    }
 }
 
 static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
@@ -519,7 +576,7 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
         return -ELOOP;
     }
 
-    struct inode *in = fs_resolve(p->cwd, path);
+    struct inode *in = fs_resolve(proc_get_cwd(p), path);
     if (!in) {
         return -ENOENT;
     }
@@ -574,12 +631,12 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
         return -ENOEXEC;
     }
 
-    struct vma *tmp = (struct vma *)kmalloc(VMAS_MAX * sizeof(struct vma));
+    struct vma *tmp = (struct vma *)kmalloc(EXEC_VMAS_MAX * sizeof(struct vma));
     if (!tmp) {
         fs_inode_put(in);
         return -ENOMEM;
     }
-    memset(tmp, 0, VMAS_MAX * sizeof(struct vma));
+    memset(tmp, 0, EXEC_VMAS_MAX * sizeof(struct vma));
     int tmp_count = 0;
 
     uint64_t max_elf_vaddr = USER_VA_MIN;
@@ -640,7 +697,7 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
     uint64_t interp_entry  = 0;
     uint64_t at_base       = 0;
     if (have_interp) {
-        struct inode *iin = fs_resolve(p->cwd, interp_path);
+        struct inode *iin = fs_resolve(proc_get_cwd(p), interp_path);
         if (!iin || iin->type != FT_FILE) {
             if (iin) {
                 fs_inode_put(iin);
@@ -684,7 +741,7 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
     }
 
     /* --- Stack: whole 8 MiB region lazily; guard page below is unmapped --- */
-    if (tmp_count + 1 > VMAS_MAX) {
+    if (tmp_count + 1 > EXEC_VMAS_MAX) {
         tmp_vmas_release(tmp);
         fs_inode_put(in);
         return -ENOEXEC;
@@ -912,7 +969,7 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
     /* tmp table (refs held) + inode ref transfer into the process */
     elf_commit(p, path, new_pt, tmp, entry_va, init_x0, init_x1, sp,
                max_elf_vaddr, is_linux_abi);
-    p->exec_inode = in; /* resolve() reference transfers to the process */
+    p->mm->exec_inode = in; /* resolve() reference transfers to the process */
     return 0;
 
 fail_stack:

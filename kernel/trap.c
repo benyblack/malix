@@ -47,6 +47,7 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
             syscall_dispatch(tf);
         }
         proc_check_signals(tf);
+        proc_check_kstack(p);
         return;
     }
 
@@ -82,8 +83,23 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
             kprintf("\n[fault] stack overflow (guard page) in pid %d (%s): ELR=0x%lx FAR=0x%lx\n",
                     p ? p->pid : -1, p ? p->name : "?", tf->elr_el1, far);
         } else {
-            kprintf("\n[fault] killing pid %d (%s): EC=0x%02x ELR=0x%lx FAR=0x%lx\n",
-                    p ? p->pid : -1, p ? p->name : "?", ec, tf->elr_el1, far);
+            kprintf("\n[fault] killing pid %d (%s): EC=0x%02x ESR=0x%lx ELR=0x%lx FAR=0x%lx\n",
+                    p ? p->pid : -1, p ? p->name : "?", ec, esr, tf->elr_el1, far);
+            kprintf("[fault]   x20=0x%lx x4=0x%lx x19=0x%lx sp=0x%lx\n",
+                    tf->x[20], tf->x[4], tf->x[19], tf->sp_el0);
+            if (p && p->mm) {
+                uint64_t daif2 = spin_lock_irqsave(&p->mm->lock);
+                kprintf("[fault]   VMA table (%u):\n", p->mm->vma_cap);
+                for (uint32_t vi = 0; vi < p->mm->vma_cap; vi++) {
+                    struct vma *vv = &p->mm->vmas[vi];
+                    if (vv->len > 0) {
+                        kprintf("[fault]     vma %lx-%lx prot=%x back=%u file=%s\n",
+                                vv->start, vv->start + vv->len, vv->prot,
+                                vv->backing, vv->file ? "y" : "n");
+                    }
+                }
+                spin_unlock_irqrestore(&p->mm->lock, daif2);
+            }
         }
         proc_exit(128 + 11);
     }

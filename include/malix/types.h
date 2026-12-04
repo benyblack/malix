@@ -37,6 +37,8 @@ typedef uint32_t mode_t;
 #define FT_PIPE    4
 #define FT_SOCK    5
 #define FT_LNK     6
+#define FT_EPOLL   7   /* epoll interest-list pseudo-file */
+#define FT_TTY     8   /* tty (console, pty master, pty slave) */
 
 /* Reboot commands */
 #define MALIX_REBOOT_POWEROFF 1
@@ -59,12 +61,13 @@ typedef uint32_t mode_t;
 /* waitpid options (values match Linux) */
 #define WNOHANG       1
 #define WUNTRACED     2
-#define WCONTINUED    4
+#define WCONTINUED    8
 
 /* waitpid status encoding (Malix ABI, Linux-compatible where possible):
  *   exited:            raw exit code 0..127
  *   killed by signal:  128 + sig
- *   stopped:           0x7F00 | sig  -> WIFSTOPPED (Linux wait status layout)
+ *   stopped:           0x7F00 | sig  (Malix layout; the Linux ABI layer
+ *                                   re-encodes it as sig << 8 | 0x7F)
  *   continued:         0xFFFF        -> WIFCONTINUED (Linux encoding)  */
 #define WIFEXITED(st)   (((st) & 0x7F) == 0 && ((st) & 0xFF00) == 0)
 #define WEXITSTATUS(st) ((st) & 0x7F)
@@ -117,6 +120,7 @@ typedef void (*sighandler_t)(int);
 #define ENOSYS     38
 #define ENODEV     19
 #define ENOTTY     25
+#define ENXIO      6
 #define EACCES     13
 #define E2BIG      7
 #define ENAMETOOLONG 36
@@ -129,6 +133,7 @@ typedef void (*sighandler_t)(int);
 #define EPROTONOSUPPORT 93
 #define ESOCKTNOSUPPORT 94
 #define EPFNOSUPPORT 96
+#define EOPNOTSUPP 95
 
 /* msync flags */
 #define MS_SYNC      0x04

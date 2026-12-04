@@ -4,6 +4,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "pagecache.h"
+#include "vm.h"
 
 /* AArch64 Stage-1 4 KiB granule descriptor bits */
 #define PTE_VALID      (1UL << 0)
@@ -28,8 +29,9 @@
 #define L2_INDEX(va)   (((va) >> 21) & 0x1FFUL)
 #define L3_INDEX(va)   (((va) >> 12) & 0x1FFUL)
 
-/* Number of L1 entries covered by [0, USER_VA_LIMIT) (2 GiB = L1[0..1]) */
-#define USER_L1_COUNT 2
+/* Number of L1 entries covered by [0, USER_VA_LIMIT): every 1 GiB slot of
+ * the 39-bit user range (the walk loops skip invalid entries) */
+#define USER_L1_COUNT ((int)(USER_VA_LIMIT >> 30))
 
 extern const uint8_t sigtramp_code[];
 extern const uint8_t sigtramp_code_end[];
@@ -212,9 +214,32 @@ uint64_t mmu_get_user_pte(uint64_t *l1, uint64_t va) {
     return ptep ? *ptep : 0;
 }
 
+/* Park table pages emptied by a zap.  Until the TLB flush that retires every
+ * CPU's cached walk through them, another CPU may still read the page as a
+ * table, so it must stay all-zero: it is freed by mmu_free_parked_tables()
+ * after the flush.  A full park flushes and frees on the spot (always safe). */
+static void park_tables(struct mm *m, void *t1, void *t2) {
+    if (m->nparked + (t2 ? 2U : 1U) > MM_PARKED_TABLES) {
+        tlb_flush_all();
+        mmu_free_parked_tables(m);
+    }
+    m->parked_tbl[m->nparked++] = t1;
+    if (t2) {
+        m->parked_tbl[m->nparked++] = t2;
+    }
+}
+
+void mmu_free_parked_tables(struct mm *m) {
+    for (uint32_t i = 0; i < m->nparked; i++) {
+        pfree(m->parked_tbl[i]);
+        m->parked_tbl[i] = NULL;
+    }
+    m->nparked = 0;
+}
+
 /* Clear the PTE at va (pruning empty tables) and return the mapped PA so the
  * caller can release the page according to its kind.  0 when unmapped. */
-uint64_t mmu_zap_user_page(uint64_t *l1, uint64_t va) {
+uint64_t mmu_zap_user_page(struct mm *m, uint64_t *l1, uint64_t va) {
     if (!l1 || va < USER_VA_MIN || va >= USER_VA_LIMIT) {
         return 0;
     }
@@ -238,11 +263,12 @@ uint64_t mmu_zap_user_page(uint64_t *l1, uint64_t va) {
 
     if (table_is_empty(l3)) {
         l2[i2] = 0;
-        pfree(l3);
+        void *l2_free = NULL;
         if (table_is_empty(l2)) {
             l1[i1] = 0;
-            pfree(l2);
+            l2_free = l2;
         }
+        park_tables(m, l3, l2_free);
     }
     return pa;
 }
@@ -305,6 +331,20 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
 
     tlb_flush_all();
     return 0;
+}
+
+/* True when a present PTE already permits an EL0 read (and an instruction
+ * fetch when `instr`).  A fault on such a PTE was resolved concurrently by a
+ * sibling thread of the same mm and only needs to be retried. */
+bool mmu_pte_permits(uint64_t pte, bool instr) {
+    if (!(pte & PTE_VALID)) {
+        return false;
+    }
+    uint64_t ap = pte & PTE_AP_MASK;
+    if (ap != PTE_AP_EL0_RO && ap != PTE_AP_EL0_RW) {
+        return false; /* PROT_NONE: no EL0 access at all */
+    }
+    return !(instr && (pte & PTE_UXN));
 }
 
 uint64_t mmu_lookup_pa(uint64_t *l1, uint64_t va) {

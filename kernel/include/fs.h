@@ -60,6 +60,8 @@ struct inode {
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
     uint64_t          mtime_s;    /* last modification (wall seconds) */
+    uint16_t          rdev_major; /* char devices: st_rdev */
+    uint16_t          rdev_minor;
 };
 
 struct pipe {
@@ -73,19 +75,24 @@ struct pipe {
 
 struct file {
     uint32_t       refcnt;
-    uint32_t       type;       /* FT_NONE, FT_FILE, FT_DIR, FT_DEV, FT_PIPE, FT_SOCK */
+    uint32_t       type;       /* FT_* (see types.h) */
     uint32_t       flags;
     uint32_t       offset;
     struct inode  *inode;
     struct pipe   *pipe;
     bool           pipe_write;
     struct socket *sock;
+    void          *epoll;      /* FT_EPOLL: kernel epoll interest list */
+    struct tty    *tty;        /* FT_TTY: console or pty */
+    bool           tty_master; /* FT_TTY: master (ptmx) side of the pair */
 };
 
 void          fs_init(const void *initrd_start, size_t initrd_size);
 int           vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data);
 int           vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_fn,
                                dev_ioctl_fn ioctl_fn, void *priv);
+/* Register a character device under dev/<path> (one level) with an st_rdev */
+int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor);
 
 struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
@@ -109,11 +116,15 @@ int           fs_stat_path(struct inode *cwd, const char *path, struct malix_sta
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);
 int           fs_mkdir(struct inode *cwd, const char *path);
 int           fs_unlink(struct inode *cwd, const char *path);
+/* rename(2): ramfs only; mounted filesystems return -ENOSYS */
+int           fs_rename(struct inode *cwd, const char *oldpath, const char *newpath);
 int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
 int           fs_truncate_inode(struct inode *in, uint32_t size);
 uint64_t      inode_mtime_s(struct inode *in);
 int           fs_pipe_create(struct file **rf_out, struct file **wf_out);
 struct file  *fs_file_from_socket(struct socket *sock);
+/* FT_EPOLL file owning a kernel epoll interest-list object (freed at close) */
+struct file  *fs_file_alloc_epoll(void *epoll_obj);
 ssize_t       fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len);
 
 #endif /* MALIX_FS_H */

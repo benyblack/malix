@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "elf.h"
 #include "fs.h"
+#include "futex.h"
 #include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
@@ -9,6 +10,8 @@
 #include "mmu.h"
 #include "net.h"
 #include "pagecache.h"
+#include "poll.h"
+#include "tty.h"
 #include "proc.h"
 #include "psci.h"
 #include "smp.h"
@@ -124,7 +127,32 @@
 #define LNR_GETRANDOM       278
 #define LNR_STATX           291
 #define LNR_RSEQ            293
+#define LNR_SENDMMSG       269
 #define LNR_FACCESSAT2      439
+#define LNR_BIND            200
+#define LNR_LISTEN          201
+#define LNR_ACCEPT          202
+#define LNR_GETSOCKNAME     204
+#define LNR_SENDTO          206
+#define LNR_RECVFROM        207
+#define LNR_SETSOCKOPT      208
+#define LNR_GETSOCKOPT      209
+#define LNR_SHUTDOWN        210
+#define LNR_SENDMSG         211
+#define LNR_RECVMSG         212
+#define LNR_EPOLL_CREATE1   20
+#define LNR_EPOLL_CTL       21
+#define LNR_EPOLL_PWAIT     22
+#define LNR_ACCEPT4         242
+#define LNR_EPOLL_PWAIT2    441
+#define LNR_STATFS          43
+#define LNR_FSTATFS         44
+#define LNR_RENAMEAT        38   /* aarch64: legacy renameat */
+#define LNR_RENAMEAT2       276
+#define LNR_MEMBARRIER      283
+#define LNR_SIGNALFD4       74
+#define LNR_PIDFD_OPEN      434
+#define LNR_IO_URING_SETUP  425
 #define LNR_CLONE3          435
 #define LNR_CLOSE_RANGE     436
 
@@ -402,45 +430,31 @@ struct linux_flock {
 
 _Static_assert(sizeof(struct linux_flock) == 32, "flock must be 32 bytes");
 
-/* Stored console termios (TCSETS stores it; TCGETS returns it; the line
- * discipline itself is not applied — the console stays raw) */
-static uint8_t g_console_termios[36];
-static bool    g_termios_init;
-
-static void termios_defaults(void) {
-    memset(g_console_termios, 0, sizeof(g_console_termios));
-    uint32_t iflag = 0x4502U; /* BRKINT|IGNPAR|ICRNL|IXON */
-    uint32_t oflag = 0x5U;    /* OPOST|ONLCR */
-    uint32_t cflag = 0x4BFU;  /* B38400|CS8|CREAD|HUPCL */
-    uint32_t lflag = 0x8A3BU; /* ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN */
-    memcpy(g_console_termios + 0, &iflag, 4);
-    memcpy(g_console_termios + 4, &oflag, 4);
-    memcpy(g_console_termios + 8, &cflag, 4);
-    memcpy(g_console_termios + 12, &lflag, 4);
-    g_console_termios[16 + 0]  = 0x03; /* VINTR */
-    g_console_termios[16 + 1]  = 0x1C; /* VQUIT */
-    g_console_termios[16 + 2]  = 0x7F; /* VERASE */
-    g_console_termios[16 + 3]  = 0x15; /* VKILL */
-    g_console_termios[16 + 4]  = 0x04; /* VEOF */
-    g_console_termios[16 + 6]  = 1;    /* VMIN */
-    g_console_termios[16 + 8]  = 0x11; /* VSTART */
-    g_console_termios[16 + 9]  = 0x13; /* VSTOP */
-    g_console_termios[16 + 10] = 0x1A; /* VSUSP */
-    g_termios_init = true;
-}
-
 static struct inode *dirfd_base(struct proc *p, int dirfd) {
     if (dirfd == LINUX_AT_FDCWD) {
-        return p->cwd;
+        return proc_get_cwd(p);
     }
-    if (dirfd >= 0 && dirfd < NOFILE && p->ofile[dirfd] && p->ofile[dirfd]->inode) {
-        return p->ofile[dirfd]->inode;
+    if (dirfd >= 0 && dirfd < NOFILE && proc_get_file(p, dirfd) && proc_get_file(p, dirfd)->inode) {
+        return proc_get_file(p, dirfd)->inode;
     }
     return NULL;
 }
 
+static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
+                                uint32_t size, uint64_t mtime_s,
+                                uint16_t dev_major, uint16_t dev_minor);
+static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
+                                 uint32_t size, uint64_t mtime_s,
+                                 uint16_t dev_major, uint16_t dev_minor);
+
 static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
                             uint32_t size, uint64_t mtime_s) {
+    fill_linux_stat_dev(lst, type, ino, size, mtime_s, 0, 0);
+}
+
+static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
+                                uint32_t size, uint64_t mtime_s,
+                                uint16_t dev_major, uint16_t dev_minor) {
     memset(lst, 0, sizeof(*lst));
     lst->st_dev     = 1;
     lst->st_ino     = ino ? ino : 1;
@@ -458,7 +472,11 @@ static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
         break;
     case FT_DEV:
         lst->st_mode  = LINUX_S_IFCHR | 0666U;
-        lst->st_rdev  = 0x0501;
+        if (dev_major != 0 || dev_minor != 0) {
+            lst->st_rdev = ((uint64_t)dev_major << 8) | dev_minor;
+        } else {
+            lst->st_rdev = 0x0501;
+        }
         break;
     case FT_PIPE:
         lst->st_mode  = LINUX_S_IFIFO | 0600U;
@@ -477,6 +495,12 @@ static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
 
 static void fill_linux_statx(struct linux_statx *sx, uint32_t type, uint32_t ino,
                              uint32_t size, uint64_t mtime_s) {
+    fill_linux_statx_dev(sx, type, ino, size, mtime_s, 0, 0);
+}
+
+static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
+                                 uint32_t size, uint64_t mtime_s,
+                                 uint16_t dev_major, uint16_t dev_minor) {
     memset(sx, 0, sizeof(*sx));
     uint32_t mode;
     switch (type) {
@@ -498,8 +522,12 @@ static void fill_linux_statx(struct linux_statx *sx, uint32_t type, uint32_t ino
     sx->stx_dev_major       = 0;
     sx->stx_dev_minor       = 1;
     if (type == FT_DEV) {
-        sx->stx_rdev_major = 5;
-        sx->stx_rdev_minor = 1;
+        sx->stx_rdev_major = dev_major;
+        sx->stx_rdev_minor = dev_minor;
+        if (dev_major == 0 && dev_minor == 0) {
+            sx->stx_rdev_major = 5;
+            sx->stx_rdev_minor = 1;
+        }
     }
     sx->stx_atime.tv_sec  = (int64_t)mtime_s;
     sx->stx_btime.tv_sec  = (int64_t)mtime_s;
@@ -643,6 +671,7 @@ static int64_t do_clock_nanosleep(struct proc *p, uint64_t clk, uint64_t flags,
     return 0;
 }
 
+
 /* --- SIGPIPE on write --- */
 
 /* Writing to a pipe/socket without readers raises SIGPIPE: with the default
@@ -721,10 +750,10 @@ static uint8_t file_dtype(uint32_t type) {
 }
 
 static int64_t linux_getdents64(struct proc *p, int fd, uint64_t buf_va, size_t count) {
-    if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+    if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
         return -EBADF;
     }
-    struct file *f = p->ofile[fd];
+    struct file *f = proc_get_file(p, fd);
     if (f->type != FT_DIR) {
         return -ENOTDIR;
     }
@@ -785,16 +814,16 @@ static int64_t linux_getdents64(struct proc *p, int fd, uint64_t buf_va, size_t 
 }
 
 static int64_t linux_dup_from(struct proc *p, int oldfd, int minfd, bool cloexec) {
-    if (oldfd < 0 || oldfd >= NOFILE || !p->ofile[oldfd] || minfd < 0 || minfd >= NOFILE) {
+    if (oldfd < 0 || oldfd >= NOFILE || !proc_get_file(p, oldfd) || minfd < 0 || minfd >= NOFILE) {
         return -EBADF;
     }
     for (int fd = minfd; fd < NOFILE; fd++) {
-        if (!p->ofile[fd]) {
-            p->ofile[fd] = fs_file_dup(p->ofile[oldfd]);
+        if (!proc_get_file(p, fd)) {
+            proc_set_file(p, fd, fs_file_dup(proc_get_file(p, oldfd)));
             if (cloexec) {
-                p->fd_cloexec |= (1ULL << fd);
+                p->fdtab->fd_cloexec |= (1ULL << fd);
             } else {
-                p->fd_cloexec &= ~(1ULL << fd);
+                p->fdtab->fd_cloexec &= ~(1ULL << fd);
             }
             return fd;
         }
@@ -815,7 +844,7 @@ static int64_t do_readlinkat(struct proc *p, int dirfd, uint64_t path_va,
     if (strcmp(path, "/proc/self/exe") == 0) {
         target = p->exec_path[0] ? p->exec_path : "/disk/bin/busybox";
     } else if (strcmp(path, "/proc/self/cwd") == 0) {
-        if (fs_get_path(p->cwd, tmp, sizeof(tmp)) < 0) {
+        if (fs_get_path(proc_get_cwd(p), tmp, sizeof(tmp)) < 0) {
             return -ENOENT;
         }
         target = tmp;
@@ -831,10 +860,10 @@ static int64_t do_readlinkat(struct proc *p, int dirfd, uint64_t path_va,
             fd = fd * 10 + (*q - '0');
             q++;
         }
-        if (!ok || fd >= NOFILE || !p->ofile[fd]) {
+        if (!ok || fd >= NOFILE || !proc_get_file(p, fd)) {
             return -ENOENT;
         }
-        struct file *f = p->ofile[fd];
+        struct file *f = proc_get_file(p, fd);
         if (f->type == FT_PIPE) {
             /* Anonymous pipe: Linux reports a pipefs pseudo-path */
             strcpy(tmp, "pipe:[1]");
@@ -871,7 +900,7 @@ static int64_t do_readlinkat(struct proc *p, int dirfd, uint64_t path_va,
     return copy_to_user(p, buf_va, target, len) < 0 ? -EFAULT : (int64_t)len;
 }
 
-/* --- poll/pselect/ppoll readiness engine --- */
+/* --- poll/pselect/ppoll/epoll true-blocking readiness engine --- */
 
 struct linux_pollfd {
     int32_t fd;
@@ -879,84 +908,85 @@ struct linux_pollfd {
     int16_t revents;
 };
 
-#define POLLIN   0x001
-#define POLLOUT  0x004
-#define POLLERR  0x008
-#define POLLHUP  0x010
-#define POLLNVAL 0x020
+#define POLLIN   0x0001U
+#define POLLOUT  0x0004U
+#define POLLERR  0x0008U
+#define POLLHUP  0x0010U
+#define POLLNVAL 0x0020U
 
-/* Which events are immediately ready on fd?  0 = none. */
-static short linux_poll_events(struct proc *p, int fd) {
-    if (fd < 0) {
-        return 0; /* fd < 0 ignored by poll */
+/* epoll */
+#define EPOLLIN       0x00000001U
+#define EPOLLOUT      0x00000004U
+#define EPOLLERR      0x00000008U
+#define EPOLLHUP      0x00000010U
+#define EPOLLRDHUP    0x00002000U
+#define EPOLLONESHOT  0x40000000U
+#define EPOLLET       0x80000000U
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+
+/* aarch64: struct epoll_event is naturally aligned (data at offset 8,
+ * size 16 — the packed 12-byte form is x86-only) */
+struct linux_epoll_event {
+    uint32_t events;
+    uint64_t data;
+};
+
+#define LINUX_EP_MAX_ITEMS 128
+
+struct linux_epoll_item {
+    int      fd;
+    uint32_t events;    /* requested + EPOLLET/EPOLLONESHOT */
+    uint64_t data;
+};
+
+struct linux_epoll {
+    struct spinlock      lock;
+    struct linux_epoll_item items[LINUX_EP_MAX_ITEMS];
+    int                  nitems;
+};
+
+static struct linux_epoll *epoll_create_obj(void) {
+    struct linux_epoll *ep = (struct linux_epoll *)kmalloc(sizeof(*ep));
+    if (!ep) {
+        return NULL;
     }
-    if (fd >= NOFILE || !p->ofile[fd]) {
-        return POLLNVAL;
+    spin_init(&ep->lock);
+    ep->nitems = 0;
+    return ep;
+}
+
+/* Report the epoll revents of one item; masks kernel events (always OR'd
+ * in) with the requested set.  EPOLLET/EPOLLONESHOT degrade to level
+ * semantics (documented); ONESHOT clears the item's interest after it
+ * fires.  Returns the revents. */
+static uint32_t epoll_item_events(struct linux_epoll *ep, int idx,
+                                  struct fdtable *ft, bool fire) {
+    struct linux_epoll_item *it = &ep->items[idx];
+    uint32_t ready = poll_file_events(ft, it->fd);
+    uint32_t req = it->events & 0xDFFFFFFFU; /* without EPOLLET/ONESHOT */
+    uint32_t rev = ready & (req | (POLLERR | POLLHUP));
+    if (fire && rev != 0 && (it->events & EPOLLONESHOT)) {
+        it->events &= ~(uint32_t)(EPOLLIN | EPOLLOUT | EPOLLRDHUP);
     }
-    struct file *f = p->ofile[fd];
-    short ev = 0;
-    switch (f->type) {
-    case FT_DEV:
-        if (tty_is_console_file(f)) {
-            if (uart_rx_available() > 0) {
-                ev |= POLLIN;
-            }
-            ev |= POLLOUT;
-        } else {
-            ev |= POLLIN | POLLOUT;
-        }
-        break;
-    case FT_PIPE:
-        if (f->pipe_write) {
-            if (f->pipe && f->pipe->readers == 0) {
-                ev |= POLLHUP | POLLERR;
-            } else if (f->pipe && f->pipe->wpos - f->pipe->rpos < PIPE_BUF_SIZE) {
-                ev |= POLLOUT;
-            }
-        } else {
-            if (f->pipe) {
-                if (f->pipe->rpos != f->pipe->wpos) {
-                    ev |= POLLIN;
-                }
-                if (f->pipe->writers == 0) {
-                    ev |= POLLIN | POLLHUP; /* EOF reads as data end */
-                }
-            }
-        }
-        break;
-    case FT_SOCK:
-        ev |= POLLIN | POLLOUT; /* optimistic; sockets fail fast anyway */
-        break;
-    default:
-        /* regular files and directories are always ready */
-        ev |= POLLIN | POLLOUT;
-        break;
-    }
-    return ev;
+    return rev;
 }
 
 /* Shared poll/pselect core over a KERNEL-side pollfd array.
- * ts_va: user timespec pointer (relative timeout) or 0 = forever.
- * Returns number of ready fds, 0 on timeout, or -EINTR. */
+ * deadline_tick: absolute tick deadline or 0 = forever.
+ * Returns number of ready fds, 0 on timeout, or -EINTR.
+ * Like Linux, POLLERR/POLLHUP/POLLNVAL are reported even when not asked
+ * for (a hung-up pty master wakes a select() that watches POLLIN only). */
 static int64_t linux_poll_kernel(struct proc *p, struct linux_pollfd *pfds,
-                                 int nfds, uint64_t ts_va) {
-    uint64_t ticks = 0;
-    bool forever = ts_va == 0;
-    if (!forever) {
-        struct linux_timespec ts;
-        if (copy_from_user(p, &ts, ts_va, sizeof(ts)) < 0) {
-            return -EFAULT;
-        }
-        uint64_t ns = (uint64_t)(ts.tv_sec > 0 ? ts.tv_sec : 0) * 1000000000UL +
-                      (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
-        ticks = ns_to_ticks(ns);
-    }
-
+                                 int nfds, uint64_t deadline_tick) {
+    struct fdtable *ft = p->fdtab;
+    uint64_t gen = poll_gen_snapshot();
     for (;;) {
         int ready = 0;
         for (int i = 0; i < nfds; i++) {
-            short ev = linux_poll_events(p, pfds[i].fd);
-            pfds[i].revents = (short)(ev & (pfds[i].events | POLLNVAL));
+            uint32_t ev = poll_file_events(ft, pfds[i].fd);
+            pfds[i].revents = (int16_t)(ev & (pfds[i].events | POLL_ALWAYS));
             if (pfds[i].revents != 0) {
                 ready++;
             }
@@ -964,20 +994,317 @@ static int64_t linux_poll_kernel(struct proc *p, struct linux_pollfd *pfds,
         if (ready > 0) {
             return ready;
         }
-        if (!forever && ticks == 0) {
+        if (deadline_tick != 0 && timer_ticks() >= deadline_tick) {
             return 0;
         }
-        if (sig_actionable_mask(p) != 0) {
+        int rc = poll_block(deadline_tick, &gen);
+        if (rc == -EINTR && sig_actionable_mask(p) != 0) {
             return -EINTR;
-        }
-        /* Wake each tick to re-scan (100 Hz idle scan; the tty channel is
-         * not exported for true blocking) */
-        proc_sleep_ticks(1);
-        if (!forever && ticks > 0) {
-            ticks--;
         }
     }
 }
+
+static uint64_t rel_ns_to_deadline(uint64_t ns) {
+    if (ns == 0) {
+        return timer_ticks(); /* already expired: single non-blocking scan */
+    }
+    uint64_t tick_ns = 1000000000UL / TIMER_HZ;
+    return timer_ticks() + (ns + tick_ns - 1UL) / tick_ns;
+}
+
+/* --- Linux socket ABI helpers --- */
+
+struct linux_msghdr {
+    void    *msg_name;
+    uint32_t msg_namelen;
+    uint32_t __pad1;
+    struct linux_iovec *msg_iov;
+    uint64_t msg_iovlen;
+    void    *msg_control;
+    uint64_t msg_controllen;
+    int32_t  msg_flags;
+    uint32_t __pad2;
+};
+
+struct linux_sockaddr {
+    uint16_t sa_family;
+    char     sa_data[14];
+};
+
+/* fd -> socket file (NULL when fd is not a socket) */
+static struct file *sock_file_of(struct proc *p, int fd) {
+    struct file *f = proc_get_file(p, fd);
+    if (!f || f->type != FT_SOCK) {
+        return NULL;
+    }
+    return f;
+}
+
+static int64_t sock_create_and_install(struct proc *p, int domain, int type,
+                                       int proto, uint32_t lflags) {
+    struct socket *s = sock_create(domain, type, proto);
+    if (!s) {
+        return -ENOMEM;
+    }
+    struct file *f = fs_file_from_socket(s);
+    if (!f) {
+        sock_close(s);
+        return -EMFILE;
+    }
+    if (lflags & 0x800U) {      /* SOCK_NONBLOCK */
+        f->flags |= O_NONBLOCK;
+    }
+    int fd = proc_alloc_fd(f);
+    if (fd < 0) {
+        fs_close(f);
+        return fd;
+    }
+    if (lflags & 0x80000U) {    /* SOCK_CLOEXEC */
+        p->fdtab->fd_cloexec |= (1ULL << fd);
+    }
+    return fd;
+}
+
+/* accept on fd with SOCK_CLOEXEC/SOCK_NONBLOCK flag handling */
+static int64_t do_accept(struct proc *p, int fd, uint64_t addr_va,
+                         uint64_t len_va, uint32_t lflags) {
+    struct file *f = sock_file_of(p, fd);
+    if (!f) {
+        return -ENOTSOCK;
+    }
+    uint32_t pip = 0;
+    uint16_t pport = 0;
+    int err = 0;
+    struct socket *cs = sock_accept(f->sock, &pip, &pport, &err,
+                                    (f->flags & O_NONBLOCK) != 0);
+    if (!cs) {
+        return err < 0 ? err : -EIO;
+    }
+    struct file *cf = fs_file_from_socket(cs);
+    if (!cf) {
+        sock_close(cs);
+        return -EMFILE;
+    }
+    if (lflags & 0x800U) {
+        cf->flags |= O_NONBLOCK;
+    }
+    int cfd = proc_alloc_fd(cf);
+    if (cfd < 0) {
+        fs_close(cf);
+        return cfd;
+    }
+    if (lflags & 0x80000U) {
+        p->fdtab->fd_cloexec |= (1ULL << cfd);
+    }
+    if (addr_va != 0 && len_va != 0) {
+        struct linux_sockaddr sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_family = 2; /* AF_INET */
+        sa.sa_data[0] = (char)(pport >> 8);
+        sa.sa_data[1] = (char)(pport & 0xFF);
+        sa.sa_data[2] = (char)(pip >> 24);
+        sa.sa_data[3] = (char)(pip >> 16);
+        sa.sa_data[4] = (char)(pip >> 8);
+        sa.sa_data[5] = (char)pip;
+        uint32_t salen = 16;
+        copy_to_user(p, addr_va, &sa, sizeof(sa));
+        copy_to_user(p, len_va, &salen, sizeof(salen));
+    }
+    return cfd;
+}
+
+/* sendto/sendmsg core: iovs + optional connected send */
+static int64_t do_sendmsg(struct proc *p, int fd, uint64_t iov_va,
+                          int iovcnt) {
+    if (iovcnt < 0 || iovcnt > 64) {
+        return -EINVAL;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        struct linux_iovec iov;
+        if (copy_from_user(p, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0) {
+            return total > 0 ? total : -EFAULT;
+        }
+        if (iov.iov_len == 0) {
+            continue;
+        }
+        int64_t n = write_with_sigpipe(p, fd, iov.iov_base, (size_t)iov.iov_len);
+        if (n < 0) {
+            return total > 0 ? total : n;
+        }
+        total += (ssize_t)n;
+        if ((uint64_t)n < iov.iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
+static int64_t do_recvmsg(struct proc *p, int fd, uint64_t iov_va,
+                          int iovcnt) {
+    if (iovcnt < 0 || iovcnt > 64) {
+        return -EINVAL;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        struct linux_iovec iov;
+        if (copy_from_user(p, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0) {
+            return total > 0 ? total : -EFAULT;
+        }
+        if (iov.iov_len == 0) {
+            continue;
+        }
+        int64_t n = sys_read(p, fd, iov.iov_base, (size_t)iov.iov_len);
+        if (n < 0) {
+            return total > 0 ? total : n;
+        }
+        total += (ssize_t)n;
+        if ((uint64_t)n < iov.iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
+/* setsockopt/getsockopt: accepted no-op stores + SO_TYPE/SO_ERROR gets */
+static int64_t do_setsockopt(struct proc *p, int fd, int level, int opt) {
+    struct file *f = sock_file_of(p, fd);
+    if (!f) {
+        return -ENOTSOCK;
+    }
+    (void)level;
+    (void)opt;
+    return 0; /* all options accepted (SO_REUSEADDR/KEEPALIVE/NODELAY/...) */
+}
+
+static int64_t do_getsockopt(struct proc *p, int fd, int level, int opt,
+                             uint64_t val_va, uint64_t len_va) {
+    (void)level;
+    struct file *f = sock_file_of(p, fd);
+    if (!f) {
+        return -ENOTSOCK;
+    }
+    int val = 0;
+    uint32_t len = 0;
+    if (len_va && copy_from_user(p, &len, len_va, sizeof(len)) < 0) {
+        return -EFAULT;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (len > 4) {
+        len = 4;
+    }
+    if (opt == 3 /* SO_TYPE */) {
+        val = sock_get_type(f->sock) == SOCK_DGRAM ? 2 : 1;
+        if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
+            val = 3; /* SOCK_RAW */
+        }
+    } else if (opt == 4 /* SO_ERROR */) {
+        val = 0;
+    }
+    if (copy_to_user(p, val_va, &val, len) < 0) {
+        return -EFAULT;
+    }
+    if (len_va) {
+        copy_to_user(p, len_va, &len, sizeof(len));
+    }
+    return 0;
+}
+
+/* epoll_pwait core: timeout ticks (0 = already expired scan, UINT64_MAX =
+ * infinite), optional signal mask swap */
+static int64_t do_epoll_pwait(struct proc *p, int epfd,
+                              uint64_t events_va, int maxevents,
+                              uint64_t deadline_tick, uint64_t mask_va,
+                              bool mask_is_ptr_struct) {
+    if (maxevents <= 0) {
+        return -EINVAL;
+    }
+    struct file *f = proc_get_file(p, epfd);
+    if (!f || f->type != FT_EPOLL || !f->epoll) {
+        return -EBADF;
+    }
+    struct linux_epoll *ep = f->epoll;
+
+    uint64_t saved_blocked = 0;
+    bool swapped = false;
+    if (mask_va != 0) {
+        uint64_t newmask = 0;
+        uint64_t mptr = mask_va;
+        if (mask_is_ptr_struct) {
+            /* pselect6-style: pointer to struct { ss; len } */
+            if (copy_from_user(p, &mptr, mask_va, sizeof(mptr)) < 0) {
+                return -EFAULT;
+            }
+            if (mptr == 0) {
+                goto mask_done;
+            }
+        }
+        if (copy_from_user(p, &newmask, mptr, sizeof(newmask)) < 0) {
+            return -EFAULT;
+        }
+        saved_blocked = p->sig_blocked;
+        sig_set_blocked(p, newmask, SIG_SETMASK);
+        swapped = true;
+    }
+mask_done:;
+
+    struct linux_epoll_event *evbuf =
+        (struct linux_epoll_event *)kmalloc((size_t)maxevents * sizeof(*evbuf));
+    if (!evbuf) {
+        if (swapped) {
+            sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+        }
+        return -ENOMEM;
+    }
+
+    struct fdtable *ft = p->fdtab;
+    int64_t rc;
+    uint64_t gen = poll_gen_snapshot();
+    for (;;) {
+        int count = 0;
+        spin_lock(&ep->lock);
+        for (int i = 0; i < ep->nitems && count < maxevents; i++) {
+            uint32_t rev = epoll_item_events(ep, i, ft, true);
+            if (rev != 0) {
+                evbuf[count].events = rev;
+                evbuf[count].data = ep->items[i].data;
+                count++;
+            }
+        }
+        spin_unlock(&ep->lock);
+        if (count > 0) {
+            rc = count;
+            break;
+        }
+        if (deadline_tick != UINT64_MAX && timer_ticks() >= deadline_tick) {
+            rc = 0;
+            break;
+        }
+        int rb = poll_block(deadline_tick, &gen);
+        if (rb == -EINTR && sig_actionable_mask(p) != 0) {
+            rc = -EINTR;
+            break;
+        }
+        if (swapped && sig_actionable_mask(p) != 0) {
+            rc = -EINTR;
+            break;
+        }
+    }
+
+    if (rc > 0 && copy_to_user(p, events_va, evbuf,
+                               (size_t)rc * sizeof(*evbuf)) < 0) {
+        rc = -EFAULT;
+    }
+    kfree(evbuf);
+    if (swapped) {
+        sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+    }
+    return rc;
+}
+
+
 
 void linux_syscall_dispatch(struct trap_frame *tf) {
     struct proc *p = proc_current();
@@ -995,16 +1322,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
 
 
-    if (!g_termios_init) {
-        termios_defaults();
-    }
-
     switch (num) {
     case LNR_GETCWD: {
         char buf[PATH_MAX];
         size_t sz = (size_t)a1;
         if (sz > sizeof(buf)) sz = sizeof(buf);
-        int rc = fs_get_path(p->cwd, buf, sz);
+        int rc = fs_get_path(proc_get_cwd(p), buf, sz);
         if (rc == 0) {
             size_t len = strlen(buf) + 1;
             ret = copy_to_user(p, a0, buf, len) < 0 ? -EFAULT : (int64_t)len;
@@ -1021,7 +1344,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_DUP3: {
         int oldfd = (int)a0;
         int newfd = (int)a1;
-        if (oldfd < 0 || oldfd >= NOFILE || !p->ofile[oldfd] ||
+        if (oldfd < 0 || oldfd >= NOFILE || !proc_get_file(p, oldfd) ||
             newfd < 0 || newfd >= NOFILE) {
             ret = -EBADF;
             break;
@@ -1034,14 +1357,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = -EINVAL;
             break;
         }
-        if (p->ofile[newfd]) {
-            fs_close(p->ofile[newfd]);
-        }
-        p->ofile[newfd] = fs_file_dup(p->ofile[oldfd]);
+        proc_close_fd(p, newfd);
+        proc_set_file(p, newfd, fs_file_dup(proc_get_file(p, oldfd)));
         if (a2 & LINUX_O_CLOEXEC) {
-            p->fd_cloexec |= (1ULL << newfd);
+            p->fdtab->fd_cloexec |= (1ULL << newfd);
         } else {
-            p->fd_cloexec &= ~(1ULL << newfd);
+            p->fdtab->fd_cloexec &= ~(1ULL << newfd);
         }
         ret = newfd;
         break;
@@ -1050,11 +1371,11 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_FCNTL: {
         int fd = (int)a0;
         int cmd = (int)a1;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
             ret = -EBADF;
             break;
         }
-        struct file *f = p->ofile[fd];
+        struct file *f = proc_get_file(p, fd);
         switch (cmd) {
         case LINUX_F_DUPFD:
             ret = linux_dup_from(p, fd, (int)a2, false);
@@ -1063,13 +1384,13 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = linux_dup_from(p, fd, (int)a2, true);
             break;
         case LINUX_F_GETFD:
-            ret = (p->fd_cloexec & (1ULL << fd)) ? FD_CLOEXEC : 0;
+            ret = (p->fdtab->fd_cloexec & (1ULL << fd)) ? FD_CLOEXEC : 0;
             break;
         case LINUX_F_SETFD:
             if (a2 & FD_CLOEXEC) {
-                p->fd_cloexec |= (1ULL << fd);
+                p->fdtab->fd_cloexec |= (1ULL << fd);
             } else {
-                p->fd_cloexec &= ~(1ULL << fd);
+                p->fdtab->fd_cloexec &= ~(1ULL << fd);
             }
             ret = 0;
             break;
@@ -1109,11 +1430,54 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_IOCTL: {
         int fd = (int)a0;
         uint32_t req = (uint32_t)a1;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
             ret = -EBADF;
             break;
         }
-        struct file *f = p->ofile[fd];
+        struct file *f = proc_get_file(p, fd);
+        /* FIONBIO applies to any kind of file on Linux, sockets above all:
+         * Python's setblocking()/settimeout() use it instead of fcntl */
+        if (req == LINUX_FIONBIO) {
+            int on = 0;
+            if (copy_from_user(p, &on, a2, sizeof(on)) < 0) {
+                ret = -EFAULT;
+            } else {
+                if (on) {
+                    f->flags |= O_NONBLOCK;
+                } else {
+                    f->flags &= ~(uint32_t)O_NONBLOCK;
+                }
+                ret = 0;
+            }
+            break;
+        }
+        if (f->type == FT_TTY) {
+            if (req == LINUX_TIOCGPGRP) {
+                pid_t pg = tty_tcgetpgrp(p, fd);
+                if (pg >= 0) {
+                    ret = copy_to_user(p, a2, &pg, sizeof(pg)) < 0 ? -EFAULT : 0;
+                } else {
+                    ret = pg;
+                }
+            } else if (req == LINUX_TIOCSPGRP) {
+                pid_t pg = 0;
+                if (copy_from_user(p, &pg, a2, sizeof(pg)) < 0) {
+                    ret = -EFAULT;
+                } else {
+                    ret = tty_tcsetpgrp(p, fd, pg);
+                }
+            } else if (req == LINUX_TIOCGSID) {
+                pid_t sid = tty_session_of(f->tty);
+                if (sid > 0 && sid == p->sid) {
+                    ret = copy_to_user(p, a2, &sid, sizeof(sid)) < 0 ? -EFAULT : 0;
+                } else {
+                    ret = -LINUX_ENOTTY;
+                }
+            } else {
+                ret = tty_ioctl(f->tty, f->tty_master, req, a2, p);
+            }
+            break;
+        }
         if (f->type != FT_DEV) {
             ret = -LINUX_ENOTTY;
             break;
@@ -1124,17 +1488,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         } else if (req == LINUX_TIOCSWINSZ) {
             ret = 0;
         } else if (req == LINUX_TCGETS) {
-            ret = copy_to_user(p, a2, g_console_termios, sizeof(g_console_termios)) < 0
-                      ? -EFAULT : 0;
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TCSETS || req == LINUX_TCSETSW || req == LINUX_TCSETSF) {
-            /* Stored but not applied (raw console; readline does its own echo) */
-            uint8_t t[36];
-            if (copy_from_user(p, t, a2, sizeof(t)) < 0) {
-                ret = -EFAULT;
-            } else {
-                memcpy(g_console_termios, t, sizeof(t));
-                ret = 0;
-            }
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCGPGRP) {
             pid_t pg = tty_tcgetpgrp(p, (int)a0);
             if (pg >= 0) {
@@ -1150,29 +1506,11 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 ret = tty_tcsetpgrp(p, (int)a0, pg);
             }
         } else if (req == LINUX_TIOCGSID) {
-            pid_t sid = tty_is_console_file(f) ? p->sid : (pid_t)-LINUX_ENOTTY;
-            if (sid >= 0) {
-                ret = copy_to_user(p, a2, &sid, sizeof(sid)) < 0 ? -EFAULT : 0;
-            } else {
-                ret = -LINUX_ENOTTY;
-            }
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCSCTTY) {
-            /* Session leader acquires the console as its controlling terminal */
-            ret = (p->sid == p->pid) ? 0 : -EPERM;
+            ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCNOTTY || req == LINUX_TIOCEXCL || req == LINUX_TIOCNXCL) {
             ret = 0;
-        } else if (req == LINUX_FIONBIO) {
-            int on = 0;
-            if (copy_from_user(p, &on, a2, sizeof(on)) < 0) {
-                ret = -EFAULT;
-            } else {
-                if (on) {
-                    f->flags |= O_NONBLOCK;
-                } else {
-                    f->flags &= ~(uint32_t)O_NONBLOCK;
-                }
-                ret = 0;
-            }
         } else if (req == LINUX_FIONREAD) {
             int avail = 0;
             if (f->type == FT_DEV) {
@@ -1238,29 +1576,27 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_CHDIR: {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) { ret = -EFAULT; break; }
-        struct inode *in = fs_resolve(p->cwd, path);
+        struct inode *in = fs_resolve(proc_get_cwd(p), path);
         if (!in) { ret = -ENOENT; break; }
         if (in->type != FT_DIR) { fs_inode_put(in); ret = -ENOTDIR; break; }
-        fs_inode_put(p->cwd);
-        p->cwd = in;
+        proc_set_cwd(p, in);
         ret = 0;
         break;
     }
 
     case LNR_FCHDIR: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || !p->ofile[fd]->inode) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || !proc_get_file(p, fd)->inode) {
             ret = -EBADF;
             break;
         }
-        struct inode *in = p->ofile[fd]->inode;
+        struct inode *in = proc_get_file(p, fd)->inode;
         if (in->type != FT_DIR) {
             ret = -ENOTDIR;
             break;
         }
         struct inode *new_cwd = fs_inode_get(in);
-        fs_inode_put(p->cwd);
-        p->cwd = new_cwd;
+        proc_set_cwd(p, new_cwd);
         ret = 0;
         break;
     }
@@ -1294,15 +1630,15 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (lflags & LINUX_O_NONBLOCK) {
             f->flags |= O_NONBLOCK;
         }
-        int fd = proc_alloc_fd(p, f);
+        int fd = proc_alloc_fd(f);
         if (fd < 0) {
             fs_close(f);
             ret = fd;
             break;
         }
-        p->fd_cloexec &= ~(1ULL << fd);
+        p->fdtab->fd_cloexec &= ~(1ULL << fd);
         if (lflags & LINUX_O_CLOEXEC) {
-            p->fd_cloexec |= (1ULL << fd);
+            p->fdtab->fd_cloexec |= (1ULL << fd);
         }
         ret = fd;
         break;
@@ -1310,13 +1646,11 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_CLOSE: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
             ret = -EBADF;
             break;
         }
-        fs_close(p->ofile[fd]);
-        p->ofile[fd] = NULL;
-        p->fd_cloexec &= ~(1ULL << fd);
+        proc_close_fd(p, fd);
         ret = 0;
         break;
     }
@@ -1329,11 +1663,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         for (uint32_t fd = first; fd <= last && fd < NOFILE; fd++) {
-            if (p->ofile[fd]) {
-                fs_close(p->ofile[fd]);
-                p->ofile[fd] = NULL;
-            }
-            p->fd_cloexec &= ~(1ULL << fd);
+            proc_close_fd(p, (int)fd);
         }
         ret = 0;
         break;
@@ -1349,17 +1679,17 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             wf->flags |= O_NONBLOCK;
         }
         int fds[2];
-        fds[0] = proc_alloc_fd(p, rf);
+        fds[0] = proc_alloc_fd(rf);
         if (fds[0] < 0) { fs_close(rf); fs_close(wf); ret = fds[0]; break; }
-        fds[1] = proc_alloc_fd(p, wf);
-        if (fds[1] < 0) { fs_close(rf); p->ofile[fds[0]] = NULL; fs_close(wf); ret = fds[1]; break; }
-        p->fd_cloexec &= ~((1ULL << fds[0]) | (1ULL << fds[1]));
+        fds[1] = proc_alloc_fd(wf);
+        if (fds[1] < 0) { fs_close(rf); proc_set_file(p, fds[0], NULL); fs_close(wf); ret = fds[1]; break; }
+        p->fdtab->fd_cloexec &= ~((1ULL << fds[0]) | (1ULL << fds[1]));
         if (a1 & LINUX_O_CLOEXEC) {
-            p->fd_cloexec |= (1ULL << fds[0]) | (1ULL << fds[1]);
+            p->fdtab->fd_cloexec |= (1ULL << fds[0]) | (1ULL << fds[1]);
         }
         if (copy_to_user(p, a0, fds, sizeof(fds)) < 0) {
             fs_close(rf); fs_close(wf);
-            p->ofile[fds[0]] = NULL; p->ofile[fds[1]] = NULL;
+            proc_set_file(p, fds[0], NULL); proc_set_file(p, fds[1], NULL);
             ret = -EFAULT;
             break;
         }
@@ -1375,8 +1705,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         int fd = (int)a0;
         int64_t off = (int64_t)a1;
         int whence = (int)a2;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) { ret = -EBADF; break; }
-        struct file *f = p->ofile[fd];
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        struct file *f = proc_get_file(p, fd);
         if (f->type == FT_PIPE || f->type == FT_SOCK) { ret = -29; /* ESPIPE */ break; }
         int64_t base_off = 0;
         if (whence == LINUX_SEEK_SET) base_off = 0;
@@ -1408,21 +1738,21 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_PREAD64: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) { ret = -EBADF; break; }
-        uint32_t saved = p->ofile[fd]->offset;
-        p->ofile[fd]->offset = (uint32_t)a3;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        uint32_t saved = proc_get_file(p, fd)->offset;
+        proc_get_file(p, fd)->offset = (uint32_t)a3;
         ret = sys_read(p, fd, a1, (size_t)a2);
-        p->ofile[fd]->offset = saved;
+        proc_get_file(p, fd)->offset = saved;
         break;
     }
 
     case LNR_PWRITE64: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) { ret = -EBADF; break; }
-        uint32_t saved = p->ofile[fd]->offset;
-        p->ofile[fd]->offset = (uint32_t)a3;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        uint32_t saved = proc_get_file(p, fd)->offset;
+        proc_get_file(p, fd)->offset = (uint32_t)a3;
         ret = sys_write(p, fd, a1, (size_t)a2);
-        p->ofile[fd]->offset = saved;
+        proc_get_file(p, fd)->offset = saved;
         break;
     }
 
@@ -1436,8 +1766,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
         struct linux_stat lst;
         if (path[0] == '\0' && (a3 & LINUX_AT_EMPTY_PATH)) {
-            if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) { ret = -EBADF; break; }
-            struct file *f = p->ofile[dirfd];
+            if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
+            struct file *f = proc_get_file(p, dirfd);
             fill_linux_stat(&lst, f->type, f->inode ? f->inode->ino : 1,
                             f->inode ? f->inode->size : 0,
                             f->inode ? inode_mtime_s(f->inode) : timer_walltime_s());
@@ -1451,7 +1781,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_stat(&lst, in->type, in->ino, in->size, inode_mtime_s(in));
+            fill_linux_stat_dev(&lst, in->type, in->ino, in->size,
+                                inode_mtime_s(in), in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a2, &lst, sizeof(lst)) < 0 ? -EFAULT : 0;
@@ -1460,8 +1791,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_FSTAT: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) { ret = -EBADF; break; }
-        struct file *f = p->ofile[fd];
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        struct file *f = proc_get_file(p, fd);
         struct linux_stat lst;
         fill_linux_stat(&lst, f->type, f->inode ? f->inode->ino : 1,
                         f->inode ? f->inode->size : 0,
@@ -1477,8 +1808,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         struct linux_statx sx;
         uint64_t mtime = timer_walltime_s();
         if (path[0] == '\0' && (a2 & LINUX_AT_EMPTY_PATH)) {
-            if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) { ret = -EBADF; break; }
-            struct file *f = p->ofile[dirfd];
+            if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
+            struct file *f = proc_get_file(p, dirfd);
             mtime = f->inode ? inode_mtime_s(f->inode) : mtime;
             fill_linux_statx(&sx, f->type, f->inode ? f->inode->ino : 1,
                              f->inode ? f->inode->size : 0, mtime);
@@ -1492,7 +1823,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_statx(&sx, in->type, in->ino, in->size, inode_mtime_s(in));
+            fill_linux_statx_dev(&sx, in->type, in->ino, in->size,
+                                 inode_mtime_s(in), in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a4, &sx, sizeof(sx)) < 0 ? -EFAULT : 0;
@@ -1502,7 +1834,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_TRUNCATE: {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) { ret = -EFAULT; break; }
-        struct inode *in = fs_resolve(p->cwd, path);
+        struct inode *in = fs_resolve(proc_get_cwd(p), path);
         if (!in) { ret = -ENOENT; break; }
         if (in->type != FT_FILE) { fs_inode_put(in); ret = -EINVAL; break; }
         ret = fs_truncate_inode(in, (uint32_t)a1);
@@ -1512,20 +1844,78 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_FTRUNCATE: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || !p->ofile[fd]->inode) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || !proc_get_file(p, fd)->inode) {
             ret = -EBADF;
             break;
         }
-        if (p->ofile[fd]->type != FT_FILE) {
+        if (proc_get_file(p, fd)->type != FT_FILE) {
             ret = -EINVAL;
             break;
         }
-        ret = fs_truncate_inode(p->ofile[fd]->inode, (uint32_t)a1);
+        ret = fs_truncate_inode(proc_get_file(p, fd)->inode, (uint32_t)a1);
+        break;
+    }
+
+    case LNR_STATFS:
+    case LNR_FSTATFS: {
+        /* struct statfs (asm-generic, 120 bytes); shutil.disk_usage uses it */
+        struct linux_statfs {
+            int64_t  f_type;
+            int64_t  f_bsize;
+            int64_t  f_blocks;
+            int64_t  f_bfree;
+            int64_t  f_bavail;
+            int64_t  f_files;
+            int64_t  f_ffree;
+            uint8_t  f_fsid[8];
+            int64_t  f_namelen;
+            int64_t  f_frsize;
+            int64_t  f_flags;
+            int64_t  f_spare[4];
+        } sf;
+        memset(&sf, 0, sizeof(sf));
+        sf.f_type   = 0xEF53;          /* ext2 superblock magic */
+        sf.f_bsize  = 4096;
+        sf.f_namelen = NAME_MAX;
+        sf.f_frsize = 4096;
+        sf.f_flags  = 0;
+        sf.f_blocks = 128 * 1024UL;    /* fixed accounting: 512 MiB pool */
+        sf.f_bfree  = sf.f_blocks / 2;
+        sf.f_bavail = sf.f_bfree;
+        sf.f_files  = 65536;
+        sf.f_ffree  = 32768;
+        ret = copy_to_user(p, a1, &sf, sizeof(sf)) < 0 ? -EFAULT : 0; /* both take buf at x1 */
+        break;
+    }
+
+    case LNR_RENAMEAT:
+    case LNR_RENAMEAT2: {
+        /* renameat(olddirfd, oldpath, newdirfd, newpath[, flags]) */
+        struct inode *base_old = dirfd_base(p, (int)a0);
+        struct inode *base_new = dirfd_base(p, (int)a2);
+        char oldp[PATH_MAX];
+        char newp[PATH_MAX];
+        if (!base_old || !base_new) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, oldp, a1, sizeof(oldp)) < 0) { ret = -EFAULT; break; }
+        if (copy_str_from_user(p, newp, a3, sizeof(newp)) < 0) { ret = -EFAULT; break; }
+        if (num == LNR_RENAMEAT2 && a4 != 0) {
+            ret = -EINVAL; /* RENAME_* flag combinations unsupported */
+            break;
+        }
+        ret = fs_rename(base_old, oldp, newp);
         break;
     }
 
     case LNR_UTIMENSAT:
         ret = 0; /* timestamps accepted but not tracked per-file (documented) */
+        break;
+
+    case LNR_MEMBARRIER:
+    case LNR_SIGNALFD4:
+    case LNR_PIDFD_OPEN:
+    case LNR_IO_URING_SETUP:
+        ret = -ENOSYS; /* known-unimplemented: fail quietly (glibc/python
+                        * fall back without a kernel log) */
         break;
 
     case LNR_FCHOWNAT:
@@ -1538,13 +1928,18 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case LNR_EXIT:
+        /* exit(2): terminate just the calling thread */
+        proc_thread_exit((int)a0);
+        break;
+
     case LNR_EXIT_GROUP:
+        /* exit_group(2): kill every thread, report status once */
         proc_exit((int)a0);
         break;
 
     case LNR_SET_TID_ADDRESS:
         p->clear_child_tid = a0;
-        ret = p->pid;
+        ret = p->tgid;
         break;
 
     case LNR_SET_ROBUST_LIST:
@@ -1569,36 +1964,77 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     }
 
     case LNR_PPOLL: {
+        /* ppoll(fds, nfds, tmo, sigmask, sigsetsize): truly blocks */
         int nfds = (int)a1;
         if (nfds < 0 || nfds > NOFILE * 2) {
             ret = -EINVAL;
             break;
         }
         int scan = nfds < NOFILE ? nfds : NOFILE;
-        struct linux_pollfd pfds[NOFILE];
+        struct linux_pollfd *pfds = scan > 0
+            ? (struct linux_pollfd *)kmalloc((size_t)scan * sizeof(*pfds)) : NULL;
+        if (scan > 0 && !pfds) {
+            ret = -ENOMEM;
+            break;
+        }
         if (scan > 0 && copy_from_user(p, pfds, a0,
                                        (size_t)scan * sizeof(struct linux_pollfd)) < 0) {
+            kfree(pfds);
             ret = -EFAULT;
             break;
         }
-        ret = linux_poll_kernel(p, pfds, scan, a2);
-        if (scan > 0 && copy_to_user(p, a0, pfds,
-                                     (size_t)scan * sizeof(struct linux_pollfd)) >= 0) {
-            /* report the revents even on EINTR/timeouts */
+        uint64_t deadline = 0;
+        if (a2 != 0) {
+            struct linux_timespec ts;
+            if (copy_from_user(p, &ts, a2, sizeof(ts)) < 0) {
+                kfree(pfds);
+                ret = -EFAULT;
+                break;
+            }
+            uint64_t ns = (uint64_t)(ts.tv_sec > 0 ? ts.tv_sec : 0) * 1000000000UL +
+                          (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
+            deadline = rel_ns_to_deadline(ns);
+        }
+        /* Signal mask swap around the wait (like pselect) */
+        uint64_t saved_blocked = 0;
+        bool swapped = false;
+        if (a3 != 0 && a4 == 8) {
+            uint64_t newmask = 0;
+            if (copy_from_user(p, &newmask, a3, sizeof(newmask)) < 0) {
+                kfree(pfds);
+                ret = -EFAULT;
+                break;
+            }
+            saved_blocked = p->sig_blocked;
+            sig_set_blocked(p, newmask, SIG_SETMASK);
+            swapped = true;
+        }
+        ret = linux_poll_kernel(p, pfds, scan, deadline);
+        if (swapped) {
+            sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+        }
+        if (scan > 0) {
+            copy_to_user(p, a0, pfds, (size_t)scan * sizeof(struct linux_pollfd));
+            kfree(pfds);
         }
         break;
     }
 
     case LNR_PSELECT6: {
-        /* pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask):
-         * build a kernel pollfd array from the fd_sets (fds < NOFILE) */
+        /* pselect6(nfds, readfds, writefds, exceptfds, timeout, {ss, len}):
+         * build a kernel pollfd array from the fd_sets, truly block */
         uint8_t rs[8] = { 0 }, ws[8] = { 0 };
         if (a1 && copy_from_user(p, rs, a1, 8) < 0) { ret = -EFAULT; break; }
         if (a2 && copy_from_user(p, ws, a2, 8) < 0) { ret = -EFAULT; break; }
-        struct linux_pollfd pfds[NOFILE];
+        struct linux_pollfd *pfds =
+            (struct linux_pollfd *)kmalloc(NOFILE * sizeof(struct linux_pollfd));
+        if (!pfds) {
+            ret = -ENOMEM;
+            break;
+        }
         int n = 0;
         for (int fd = 0; fd < NOFILE; fd++) {
-            short want = 0;
+            int16_t want = 0;
             if (a1 && (rs[fd / 8] & (1U << (fd % 8)))) want |= POLLIN;
             if (a2 && (ws[fd / 8] & (1U << (fd % 8)))) want |= POLLOUT;
             if (want) {
@@ -1608,56 +2044,70 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 n++;
             }
         }
-        if (n > 0) {
-            ret = linux_poll_kernel(p, pfds, n, a4);
-        } else {
-            /* no fds watched: timeout/signal wait only */
-            if (a4) {
-                struct linux_timespec ts;
-                if (copy_from_user(p, &ts, a4, sizeof(ts)) < 0) {
+        uint64_t deadline = 0;
+        if (a4 != 0) {
+            struct linux_timespec ts;
+            if (copy_from_user(p, &ts, a4, sizeof(ts)) < 0) {
+                kfree(pfds);
+                ret = -EFAULT;
+                break;
+            }
+            uint64_t ns = (uint64_t)(ts.tv_sec > 0 ? ts.tv_sec : 0) * 1000000000UL +
+                          (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
+            deadline = rel_ns_to_deadline(ns);
+        }
+        /* a5 points to struct { const sigset_t *ss; size_t ss_len } */
+        uint64_t saved_blocked = 0;
+        bool swapped = false;
+        if (a5 != 0) {
+            uint64_t ss_ptr = 0;
+            if (copy_from_user(p, &ss_ptr, a5, sizeof(ss_ptr)) < 0) {
+                kfree(pfds);
+                ret = -EFAULT;
+                break;
+            }
+            if (ss_ptr != 0) {
+                uint64_t newmask = 0;
+                if (copy_from_user(p, &newmask, ss_ptr, sizeof(newmask)) < 0) {
+                    kfree(pfds);
                     ret = -EFAULT;
                     break;
                 }
-                uint64_t ns = (uint64_t)(ts.tv_sec > 0 ? ts.tv_sec : 0) * 1000000000UL +
-                              (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
-                uint64_t t = ns_to_ticks(ns);
-                if (t > 0) proc_sleep_ticks(t);
-                ret = sig_actionable_mask(p) != 0 ? -EINTR : 0;
-            } else {
-                proc_yield();
-                ret = sig_actionable_mask(p) != 0 ? -EINTR : 0;
+                saved_blocked = p->sig_blocked;
+                sig_set_blocked(p, newmask, SIG_SETMASK);
+                swapped = true;
             }
-            break;
         }
-        /* Map ready events back into the fd_sets */
-        if (ret >= 0) {
+        if (n > 0) {
+            ret = linux_poll_kernel(p, pfds, n, deadline);
+        } else {
+            /* no fds watched: timeout/signal wait only */
+            ret = linux_poll_kernel(p, pfds, 0, deadline);
+        }
+        if (swapped) {
+            sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+        }
+        /* Map ready events back into the fd_sets (a hangup or error makes a
+         * fd both readable and writable, as select(2) does) */
+        if (ret >= 0 && n > 0) {
             memset(rs, 0, sizeof(rs));
             memset(ws, 0, sizeof(ws));
             for (int i = 0; i < n; i++) {
-                if (pfds[i].revents & POLLIN)  rs[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
-                if (pfds[i].revents & POLLOUT) ws[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
+                if (pfds[i].revents & POLL_SELECT_READ)  rs[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
+                if (pfds[i].revents & POLL_SELECT_WRITE) ws[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
             }
             if (a1) copy_to_user(p, a1, rs, 8);
             if (a2) copy_to_user(p, a2, ws, 8);
         }
+        kfree(pfds);
         break;
     }
 
     case LNR_FUTEX: {
-        /* Single-threaded: WAIT with a mismatched value reports EAGAIN like
-         * Linux (glibc treats it as a spurious wakeup); a matched WAIT cannot
-         * block without threads, so it fakes a wakeup.  WAKE always wakes 0. */
-        uint32_t op = (uint32_t)a1 & 0x7FU;
-        if (op == 0) { /* FUTEX_WAIT */
-            uint32_t val = 0;
-            if (copy_from_user(p, &val, a0, sizeof(val)) < 0) {
-                ret = -EFAULT;
-            } else {
-                ret = (val != (uint32_t)a2) ? -EAGAIN : 0;
-            }
-        } else {
-            ret = 0; /* FUTEX_WAKE and friends */
-        }
+        /* aarch64 kernel arity: futex(uaddr, op, val, timeout|val2, uaddr2,
+         * val3) — real blocking implementation keyed by physical address */
+        ret = futex_syscall(p, a0, (uint32_t)a1, (uint32_t)a2, a3, a4,
+                            (uint32_t)a5);
         break;
     }
 
@@ -1732,12 +2182,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_FSYNC:
     case LNR_FDATASYNC: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_FILE ||
-            !p->ofile[fd]->inode) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_FILE ||
+            !proc_get_file(p, fd)->inode) {
             ret = -EBADF;
             break;
         }
-        struct inode *in = p->ofile[fd]->inode;
+        struct inode *in = proc_get_file(p, fd)->inode;
         if (in->mount) {
             struct pc_key key = { in->mount, in->ino };
             ret = pagecache_sync_key(key);
@@ -1841,12 +2291,16 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     }
 
     case LNR_KILL:
-    case LNR_TKILL:
         ret = proc_kill((pid_t)a0, (int)a1);
         break;
 
+    case LNR_TKILL:
+        /* tkill(tid, sig) is tgkill(caller's tgid, tid, sig) */
+        ret = proc_tgkill(p->tgid, (pid_t)a0, (int)a1);
+        break;
+
     case LNR_TGKILL:
-        ret = proc_kill((pid_t)a1, (int)a2);
+        ret = proc_tgkill((pid_t)a0, (pid_t)a1, (int)a2);
         break;
 
     case LNR_RT_SIGACTION: {
@@ -1861,10 +2315,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         }
         if (a2 != 0) {
             struct linux_sigaction old_sa;
-            old_sa.sa_handler  = p->sig_handlers[sig];
-            old_sa.sa_flags    = p->sig_act_flags[sig] | SA_RESTORER;
-            old_sa.sa_restorer = (void *)(uintptr_t)p->sig_restorer[sig];
-            old_sa.sa_mask     = p->sig_sa_mask[sig];
+            old_sa.sa_handler  = p->sighand->sig_handlers[sig];
+            old_sa.sa_flags    = p->sighand->sig_act_flags[sig];
+            old_sa.sa_restorer = NULL;
+            old_sa.sa_mask     = p->sighand->sig_sa_mask[sig];
             if (copy_to_user(p, a2, &old_sa, sizeof(old_sa)) < 0) {
                 ret = -EFAULT;
                 break;
@@ -1876,10 +2330,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 ret = -EFAULT;
                 break;
             }
-            p->sig_handlers[sig] = new_sa.sa_handler;
-            p->sig_act_flags[sig] = new_sa.sa_flags;
-            p->sig_sa_mask[sig]   = new_sa.sa_mask;
-            p->sig_restorer[sig]  = (uint64_t)(uintptr_t)new_sa.sa_restorer;
+            p->sighand->sig_handlers[sig] = new_sa.sa_handler;
+            /* Like Linux before arm64 5.10: SA_RESTORER is ignored (and never
+             * reported back, so a program restoring a saved action cannot
+             * resurrect a stale restorer pointer). */
+            p->sighand->sig_act_flags[sig] = new_sa.sa_flags & ~(uint64_t)SA_RESTORER;
+            p->sighand->sig_sa_mask[sig]   = new_sa.sa_mask;
         }
         ret = 0;
         break;
@@ -1918,7 +2374,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = -EINVAL;
             break;
         }
-        uint64_t mask = sig_actionable_mask(p);
+        /* Pending = thread-directed + process-directed (unfiltered) */
+        uint64_t mask = p->sig_pending | p->leader->sig_pending_grp;
         ret = copy_to_user(p, a0, &mask, sizeof(mask)) < 0 ? -EFAULT : 0;
         break;
     }
@@ -1998,6 +2455,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case LNR_GETPID:
+        ret = p->tgid;
+        break;
+
     case LNR_GETTID:
         ret = p->pid;
         break;
@@ -2013,9 +2473,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         ret = 0;
         break;
 
-    case LNR_UMASK:
-        ret = 022;
+    case LNR_UMASK: {
+        uint32_t old = proc_get_umask(p);
+        proc_set_umask(p, (uint32_t)(a0 & 0777));
+        ret = (int64_t)old;
         break;
+    }
 
     case LNR_UNAME: {
         struct linux_utsname u;
@@ -2059,14 +2522,35 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case LNR_CLONE: {
-        /* Standard fork()/vfork() via clone() */
-        pid_t cpid = proc_fork(tf);
-        ret = cpid;
+        /* clone(flags, newsp, parent_tid, tls, child_tid) on aarch64:
+         * fork()/vfork()/posix_spawn and pthread_create */
+        uint64_t flags = a0;
+        static const uint64_t UNSUPPORTED =
+            CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER |
+            CLONE_NEWPID | CLONE_NEWNET | CLONE_PARENT | CLONE_PIDFD |
+            0x2000UL /* CLONE_PTRACE */ | 0x00800000UL /* CLONE_UNTRACED */;
+        if (flags & UNSUPPORTED) {
+            ret = -EINVAL;
+            break;
+        }
+        if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) {
+            ret = -EINVAL;
+            break;
+        }
+        if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) {
+            ret = -EINVAL;
+            break;
+        }
+        if ((flags & CLONE_THREAD) && (flags & CLONE_SIGNAL_MASK) != 0) {
+            ret = -EINVAL; /* threads must not signal the group on exit */
+            break;
+        }
+        ret = proc_clone(tf, flags, a1, a2, a3, a4);
         break;
     }
 
     case LNR_CLONE3:
-        ret = -ENOSYS; /* threads arrive in the next track */
+        ret = -ENOSYS; /* glibc falls back to clone(2) */
         break;
 
     case LNR_EXECVE: {
@@ -2082,11 +2566,14 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         int status = 0;
         pid_t r = proc_waitpid((pid_t)a0, &status, (int)a2);
         if (r > 0 && a1 != 0) {
-            /* Convert Malix exit status to the Linux wait status encoding;
-             * stopped (0x7F00|sig) and continued (0xFFFF) already match. */
+            /* Convert the Malix wait status to the Linux one: exit code in
+             * bits 15..8, death signal in bits 6..0 (a stop is 0x7f there
+             * with the stop signal above it), continued 0xffff. */
             int wstatus;
-            if (WIFSTOPPED(status) || status == 0xFFFF) {
+            if (status == 0xFFFF) {
                 wstatus = status;
+            } else if (WIFSTOPPED(status)) {
+                wstatus = ((status & 0x7F) << 8) | 0x7F;
             } else if (status >= 128 && status < 160) {
                 wstatus = status - 128; /* killed by signal */
             } else {
@@ -2150,8 +2637,19 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_SOCKET: {
         int domain = (int)a0;
-        if (domain == 2 /* AF_INET */) {
-            struct socket *s = sock_create(domain, (int)a1, (int)a2);
+        if (domain == 2 /* AF_INET */ || domain == 16 /* AF_NETLINK */) {
+            /* SOCK_CLOEXEC (0x80000) / SOCK_NONBLOCK (0x800) travel in the
+             * type argument's high bits (Linux); the kind is the low nibble */
+            ret = sock_create_and_install(p, domain, (int)(a1 & 0xFU), (int)a2,
+                                          (uint32_t)(a1 & (0x800U | 0x80000U)));
+        } else if (domain == 1 /* AF_UNIX */ || domain == 10 /* AF_INET6: no */) {
+            if (domain == 10) {
+                ret = -EAFNOSUPPORT;
+                break;
+            }
+            /* AF_UNIX: socket objects exist (socketpair-only semantics);
+             * path-based connect fails with ECONNREFUSED */
+            struct socket *s = sock_create(-1 /* unix */, (int)a1 & 0xFF, 0);
             if (!s) {
                 ret = -ENOMEM;
                 break;
@@ -2162,7 +2660,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 ret = -EMFILE;
                 break;
             }
-            int fd = proc_alloc_fd(p, f);
+            int fd = proc_alloc_fd(f);
             if (fd < 0) {
                 fs_close(f);
                 ret = fd;
@@ -2170,28 +2668,354 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             }
             ret = fd;
         } else {
-            /* AF_UNIX and other families are not provided; fail fast so
-             * bash's socket probes never block */
+            /* Other families are not provided; fail fast so bash's socket
+             * probes never block */
             ret = -EAFNOSUPPORT;
         }
         break;
     }
 
-    case LNR_SOCKETPAIR:
-        ret = -ENOSYS;
+    case LNR_SOCKETPAIR: {
+        /* socketpair(domain, type, proto, fds[2]): AF_UNIX, SOCK_STREAM */
+        int domain = (int)a0;
+        int type = (int)a1 & 0xFF;
+        if (domain != 1 || type != SOCK_STREAM) {
+            ret = -EOPNOTSUPP;
+            break;
+        }
+        struct socket *sa = NULL;
+        struct socket *sb = NULL;
+        int rc = sock_pair_create(&sa, &sb);
+        if (rc < 0) {
+            ret = rc;
+            break;
+        }
+        struct file *fa = fs_file_from_socket(sa);
+        struct file *fb = fs_file_from_socket(sb);
+        if (!fa || !fb) {
+            if (fa) fs_close(fa);
+            if (fb) fs_close(fb);
+            ret = -EMFILE;
+            break;
+        }
+        int fds[2];
+        fds[0] = proc_alloc_fd(fa);
+        fds[1] = proc_alloc_fd(fb);
+        if (fds[0] < 0 || fds[1] < 0) {
+            if (fds[0] >= 0) proc_close_fd(p, fds[0]);
+            fs_close(fb);
+            fs_close(fa);
+            ret = -EMFILE;
+            break;
+        }
+        if (copy_to_user(p, a3, fds, sizeof(fds)) < 0) {
+            proc_close_fd(p, fds[0]);
+            proc_close_fd(p, fds[1]);
+            ret = -EFAULT;
+            break;
+        }
+        ret = 0;
         break;
+    }
 
-    case LNR_CONNECT: {
-        int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+    case LNR_EPOLL_CREATE1: {
+        if ((a0 & ~0x80000U) != 0) {
+            ret = -EINVAL;
+            break;
+        }
+        struct linux_epoll *ep = epoll_create_obj();
+        if (!ep) {
+            ret = -ENOMEM;
+            break;
+        }
+        struct file *f = fs_file_alloc_epoll(ep);
+        if (!f) {
+            kfree(ep);
+            ret = -EMFILE;
+            break;
+        }
+        int fd = proc_alloc_fd(f);
+        if (fd < 0) {
+            fs_close(f);
+            ret = fd;
+            break;
+        }
+        if (a0 & 0x80000U) { /* EPOLL_CLOEXEC */
+            p->fdtab->fd_cloexec |= (1ULL << fd);
+        }
+        ret = fd;
+        break;
+    }
+
+    case LNR_EPOLL_CTL: {
+        int epfd = (int)a0;
+        struct file *f = proc_get_file(p, epfd);
+        if (!f || f->type != FT_EPOLL || !f->epoll) {
             ret = -EBADF;
             break;
         }
+        struct linux_epoll *ep = f->epoll;
+        int op = (int)a1;
+        int fd = (int)a2;
+        uint32_t req_events = 0;
+        uint64_t data = 0;
+        if (op != EPOLL_CTL_DEL) {
+            struct linux_epoll_event ev;
+            if (copy_from_user(p, &ev, a3, sizeof(ev)) < 0) {
+                ret = -EFAULT;
+                break;
+            }
+            if (ev.events & ~(0xD000001FU)) {
+                /* unknown event bits */
+                ret = -EINVAL;
+                break;
+            }
+            req_events = ev.events;
+            data = ev.data;
+        }
+        spin_lock(&ep->lock);
+        int idx = -1;
+        for (int i = 0; i < ep->nitems; i++) {
+            if (ep->items[i].fd == fd) {
+                idx = i;
+                break;
+            }
+        }
+        int rc = 0;
+        if (op == EPOLL_CTL_ADD) {
+            if (idx >= 0) {
+                rc = -EEXIST;
+            } else if (ep->nitems >= LINUX_EP_MAX_ITEMS) {
+                rc = -ENOMEM;
+            } else {
+                ep->items[ep->nitems].fd = fd;
+                ep->items[ep->nitems].events = req_events;
+                ep->items[ep->nitems].data = data;
+                ep->nitems++;
+            }
+        } else if (op == EPOLL_CTL_MOD) {
+            if (idx < 0) {
+                rc = -ENOENT;
+            } else {
+                ep->items[idx].events = req_events;
+                ep->items[idx].data = data;
+            }
+        } else if (op == EPOLL_CTL_DEL) {
+            if (idx < 0) {
+                rc = -ENOENT;
+            } else {
+                ep->items[idx] = ep->items[ep->nitems - 1];
+                ep->nitems--;
+            }
+        } else {
+            rc = -EINVAL;
+        }
+        spin_unlock(&ep->lock);
+        ret = rc;
+        break;
+    }
+
+    case LNR_EPOLL_PWAIT: {
+        /* epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, size) */
+        int ms = (int)(int32_t)a3;
+        uint64_t deadline;
+        if (ms < 0) {
+            deadline = UINT64_MAX;
+        } else {
+            deadline = rel_ns_to_deadline((uint64_t)ms * 1000000UL);
+        }
+        ret = do_epoll_pwait(p, (int)a0, a1, (int)a2, deadline, a4, false);
+        break;
+    }
+
+    case LNR_EPOLL_PWAIT2: {
+        /* epoll_pwait2(epfd, events, maxevents, timespec, sigmask, size) */
+        uint64_t deadline = UINT64_MAX;
+        if (a3 != 0) {
+            struct linux_timespec ts;
+            if (copy_from_user(p, &ts, a3, sizeof(ts)) < 0) {
+                ret = -EFAULT;
+                break;
+            }
+            uint64_t ns = (uint64_t)(ts.tv_sec > 0 ? ts.tv_sec : 0) * 1000000000UL +
+                          (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
+            deadline = rel_ns_to_deadline(ns);
+        }
+        ret = do_epoll_pwait(p, (int)a0, a1, (int)a2, deadline, a4, false);
+        break;
+    }
+
+    case LNR_BIND: {
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
+        if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
+            /* sockaddr_nl { family, pad, pid, groups }: 12 bytes */
+            uint8_t nl[12];
+            if (a2 < sizeof(nl)) { ret = -EINVAL; break; }
+            if (copy_from_user(p, nl, a1, sizeof(nl)) < 0) { ret = -EFAULT; break; }
+            uint32_t pid = (uint32_t)nl[4] | ((uint32_t)nl[5] << 8) |
+                           ((uint32_t)nl[6] << 16) | ((uint32_t)nl[7] << 24);
+            ret = sock_netlink_bind(f->sock, pid, (uint32_t)p->pid);
+            break;
+        }
+        /* sockaddr_in { family, port(be16), ip(be32) } */
+        uint8_t sa[8];
+        if (copy_from_user(p, sa, a1, sizeof(sa)) < 0) { ret = -EFAULT; break; }
+        uint16_t port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
+        uint32_t ip = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) |
+                      ((uint32_t)sa[6] << 8) | sa[7];
+        ret = sock_bind(f->sock, ip, port);
+        break;
+    }
+
+    case LNR_LISTEN: {
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
+        ret = sock_listen(f->sock, (int)a1);
+        break;
+    }
+
+    case LNR_ACCEPT:
+        ret = do_accept(p, (int)a0, a1, a2, 0);
+        break;
+
+    case LNR_ACCEPT4:
+        ret = do_accept(p, (int)a0, a1, a2, (uint32_t)a3);
+        break;
+
+    case LNR_SENDTO:
+    case LNR_SENDMSG:
+    case LNR_SENDMMSG: {
+        int fd = (int)a0;
+        if (!sock_file_of(p, fd)) { ret = -ENOTSOCK; break; }
+        if (num == LNR_SENDMMSG) {
+            /* sendmmsg(fd, struct mmsghdr[], vlen, flags): several sendmsg()
+             * calls; returns how many went out.  (glibc's resolver uses it
+             * even for a single query.)  struct mmsghdr = msghdr + len. */
+            uint32_t vlen = (uint32_t)a2;
+            if (vlen == 0 || vlen > 64) { ret = -EINVAL; break; }
+            uint32_t sent = 0;
+            while (sent < vlen) {
+                struct linux_msghdr mh;
+                uint64_t hdr_va = a1 + (uint64_t)sent * (sizeof(mh) + 8U);
+                if (copy_from_user(p, &mh, hdr_va, sizeof(mh)) < 0) {
+                    ret = sent > 0 ? (int64_t)sent : -EFAULT;
+                    break;
+                }
+                if (mh.msg_controllen != 0) {
+                    ret = sent > 0 ? (int64_t)sent : -EOPNOTSUPP;
+                    break;
+                }
+                int64_t n = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
+                if (n < 0) {
+                    ret = sent > 0 ? (int64_t)sent : n;
+                    break;
+                }
+                uint32_t len32 = (uint32_t)n;
+                copy_to_user(p, hdr_va + sizeof(mh), &len32, sizeof(len32));
+                sent++;
+            }
+            if (sent == vlen) {
+                ret = (int64_t)sent;
+            }
+            break;
+        }
+        if (num == LNR_SENDMSG) {
+            struct linux_msghdr mh;
+            if (copy_from_user(p, &mh, a1, sizeof(mh)) < 0) { ret = -EFAULT; break; }
+            if (mh.msg_controllen != 0) { ret = -EOPNOTSUPP; break; }
+            ret = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
+        } else {
+            ret = write_with_sigpipe(p, fd, a1, (size_t)a2);
+        }
+        break;
+    }
+
+    case LNR_RECVFROM:
+    case LNR_RECVMSG: {
+        int fd = (int)a0;
+        if (!sock_file_of(p, fd)) { ret = -ENOTSOCK; break; }
+        if (num == LNR_RECVMSG) {
+            struct linux_msghdr mh;
+            if (copy_from_user(p, &mh, a1, sizeof(mh)) < 0) { ret = -EFAULT; break; }
+            int64_t n = do_recvmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
+            if (n >= 0 && mh.msg_name != 0 && mh.msg_namelen >= 16) {
+                struct linux_sockaddr sa;
+                memset(&sa, 0, sizeof(sa));
+                sa.sa_family = 2;
+                copy_to_user(p, (uint64_t)mh.msg_name, &sa, sizeof(sa));
+            }
+            ret = n;
+        } else {
+            ret = sys_read(p, fd, a1, (size_t)a2);
+        }
+        break;
+    }
+
+    case LNR_SETSOCKOPT:
+        ret = do_setsockopt(p, (int)a0, (int)a1, (int)a2);
+        break;
+
+    case LNR_GETSOCKOPT:
+        ret = do_getsockopt(p, (int)a0, (int)a1, (int)a2, a3, a4);
+        break;
+
+    case LNR_GETSOCKNAME: {
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
+        if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
+            uint8_t nl[12];
+            memset(nl, 0, sizeof(nl));
+            nl[0] = 16; /* AF_NETLINK */
+            uint32_t pid = sock_netlink_pid(f->sock);
+            nl[4] = (uint8_t)pid; nl[5] = (uint8_t)(pid >> 8);
+            nl[6] = (uint8_t)(pid >> 16); nl[7] = (uint8_t)(pid >> 24);
+            ret = copy_to_user(p, a1, nl, sizeof(nl)) < 0 ? -EFAULT : 0;
+            if (ret == 0 && a2) {
+                uint32_t sl = sizeof(nl);
+                copy_to_user(p, a2, &sl, sizeof(sl));
+            }
+            break;
+        }
+        struct linux_sockaddr sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_family = 2;
+        uint16_t lport = sock_get_local_port(f->sock);
+        sa.sa_data[0] = (char)(lport >> 8);
+        sa.sa_data[1] = (char)(lport & 0xFF);
+        copy_to_user(p, a1, &sa, sizeof(sa));
+        uint32_t sl = 16;
+        if (a2) copy_to_user(p, a2, &sl, sizeof(sl));
+        ret = 0;
+        break;
+    }
+
+    case LNR_SHUTDOWN: {
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
+        ret = sock_shutdown(f->sock, (int)a1);
+        break;
+    }
+
+    case LNR_CONNECT: {
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
         if (!net_has_link()) {
             ret = -ENETUNREACH; /* fail fast: bash probes sockets at startup */
             break;
         }
-        ret = sock_connect(p->ofile[fd]->sock, (uint32_t)a1, (uint16_t)a2);
+        /* connect(fd, const struct sockaddr *, socklen_t): the Malix-ABI
+         * syscall takes (ip, port) instead, which is what this case used to
+         * forward -- the pointer as an address, the length as a port */
+        if (a2 < 8) { ret = -EINVAL; break; }
+        uint8_t sa[8]; /* sockaddr_in { family, port(be16), ip(be32) } */
+        if (copy_from_user(p, sa, a1, sizeof(sa)) < 0) { ret = -EFAULT; break; }
+        uint16_t family = (uint16_t)(sa[0] | ((uint16_t)sa[1] << 8));
+        if (family != 2) { ret = -EAFNOSUPPORT; break; }
+        uint16_t port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
+        uint32_t ip = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) |
+                      ((uint32_t)sa[6] << 8) | sa[7];
+        ret = sock_connect(f->sock, ip, port);
         break;
     }
 

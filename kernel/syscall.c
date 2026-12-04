@@ -3,6 +3,7 @@
 #include "elf.h"
 #include "kmalloc.h"
 #include "fs.h"
+#include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
 #include "mmu.h"
@@ -11,6 +12,8 @@
 #include "proc.h"
 #include "psci.h"
 #include "smp.h"
+#include "pagecache.h"
+#include "spinlock.h"
 #include "timer.h"
 #include "vm.h"
 
@@ -25,7 +28,7 @@ int copy_from_user(struct proc *p, void *kdst, uint64_t uva, size_t len) {
             /* Fault the page in if it lives in a lazy VMA (e.g. the stack) */
             vm_ensure_mapped(p, uva + done, false);
         }
-        uint64_t pa = mmu_lookup_pa(p->pagetable, uva + done);
+        uint64_t pa = mmu_lookup_pa(p->mm->pagetable, uva + done);
         if (!pa) {
             return -EFAULT;
         }
@@ -48,14 +51,19 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
             /* Fault the page in (allocating / COW-breaking as needed) */
             vm_ensure_mapped(p, uva + done, true);
         }
-        uint64_t pa = mmu_lookup_pa_write(p->pagetable, uva + done);
+        uint64_t pa = mmu_lookup_pa_write(p->mm->pagetable, uva + done);
         if (!pa) {
             if (is_cur && vm_handle_fault(p, uva + done, true, false) == 0) {
-                pa = mmu_lookup_pa_write(p->pagetable, uva + done);
+                pa = mmu_lookup_pa_write(p->mm->pagetable, uva + done);
             }
             if (!pa) {
                 return -EFAULT;
             }
+        }
+        if (pagecache_owns_pa(pa)) {
+            /* A kernel write into a MAP_SHARED file page bypasses the
+             * fault-time dirty marking: record it so writeback keeps it */
+            pagecache_mark_dirty((void *)PHYS_TO_VIRT(pa & PAGE_MASK));
         }
         size_t chunk = PAGE_SIZE - ((uva + done) & (PAGE_SIZE - 1UL));
         if (chunk > len - done) {
@@ -73,7 +81,7 @@ int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t max_len)
         if (is_cur) {
             vm_ensure_mapped(p, uva + i, false);
         }
-        uint64_t pa = mmu_lookup_pa(p->pagetable, uva + i);
+        uint64_t pa = mmu_lookup_pa(p->mm->pagetable, uva + i);
         if (!pa) {
             return -EFAULT;
         }
@@ -134,7 +142,7 @@ int64_t sys_exec_impl(struct proc *p, uint64_t path_va, uint64_t argv_va) {
 }
 
 int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
-    if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+    if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
         return -EBADF;
     }
     if (count == 0) {
@@ -148,7 +156,7 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         if (chunk > sizeof(kbuf)) {
             chunk = sizeof(kbuf);
         }
-        ssize_t n = fs_read(p->ofile[fd], kbuf, chunk);
+        ssize_t n = fs_read(proc_get_file(p, fd), kbuf, chunk);
         if (n < 0) {
             return total > 0 ? total : n;
         }
@@ -160,8 +168,8 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         }
         total += n;
         /* Interactive console, pipe, or socket returns as soon as data is available */
-        if (p->ofile[fd]->type == FT_DEV || p->ofile[fd]->type == FT_PIPE ||
-            p->ofile[fd]->type == FT_SOCK || (size_t)n < chunk) {
+        if (proc_get_file(p, fd)->type == FT_DEV || proc_get_file(p, fd)->type == FT_PIPE ||
+            proc_get_file(p, fd)->type == FT_SOCK || (size_t)n < chunk) {
             break;
         }
     }
@@ -169,7 +177,7 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
 }
 
 int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
-    if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+    if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
         return -EBADF;
     }
     if (count == 0) {
@@ -186,7 +194,7 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         if (copy_from_user(p, kbuf, buf_va + (uint64_t)total, chunk) < 0) {
             return total > 0 ? total : -EFAULT;
         }
-        ssize_t n = fs_write(p->ofile[fd], kbuf, chunk);
+        ssize_t n = fs_write(proc_get_file(p, fd), kbuf, chunk);
         if (n < 0) {
             return total > 0 ? total : n;
         }
@@ -199,24 +207,41 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
 }
 
 /* Lazy brk: only adjusts the brk cursor and the heap VMA; pages materialize
- * on first fault. */
+ * on first fault.  vm_brk_resize takes the mm lock itself, so cursor reads
+ * and updates are bracketed without holding it across the call. */
+static uint64_t brk_end_read(struct proc *p) {
+    uint64_t daif = spin_lock_irqsave(&p->mm->lock);
+    uint64_t cur = p->mm->brk_end;
+    spin_unlock_irqrestore(&p->mm->lock, daif);
+    return cur;
+}
+
 int64_t sys_brk_impl(struct proc *p, uint64_t new_brk) {
     if (new_brk == 0) {
-        return (int64_t)p->brk_end;
+        return (int64_t)brk_end_read(p);
     }
-    if (new_brk < p->brk_start || new_brk >= USER_MMAP_BASE) {
-        return (int64_t)p->brk_end;
+    {
+        uint64_t daif = spin_lock_irqsave(&p->mm->lock);
+        bool bad = new_brk < p->mm->brk_start || new_brk >= USER_MMAP_BASE;
+        spin_unlock_irqrestore(&p->mm->lock, daif);
+        if (bad) {
+            return (int64_t)brk_end_read(p);
+        }
     }
 
-    uint64_t old_pg = ALIGN_UP(p->brk_end, PAGE_SIZE);
+    uint64_t old_end = brk_end_read(p);
+    uint64_t old_pg = ALIGN_UP(old_end, PAGE_SIZE);
     uint64_t new_pg = ALIGN_UP(new_brk, PAGE_SIZE);
 
     if (vm_brk_resize(p, old_pg, new_pg) < 0) {
-        return (int64_t)p->brk_end;
+        return (int64_t)brk_end_read(p);
     }
 
-    p->brk_end = new_brk;
-    return (int64_t)p->brk_end;
+    uint64_t daif = spin_lock_irqsave(&p->mm->lock);
+    p->mm->brk_end = new_brk;
+    uint64_t cur = p->mm->brk_end;
+    spin_unlock_irqrestore(&p->mm->lock, daif);
+    return (int64_t)cur;
 }
 
 /* mmap(addr, len, prot, flags[, fd, offset]) — anonymous and file-backed
@@ -312,12 +337,12 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         int err = 0;
-        struct file *f = fs_open(p->cwd, path, (uint32_t)a1, &err);
+        struct file *f = fs_open(proc_get_cwd(p), path, (uint32_t)a1, &err);
         if (!f) {
             ret = err;
             break;
         }
-        int fd = proc_alloc_fd(p, f);
+        int fd = proc_alloc_fd(f);
         if (fd < 0) {
             fs_close(f);
             ret = fd;
@@ -329,12 +354,11 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_CLOSE: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
             ret = -EBADF;
             break;
         }
-        fs_close(p->ofile[fd]);
-        p->ofile[fd] = NULL;
+        proc_close_fd(p, (int)fd);
         ret = 0;
         break;
     }
@@ -346,7 +370,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         struct malix_stat st;
-        int rc = fs_stat_path(p->cwd, path, &st);
+        int rc = fs_stat_path(proc_get_cwd(p), path, &st);
         if (rc == 0) {
             if (copy_to_user(p, a1, &st, sizeof(st)) < 0) {
                 rc = -EFAULT;
@@ -358,12 +382,12 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_READDIR: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
             ret = -EBADF;
             break;
         }
         struct malix_dirent de;
-        int rc = fs_readdir_idx(p->ofile[fd], (uint32_t)a1, &de);
+        int rc = fs_readdir_idx(proc_get_file(p, fd), (uint32_t)a1, &de);
         if (rc > 0) {
             if (copy_to_user(p, a2, &de, sizeof(de)) < 0) {
                 rc = -EFAULT;
@@ -379,7 +403,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EFAULT;
             break;
         }
-        ret = fs_mkdir(p->cwd, path);
+        ret = fs_mkdir(proc_get_cwd(p), path);
         break;
     }
 
@@ -389,7 +413,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EFAULT;
             break;
         }
-        ret = fs_unlink(p->cwd, path);
+        ret = fs_unlink(proc_get_cwd(p), path);
         break;
     }
 
@@ -399,7 +423,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EFAULT;
             break;
         }
-        struct inode *in = fs_resolve(p->cwd, path);
+        struct inode *in = fs_resolve(proc_get_cwd(p), path);
         if (!in) {
             ret = -ENOENT;
             break;
@@ -409,10 +433,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -ENOTDIR;
             break;
         }
-        if (p->cwd) {
-            fs_inode_put(p->cwd);
-        }
-        p->cwd = in;
+        proc_set_cwd(p, in);
         ret = 0;
         break;
     }
@@ -423,7 +444,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         if (sz > sizeof(buf)) {
             sz = sizeof(buf);
         }
-        int rc = fs_get_path(p->cwd, buf, sz);
+        int rc = fs_get_path(proc_get_cwd(p), buf, sz);
         if (rc == 0) {
             size_t len = strlen(buf) + 1;
             if (copy_to_user(p, a0, buf, len) < 0) {
@@ -437,7 +458,7 @@ void syscall_dispatch(struct trap_frame *tf) {
     case SYS_DUP2: {
         int oldfd = (int)a0;
         int newfd = (int)a1;
-        if (oldfd < 0 || oldfd >= NOFILE || !p->ofile[oldfd] ||
+        if (oldfd < 0 || oldfd >= NOFILE || !proc_get_file(p, oldfd) ||
             newfd < 0 || newfd >= NOFILE) {
             ret = -EBADF;
             break;
@@ -446,10 +467,8 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = newfd;
             break;
         }
-        if (p->ofile[newfd]) {
-            fs_close(p->ofile[newfd]);
-        }
-        p->ofile[newfd] = fs_file_dup(p->ofile[oldfd]);
+        proc_close_fd(p, newfd);
+        proc_set_file(p, newfd, fs_file_dup(proc_get_file(p, oldfd)));
         ret = newfd;
         break;
     }
@@ -463,17 +482,17 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         int fds[2];
-        fds[0] = proc_alloc_fd(p, rf);
+        fds[0] = proc_alloc_fd(rf);
         if (fds[0] < 0) {
             fs_close(rf);
             fs_close(wf);
             ret = fds[0];
             break;
         }
-        fds[1] = proc_alloc_fd(p, wf);
+        fds[1] = proc_alloc_fd(wf);
         if (fds[1] < 0) {
             fs_close(rf);
-            p->ofile[fds[0]] = NULL;
+            proc_set_file(p, fds[0], NULL);
             fs_close(wf);
             ret = fds[1];
             break;
@@ -481,8 +500,8 @@ void syscall_dispatch(struct trap_frame *tf) {
         if (copy_to_user(p, a0, fds, sizeof(fds)) < 0) {
             fs_close(rf);
             fs_close(wf);
-            p->ofile[fds[0]] = NULL;
-            p->ofile[fds[1]] = NULL;
+            proc_set_file(p, fds[0], NULL);
+            proc_set_file(p, fds[1], NULL);
             ret = -EFAULT;
             break;
         }
@@ -523,12 +542,12 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_FSYNC: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_FILE ||
-            !p->ofile[fd]->inode) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_FILE ||
+            !proc_get_file(p, fd)->inode) {
             ret = -EBADF;
             break;
         }
-        struct inode *in = p->ofile[fd]->inode;
+        struct inode *in = proc_get_file(p, fd)->inode;
         if (in->mount) {
             struct pc_key key = { in->mount, in->ino };
             ret = pagecache_sync_key(key);
@@ -582,8 +601,8 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EINVAL;
             break;
         }
-        uint64_t old = p->sig_handlers[sig];
-        p->sig_handlers[sig] = handler;
+        uint64_t old = p->sighand->sig_handlers[sig];
+        p->sighand->sig_handlers[sig] = handler;
         ret = (int64_t)old;
         break;
     }
@@ -594,11 +613,11 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_IOCTL: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
             ret = -EBADF;
             break;
         }
-        ret = fs_ioctl(p->ofile[fd], (uint32_t)a1, a2);
+        ret = fs_ioctl(proc_get_file(p, fd), (uint32_t)a1, a2);
         break;
     }
 
@@ -656,13 +675,18 @@ void syscall_dispatch(struct trap_frame *tf) {
         if (max > NPROC) {
             max = NPROC;
         }
-        struct malix_procinfo info[NPROC];
-        int count = proc_list(info, max);
-        if (count > 0 && copy_to_user(p, a0, info, (size_t)count * sizeof(info[0])) < 0) {
-            ret = -EFAULT;
+        /* NPROC entries no longer fit a 16 KiB kernel stack */
+        struct malix_procinfo *info = kmalloc((size_t)max * sizeof(*info));
+        if (!info) {
+            ret = -ENOMEM;
             break;
         }
+        int count = proc_list(info, max);
         ret = count;
+        if (count > 0 && copy_to_user(p, a0, info, (size_t)count * sizeof(*info)) < 0) {
+            ret = -EFAULT;
+        }
+        kfree(info);
         break;
     }
 
@@ -694,7 +718,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EMFILE;
             break;
         }
-        int fd = proc_alloc_fd(p, f);
+        int fd = proc_alloc_fd(f);
         if (fd < 0) {
             fs_close(f);
             ret = fd;
@@ -706,34 +730,34 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_BIND: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_SOCK) {
             ret = -EBADF;
             break;
         }
-        ret = sock_bind(p->ofile[fd]->sock, (uint32_t)a1, (uint16_t)a2);
+        ret = sock_bind(proc_get_file(p, fd)->sock, (uint32_t)a1, (uint16_t)a2);
         break;
     }
 
     case SYS_LISTEN: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_SOCK) {
             ret = -EBADF;
             break;
         }
-        ret = sock_listen(p->ofile[fd]->sock, (int)a1);
+        ret = sock_listen(proc_get_file(p, fd)->sock, (int)a1);
         break;
     }
 
     case SYS_ACCEPT: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_SOCK) {
             ret = -EBADF;
             break;
         }
         uint32_t pip = 0;
         uint16_t pport = 0;
         int err = 0;
-        struct socket *cs = sock_accept(p->ofile[fd]->sock, &pip, &pport, &err);
+        struct socket *cs = sock_accept(proc_get_file(p, fd)->sock, &pip, &pport, &err, (proc_get_file(p, fd)->flags & O_NONBLOCK) != 0);
         if (!cs) {
             ret = err < 0 ? err : -EIO;
             break;
@@ -744,7 +768,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EMFILE;
             break;
         }
-        int cfd = proc_alloc_fd(p, cf);
+        int cfd = proc_alloc_fd(cf);
         if (cfd < 0) {
             fs_close(cf);
             ret = cfd;
@@ -758,11 +782,11 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     case SYS_CONNECT: {
         int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_SOCK) {
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_SOCK) {
             ret = -EBADF;
             break;
         }
-        ret = sock_connect(p->ofile[fd]->sock, (uint32_t)a1, (uint16_t)a2);
+        ret = sock_connect(proc_get_file(p, fd)->sock, (uint32_t)a1, (uint16_t)a2);
         break;
     }
 

@@ -98,6 +98,9 @@ KERNEL_C_SRCS := \
 	kernel/proc.c \
 	kernel/elf.c \
 	kernel/fs.c \
+	kernel/tty.c \
+	kernel/futex.c \
+	kernel/poll.c \
 	kernel/ext2.c \
 	kernel/procfs.c \
 	kernel/syscall.c \
@@ -120,7 +123,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
-        test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
+        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -190,6 +193,9 @@ test-busybox: build
 
 test-dyn: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-dyn
+
+test-python: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-python
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -270,6 +276,12 @@ test-busybox: $(KERNEL_ELF)
 test-dyn: $(KERNEL_ELF)
 	python3 scripts/test_dyn.py $(KERNEL_ELF)
 
+# The threading stages only reveal their races with real parallelism: the
+# suite runs on one vCPU and again on four.
+test-python: $(KERNEL_ELF)
+	python3 scripts/test_python.py $(KERNEL_ELF)
+	python3 scripts/test_python.py $(KERNEL_ELF) --smp4
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -283,7 +295,7 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-fdt test-image test-raspi4
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-fdt test-image test-raspi4
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)

@@ -5,6 +5,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "pci.h"
+#include "poll.h"
 #include "proc.h"
 #include "spinlock.h"
 #include "timer.h"
@@ -16,6 +17,13 @@ static struct spinlock net_lock = SPINLOCK_INIT;
 #define NET_LOCAL_IP    IPV4_ADDR(10, 0, 2, 15)
 #define NET_NETMASK_IP  IPV4_ADDR(255, 255, 255, 0)
 #define NET_GATEWAY_IPV IPV4_ADDR(10, 0, 2, 2)
+
+#define SOCK_RAW      3 /* Linux socket(2) kind of AF_NETLINK sockets */
+#define SOCK_NETLINK  4 /* kernel-internal socket kind (see netlink_send) */
+#ifndef AF_NETLINK
+#define AF_NETLINK    16
+#endif
+#define NETLINK_ROUTE 0
 
 #define ETH_TYPE_IPV4  0x0800U
 #define ETH_TYPE_ARP   0x0806U
@@ -138,17 +146,22 @@ enum tcp_state {
     TCP_SYN_RCVD,
     TCP_ESTABLISHED,
     TCP_CLOSE_WAIT,
-    TCP_FIN_WAIT,
+    TCP_FIN_WAIT,   /* closed by the app, our FIN sent, waiting for the peer's */
+    TCP_TIME_WAIT,  /* both FINs seen: the slot lingers briefly for retransmits */
 };
 
 struct socket {
     bool           used;
-    int            type; /* SOCK_STREAM or SOCK_DGRAM */
+    int            type; /* SOCK_STREAM, SOCK_DGRAM or SOCK_UNIX */
     enum tcp_state state;
     uint32_t       local_ip;
     uint16_t       local_port;
     uint32_t       remote_ip;
     uint16_t       remote_port;
+
+    /* AF_UNIX socketpair: bidirectional byte channel to the peer */
+    struct socket *unix_peer;
+    bool           peer_dead; /* peer closed its end */
 
     uint32_t       snd_nxt;
     uint32_t       rcv_nxt;
@@ -158,6 +171,13 @@ struct socket {
     uint8_t       *rx_buf;
     uint32_t       rx_rpos;
     uint32_t       rx_wpos;
+
+    uint32_t       nl_pid; /* AF_NETLINK port id (0 until bound) */
+
+    /* Lingering close: the app dropped the socket, the slot stays until the
+     * peer has answered our FIN (see sock_close) or close_tick times out */
+    bool           closing;
+    uint64_t       close_tick;
 
     /* Pending accepted child sockets (for TCP_LISTEN) */
     struct socket *accept_q[ACCEPT_Q_CAP];
@@ -332,9 +352,40 @@ static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
     return false;
 }
 
+static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len);
+static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len,
+                       const struct ipv4_hdr *orig_ip);
+static void handle_icmp(uint32_t src_ip, const uint8_t *pkt, size_t len);
+
 static int send_ipv4(uint32_t dst_ip, uint8_t proto, const void *payload, size_t plen) {
     if (!virtio_net_present() || plen > 1480U) {
         return -EINVAL;
+    }
+    /* Hairpin: datagrams addressed to ourselves (loopback 127.0.0.1 or our
+     * own address) are delivered straight back into the RX path.  The peer
+     * sees the address the sender really talked to (a client that connected
+     * to 127.0.0.1 only accepts replies from 127.0.0.1).  The recursion
+     * terminates: ACKs and echo replies elicit no further reply.  Callers
+     * may hold net_lock; the handlers do not re-acquire it. */
+    if ((dst_ip == my_ip || dst_ip == IPV4_ADDR(127, 0, 0, 1)) &&
+        (proto == IP_PROTO_TCP || proto == IP_PROTO_UDP || proto == IP_PROTO_ICMP)) {
+        uint32_t src = (dst_ip == IPV4_ADDR(127, 0, 0, 1)) ? IPV4_ADDR(127, 0, 0, 1) : my_ip;
+        if (proto == IP_PROTO_TCP) {
+            handle_tcp(src, (const uint8_t *)payload, plen);
+        } else if (proto == IP_PROTO_UDP) {
+            struct ipv4_hdr hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.ver_ihl   = 0x45U;
+            hdr.total_len = htons((uint16_t)(sizeof(hdr) + plen));
+            hdr.ttl       = 64;
+            hdr.proto     = proto;
+            hdr.src_ip    = htonl(src);
+            hdr.dst_ip    = htonl(dst_ip);
+            handle_udp(src, (const uint8_t *)payload, plen, &hdr);
+        } else {
+            handle_icmp(src, (const uint8_t *)payload, plen);
+        }
+        return 0;
     }
     uint8_t dst_mac[6];
     if (!arp_resolve(dst_ip, dst_mac)) {
@@ -391,7 +442,46 @@ static int tcp_send_seg(uint32_t dst_ip, uint16_t sport, uint16_t dport,
     return send_ipv4(dst_ip, IP_PROTO_TCP, seg, total);
 }
 
+#define SOCK_UNIX 3
+
+static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
+                                  bool nonblock);
+static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
+                                  bool nonblock);
+
+#define SOCK_UNIX 3
+
+#define TCP_FIN_WAIT_TICKS 600UL  /* give up on a peer that never finishes */
+#define TCP_TIME_WAIT_TICKS 20UL  /* 200 ms: enough for retransmitted FINs */
+
+/* Free a socket slot that the app already closed (net_lock held or single
+ * threaded caller). */
+static void sock_reap_closed(struct socket *s) {
+    uint8_t *rx_buf = s->rx_buf;
+    memset(s, 0, sizeof(*s));
+    if (rx_buf) {
+        kfree(rx_buf);
+    }
+}
+
+/* Retire lingering sockets whose time is up.  Callers may hold net_lock. */
+static void net_reap_closed(void) {
+    uint64_t now = timer_ticks();
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        struct socket *s = &sockets[i];
+        if (!s->used || !s->closing) {
+            continue;
+        }
+        uint64_t limit = (s->state == TCP_TIME_WAIT) ? TCP_TIME_WAIT_TICKS
+                                                     : TCP_FIN_WAIT_TICKS;
+        if (s->state == TCP_CLOSED || now - s->close_tick >= limit) {
+            sock_reap_closed(s);
+        }
+    }
+}
+
 static struct socket *alloc_sock(int type) {
+    net_reap_closed();
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (!sockets[i].used) {
             struct socket *s = &sockets[i];
@@ -406,6 +496,18 @@ static struct socket *alloc_sock(int type) {
             return s;
         }
     }
+    /* Full: a connection the app closed longest ago yields its slot */
+    struct socket *oldest = NULL;
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        struct socket *s = &sockets[i];
+        if (s->used && s->closing && (!oldest || s->close_tick < oldest->close_tick)) {
+            oldest = s;
+        }
+    }
+    if (oldest) {
+        sock_reap_closed(oldest);
+        return alloc_sock(type);
+    }
     return NULL;
 }
 
@@ -418,6 +520,7 @@ static void sock_rx_push(struct socket *s, const uint8_t *data, size_t len) {
         s->rx_wpos++;
     }
     proc_wakeup(s);
+    sock_notify_poll();
 }
 
 static void handle_arp(const uint8_t *pkt, size_t len) {
@@ -457,10 +560,34 @@ static void handle_icmp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
             ping_got_reply = true;
             proc_wakeup(&ping_chan);
         }
+    } else if (ih->type == 3 && len >= 8U + 20U + sizeof(struct udp_hdr)) {
+        /* Destination unreachable (port closed, usually): the datagram that
+         * triggered it is quoted after the 8-byte header.  Report the error
+         * on the UDP socket that sent it, as Linux does (ECONNREFUSED). */
+        const struct ipv4_hdr *orig = (const struct ipv4_hdr *)(pkt + 8);
+        uint32_t ihl = (uint32_t)(orig->ver_ihl & 0x0FU) * 4U;
+        if (orig->proto != IP_PROTO_UDP || ihl < 20U || len < 8U + ihl + sizeof(struct udp_hdr)) {
+            return;
+        }
+        const struct udp_hdr *ouh = (const struct udp_hdr *)(pkt + 8U + ihl);
+        uint16_t lport = ntohs(ouh->src_port);
+        uint16_t rport = ntohs(ouh->dst_port);
+        uint32_t rip   = ntohl(orig->dst_ip);
+        for (int i = 0; i < MAX_SOCKETS; i++) {
+            struct socket *s = &sockets[i];
+            if (s->used && s->type == SOCK_DGRAM && s->local_port == lport &&
+                s->remote_port == rport && s->remote_ip == rip) {
+                s->reset = true;
+                proc_wakeup(s);
+                poll_wake();
+                break;
+            }
+        }
     }
 }
 
-static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
+static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len,
+                       const struct ipv4_hdr *orig_ip) {
     if (len < sizeof(struct udp_hdr)) {
         return;
     }
@@ -492,6 +619,20 @@ static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
             sock_rx_push(s, payload, plen);
             return;
         }
+    }
+
+    /* Nobody bound to this port: tell the sender (ICMP destination
+     * unreachable / port), quoting the IP header and the UDP header */
+    if (orig_ip) {
+        uint8_t icmp[8 + 20 + sizeof(struct udp_hdr)];
+        memset(icmp, 0, sizeof(icmp));
+        icmp[0] = 3;
+        icmp[1] = 3;
+        memcpy(icmp + 8, orig_ip, 20);
+        memcpy(icmp + 8 + 20, pkt, sizeof(struct udp_hdr));
+        uint16_t ck = htons(checksum16(icmp, sizeof(icmp), 0));
+        memcpy(icmp + 2, &ck, sizeof(ck));
+        send_ipv4(src_ip, IP_PROTO_ICMP, icmp, sizeof(icmp));
     }
 }
 
@@ -547,19 +688,20 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
         child->local_port  = dport;
         child->remote_ip   = src_ip;
         child->remote_port = sport;
-        child->rcv_nxt     = seq + 1U;
-        child->snd_nxt     = tcp_isn;
+        child->rcv_nxt = seq + 1U;
+        uint32_t iss = tcp_isn;
         tcp_isn += 64000U;
-        child->state       = TCP_ESTABLISHED;
+        child->snd_nxt = iss + 1U; /* our SYN consumes a sequence number too */
+        child->state   = TCP_ESTABLISHED;
 
-        /* Send SYN+ACK and advance snd_nxt for our SYN */
-        tcp_send_seg(src_ip, dport, sport, child->snd_nxt, child->rcv_nxt,
+        /* Send SYN+ACK */
+        tcp_send_seg(src_ip, dport, sport, iss, child->rcv_nxt,
                      TCP_SYN | TCP_ACK, NULL, 0);
-        child->snd_nxt += 1U;
 
         listener->accept_q[listener->accept_tail % ACCEPT_Q_CAP] = child;
         listener->accept_tail++;
         proc_wakeup(listener);
+        poll_wake();
         return;
     }
 
@@ -575,6 +717,23 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
         match->peer_closed = true;
         match->state = TCP_CLOSED;
         proc_wakeup(match);
+        poll_wake();
+        return;
+    }
+
+    if (match->closing) {
+        /* The app is gone: complete the shutdown handshake and nothing
+         * more (data is acknowledged and dropped) */
+        if (plen > 0 || (flags & TCP_FIN)) {
+            /* Acknowledge exactly what this segment carried (a retransmitted
+             * FIN gets the same number as the original) */
+            match->rcv_nxt = seq + (uint32_t)plen + ((flags & TCP_FIN) ? 1U : 0U);
+            tcp_send_seg(src_ip, dport, sport, match->snd_nxt, match->rcv_nxt, TCP_ACK, NULL, 0);
+        }
+        if (flags & TCP_FIN) {
+            match->state = TCP_TIME_WAIT;
+            match->close_tick = timer_ticks();
+        }
         return;
     }
 
@@ -584,6 +743,7 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
             match->state = TCP_ESTABLISHED;
             tcp_send_seg(src_ip, dport, sport, match->snd_nxt, match->rcv_nxt, TCP_ACK, NULL, 0);
             proc_wakeup(match);
+            poll_wake();
         }
         return;
     }
@@ -609,6 +769,7 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
             }
             need_ack = true;
             proc_wakeup(match);
+            poll_wake();
         }
         if (need_ack) {
             tcp_send_seg(src_ip, dport, sport, match->snd_nxt, match->rcv_nxt, TCP_ACK, NULL, 0);
@@ -665,8 +826,9 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     } else if (ip->proto == IP_PROTO_TCP) {
         handle_tcp(src_ip, l4, l4_len);
     } else if (ip->proto == IP_PROTO_UDP) {
-        handle_udp(src_ip, l4, l4_len);
+        handle_udp(src_ip, l4, l4_len, ip);
     }
+    net_reap_closed();
     spin_unlock_irqrestore(&net_lock, daif);
 }
 
@@ -965,8 +1127,17 @@ bool net_has_link(void) {
 }
 
 struct socket *sock_create(int domain, int type, int proto) {
-    (void)proto;
-    if (domain != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM)) {
+    bool unix_dom = (domain < 0); /* AF_UNIX: socketpair-style objects */
+    if (!unix_dom && domain != AF_INET && domain != AF_NETLINK) {
+        return NULL;
+    }
+    if (domain == AF_NETLINK) {
+        /* NETLINK_ROUTE only; the kind is SOCK_RAW in the kernel's terms */
+        if (type != SOCK_RAW || proto != NETLINK_ROUTE) {
+            return NULL;
+        }
+        type = SOCK_NETLINK;
+    } else if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         return NULL;
     }
     uint64_t daif = spin_lock_irqsave(&net_lock);
@@ -997,12 +1168,33 @@ void sock_close(struct socket *s) {
         snd_nxt = s->snd_nxt;
         rcv_nxt = s->rcv_nxt;
         s->snd_nxt += 1U;
+        /* Keep the slot for the rest of the handshake: the peer's ACK and
+         * FIN must still find this connection, or they would be answered
+         * with an RST that can discard the data the peer has not read yet.
+         * If the peer's FIN is already in (CLOSE_WAIT), only its ACK of
+         * ours is outstanding. */
+        s->closing = true;
+        s->close_tick = timer_ticks();
+        s->state = (s->state == TCP_CLOSE_WAIT) ? TCP_TIME_WAIT : TCP_FIN_WAIT;
+        s->rx_rpos = s->rx_wpos; /* unread data goes with the descriptor */
+        spin_unlock_irqrestore(&net_lock, daif);
+        tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
+        return;
+    }
+    struct socket *peer = (s->type == SOCK_UNIX) ? s->unix_peer : NULL;
+    if (peer) {
+        peer->peer_dead = true;
+        s->unix_peer = NULL;
     }
     uint8_t *rx_buf = s->rx_buf;
     s->rx_buf = NULL;
     s->used = false;
     s->state = TCP_CLOSED;
     spin_unlock_irqrestore(&net_lock, daif);
+    if (peer) {
+        proc_wakeup(peer);
+        poll_wake();
+    }
 
     if (send_fin) {
         tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
@@ -1010,6 +1202,103 @@ void sock_close(struct socket *s) {
     if (rx_buf) {
         kfree(rx_buf);
     }
+}
+
+/* AF_UNIX SOCK_STREAM socketpair: both ends share a bidirectional pipe
+ * implemented with each end's rx buffer (send pushes into the peer). */
+int sock_pair_create(struct socket **a_out, struct socket **b_out) {
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    struct socket *a = alloc_sock(SOCK_UNIX);
+    struct socket *b = alloc_sock(SOCK_UNIX);
+    if (!a || !b) {
+        if (a) {
+            a->used = false;
+            kfree(a->rx_buf);
+        }
+        if (b) {
+            b->used = false;
+            kfree(b->rx_buf);
+        }
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -ENOMEM;
+    }
+    a->unix_peer = b;
+    b->unix_peer = a;
+    a->type = SOCK_UNIX;
+    b->type = SOCK_UNIX;
+    a->state = TCP_ESTABLISHED;
+    b->state = TCP_ESTABLISHED;
+    spin_unlock_irqrestore(&net_lock, daif);
+    *a_out = a;
+    *b_out = b;
+    return 0;
+}
+
+void sock_notify_poll(void) {
+    poll_wake();
+}
+
+/* Readiness for poll/epoll/select */
+uint32_t sock_poll_events(struct socket *s) {
+    if (!s || !s->used) {
+        return POLLHUP | POLLERR;
+    }
+    uint32_t ev = 0;
+    if (s->type == SOCK_UNIX) {
+        if (s->rx_rpos != s->rx_wpos) {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        if (!s->unix_peer || s->unix_peer->peer_dead) {
+            /* peer closed: readable EOF; writes fail */
+            ev |= POLLIN | POLLRDHUP | POLLERR;
+            if (s->rx_rpos == s->rx_wpos) {
+                ev |= POLLHUP;
+            }
+        } else if (s->unix_peer->rx_wpos - s->unix_peer->rx_rpos < SOCK_RX_CAP) {
+            ev |= POLLOUT | POLLWRNORM;
+        }
+        return ev;
+    }
+    if (s->type == SOCK_NETLINK) {
+        if (s->rx_rpos != s->rx_wpos) {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        return ev | POLLOUT | POLLWRNORM;
+    }
+    if (s->type == SOCK_DGRAM) {
+        /* Not a stream: no hangup, always writable, POLLERR once an ICMP
+         * error (port unreachable) came back for the last datagram */
+        if (s->rx_rpos != s->rx_wpos) {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        if (s->reset) {
+            ev |= POLLERR;
+        }
+        return ev | POLLOUT | POLLWRNORM;
+    }
+    if (s->state == TCP_LISTEN) {
+        if (s->accept_tail != s->accept_head) {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        return ev;
+    }
+    if (s->rx_rpos != s->rx_wpos) {
+        ev |= POLLIN | POLLRDNORM;
+    }
+    if (s->peer_closed || s->state == TCP_CLOSED) {
+        ev |= POLLIN | POLLRDHUP;
+        if (s->state == TCP_CLOSED) {
+            ev |= POLLHUP | POLLERR;
+        }
+        return ev;
+    }
+    if (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) {
+        ev |= POLLOUT | POLLWRNORM;
+    }
+    if (s->reset) {
+        ev |= POLLERR;
+    }
+    return ev;
 }
 
 int sock_bind(struct socket *s, uint32_t ip, uint16_t port) {
@@ -1051,7 +1340,8 @@ int sock_listen(struct socket *s, int backlog) {
     return 0;
 }
 
-struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_port, int *err_out) {
+struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_port,
+                           int *err_out, bool nonblock) {
     if (!s) {
         if (err_out) *err_out = -EINVAL;
         return NULL;
@@ -1073,6 +1363,11 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
             return child;
         }
         struct proc *p = proc_current();
+        if (nonblock) {
+            spin_unlock(&net_lock);
+            if (err_out) *err_out = -EAGAIN;
+            return NULL;
+        }
         if (p && sig_actionable_mask(p) != 0) {
             spin_unlock(&net_lock);
             if (err_out) *err_out = -EINTR;
@@ -1083,9 +1378,172 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
     }
 }
 
-int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
-    if (!s || !s->used || dst_ip == 0 || dst_port == 0) {
+int sock_get_type(struct socket *s) {
+    return s ? s->type : 0;
+}
+
+uint16_t sock_get_local_port(struct socket *s) {
+    return s ? s->local_port : 0;
+}
+
+/* --- AF_NETLINK ----------------------------------------------------------
+ * Just enough of RTM_GETADDR for glibc's __check_pf(): before getaddrinfo()
+ * lists a wildcard or a hostname it dumps the interface addresses, and with
+ * no answer it assumes IPv6 is present too, so IPv4-only programs pick
+ * AF_INET6 (Python's http.server binds "::" and then fails).  Malix answers
+ * with its one interface and address.  A reply is queued on the socket like
+ * any received datagram; the port id is the owner's thread id. */
+
+#define NLMSG_ERROR     0x2
+#define NLMSG_DONE      0x3
+#define RTM_NEWADDR     0x14
+#define RTM_GETADDR     0x16
+#define NLM_F_REQUEST   0x01
+#define NLM_F_MULTI     0x02
+#define IFA_ADDRESS     1
+#define IFA_LOCAL       2
+#define IFA_F_PERMANENT 0x80
+
+struct nlmsghdr {
+    uint32_t nlmsg_len;
+    uint16_t nlmsg_type;
+    uint16_t nlmsg_flags;
+    uint32_t nlmsg_seq;
+    uint32_t nlmsg_pid;
+};
+
+struct ifaddrmsg {
+    uint8_t  ifa_family;
+    uint8_t  ifa_prefixlen;
+    uint8_t  ifa_flags;
+    uint8_t  ifa_scope;
+    uint32_t ifa_index;
+};
+
+struct rtattr {
+    uint16_t rta_len;
+    uint16_t rta_type;
+};
+
+#define NLMSG_ALIGN(len) ALIGN_UP(len, 4UL)
+
+static size_t netlink_addr_dump(uint8_t *out, const struct nlmsghdr *req, uint32_t to_pid) {
+    uint8_t addr[4] = {
+        (uint8_t)(my_ip >> 24), (uint8_t)(my_ip >> 16),
+        (uint8_t)(my_ip >> 8), (uint8_t)my_ip,
+    };
+    uint8_t prefix = 0;
+    for (uint32_t m = net_netmask; m & 0x80000000U; m <<= 1) {
+        prefix++;
+    }
+
+    memset(out, 0, sizeof(struct nlmsghdr) + sizeof(struct ifaddrmsg));
+    struct nlmsghdr *h = (struct nlmsghdr *)out;
+    struct ifaddrmsg *ifam = (struct ifaddrmsg *)(out + sizeof(*h));
+    size_t n = sizeof(*h) + sizeof(*ifam);
+    for (uint16_t t = IFA_ADDRESS; t <= IFA_LOCAL; t++) {
+        struct rtattr *ra = (struct rtattr *)(out + n);
+        ra->rta_len = (uint16_t)(sizeof(*ra) + sizeof(addr));
+        ra->rta_type = t;
+        memcpy(out + n + sizeof(*ra), addr, sizeof(addr));
+        n = NLMSG_ALIGN(n + ra->rta_len);
+    }
+    h->nlmsg_len = (uint32_t)n;
+    h->nlmsg_type = RTM_NEWADDR;
+    h->nlmsg_flags = NLM_F_MULTI;
+    h->nlmsg_seq = req->nlmsg_seq;
+    /* Addressed to the requester's port id, as Linux does: clients drop
+     * replies whose pid does not match what getsockname() gave them */
+    h->nlmsg_pid = to_pid;
+    ifam->ifa_family = AF_INET;
+    ifam->ifa_prefixlen = prefix;
+    ifam->ifa_flags = IFA_F_PERMANENT;
+    ifam->ifa_scope = 0; /* RT_SCOPE_UNIVERSE */
+    ifam->ifa_index = 2; /* lo is 1, the NIC is 2 */
+
+    struct nlmsghdr *done = (struct nlmsghdr *)(out + n);
+    memset(done, 0, sizeof(*done));
+    done->nlmsg_len = (uint32_t)sizeof(*done);
+    done->nlmsg_type = NLMSG_DONE;
+    done->nlmsg_flags = NLM_F_MULTI;
+    done->nlmsg_seq = req->nlmsg_seq;
+    done->nlmsg_pid = h->nlmsg_pid;
+    return n + sizeof(*done);
+}
+
+static ssize_t netlink_send(struct socket *s, const void *buf, size_t len) {
+    struct nlmsghdr req;
+    if (len < sizeof(req)) {
         return -EINVAL;
+    }
+    memcpy(&req, buf, sizeof(req));
+    if (req.nlmsg_len < sizeof(req) || req.nlmsg_len > len) {
+        return -EINVAL;
+    }
+
+    uint8_t reply[128];
+    size_t n;
+    if ((req.nlmsg_flags & NLM_F_REQUEST) && req.nlmsg_type == RTM_GETADDR) {
+        n = netlink_addr_dump(reply, &req, s->nl_pid);
+    } else {
+        /* NLMSG_ERROR: the (negative) errno, then the offending header */
+        int32_t err = -EOPNOTSUPP;
+        struct nlmsghdr *e = (struct nlmsghdr *)reply;
+        memset(reply, 0, sizeof(*e) + sizeof(err) + sizeof(req));
+        e->nlmsg_len = (uint32_t)(sizeof(*e) + sizeof(err) + sizeof(req));
+        e->nlmsg_type = NLMSG_ERROR;
+        e->nlmsg_seq = req.nlmsg_seq;
+        e->nlmsg_pid = s->nl_pid;
+        memcpy(reply + sizeof(*e), &err, sizeof(err));
+        memcpy(reply + sizeof(*e) + sizeof(err), &req, sizeof(req));
+        n = e->nlmsg_len;
+    }
+
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    size_t space = SOCK_RX_CAP - (s->rx_wpos - s->rx_rpos);
+    size_t put = n < space ? n : space;
+    for (size_t i = 0; i < put; i++) {
+        s->rx_buf[(s->rx_wpos + (uint32_t)i) % SOCK_RX_CAP] = reply[i];
+    }
+    s->rx_wpos += (uint32_t)put;
+    spin_unlock_irqrestore(&net_lock, daif);
+    proc_wakeup(s);
+    sock_notify_poll();
+    return (ssize_t)len;
+}
+
+int sock_netlink_bind(struct socket *s, uint32_t pid, uint32_t fallback_pid) {
+    if (!s || s->type != SOCK_NETLINK) {
+        return -ENOTSOCK;
+    }
+    s->nl_pid = pid ? pid : fallback_pid;
+    return 0;
+}
+
+uint32_t sock_netlink_pid(const struct socket *s) {
+    return s ? s->nl_pid : 0;
+}
+
+/* shutdown(how): 0/1/2 -> drop the peer side; further reads see EOF */
+int sock_shutdown(struct socket *s, int how) {
+    if (!s || !s->used) {
+        return -EINVAL;
+    }
+    (void)how;
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    s->peer_closed = true;
+    spin_unlock_irqrestore(&net_lock, daif);
+    proc_wakeup(s);
+    poll_wake();
+    return 0;
+}
+
+int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
+    if (!s || !s->used || dst_port == 0 || s->type == SOCK_NETLINK) {
+        return -EINVAL;
+    }
+    if (dst_ip == 0) {
+        dst_ip = IPV4_ADDR(127, 0, 0, 1); /* INADDR_ANY means "this host" */
     }
     if (s->local_port == 0) {
         s->local_port = ephemeral_port++;
@@ -1100,18 +1558,21 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
         return 0;
     }
 
-    s->snd_nxt = tcp_isn;
+    /* The SYN consumes a sequence number: advance before sending, since a
+     * loopback peer answers synchronously inside tcp_send_seg() and would
+     * otherwise see a SYN sent with snd_nxt still at ISN */
+    uint32_t iss = tcp_isn;
     tcp_isn += 64000U;
+    s->snd_nxt = iss + 1U;
     s->state = TCP_SYN_SENT;
     s->peer_closed = false;
     s->reset = false;
 
-    int rc = tcp_send_seg(dst_ip, s->local_port, dst_port, s->snd_nxt, 0, TCP_SYN, NULL, 0);
+    int rc = tcp_send_seg(dst_ip, s->local_port, dst_port, iss, 0, TCP_SYN, NULL, 0);
     if (rc < 0) {
         s->state = TCP_CLOSED;
         return rc;
     }
-    s->snd_nxt += 1U;
 
     uint64_t deadline = timer_ticks() + 300; /* 3 s */
     while (s->state == TCP_SYN_SENT && timer_ticks() < deadline) {
@@ -1133,11 +1594,51 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
     return 0;
 }
 
+ssize_t sock_send_nb(struct socket *s, const void *buf, size_t len) {
+    return sock_send_internal(s, buf, len, true);
+}
+
 ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
+    return sock_send_internal(s, buf, len, false);
+}
+
+static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
+                                  bool nonblock) {
+    (void)nonblock; /* unix sends always fit or fail; TCP fire-and-forget */
     if (!s || !s->used) {
         return -EBADF;
     }
+    if (s->type == SOCK_UNIX) {
+        if (!s->unix_peer || s->unix_peer->peer_dead) {
+            return -EPIPE;
+        }
+        struct socket *peer = s->unix_peer;
+        uint64_t daif = spin_lock_irqsave(&net_lock);
+        if (!peer->used) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EPIPE;
+        }
+        size_t space = SOCK_RX_CAP - (peer->rx_wpos - peer->rx_rpos);
+        size_t n = len < space ? len : space;
+        for (size_t i = 0; i < n; i++) {
+            peer->rx_buf[peer->rx_wpos % SOCK_RX_CAP] = ((const uint8_t *)buf)[i];
+            peer->rx_wpos++;
+        }
+        spin_unlock_irqrestore(&net_lock, daif);
+        if (n > 0) {
+            proc_wakeup(peer);
+            poll_wake();
+        }
+        return (ssize_t)n;
+    }
+    if (s->type == SOCK_NETLINK) {
+        return netlink_send(s, buf, len);
+    }
     if (s->type == SOCK_DGRAM) {
+        if (s->reset) {
+            s->reset = false;
+            return -ECONNREFUSED; /* ICMP port unreachable came back */
+        }
         if (len > 1400U) len = 1400U;
         uint8_t pkt[sizeof(struct udp_hdr) + 1400U];
         struct udp_hdr *uh = (struct udp_hdr *)pkt;
@@ -1170,7 +1671,16 @@ ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
     return (ssize_t)sent;
 }
 
+ssize_t sock_recv_nb(struct socket *s, void *buf, size_t len) {
+    return sock_recv_internal(s, buf, len, true);
+}
+
 ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
+    return sock_recv_internal(s, buf, len, false);
+}
+
+static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
+                                  bool nonblock) {
     if (!s) {
         return -EBADF;
     }
@@ -1179,10 +1689,13 @@ ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
     }
 
     for (;;) {
-        virtio_net_poll();
-        spin_lock(&net_lock);
+        if (s->type != SOCK_UNIX) {
+            virtio_net_poll();
+            net_reap_closed();
+        }
+        uint64_t daif = spin_lock_irqsave(&net_lock);
         if (!s->used) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             return -EBADF;
         }
         if (s->rx_rpos != s->rx_wpos) {
@@ -1192,19 +1705,33 @@ ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
                 out[n++] = s->rx_buf[s->rx_rpos % SOCK_RX_CAP];
                 s->rx_rpos++;
             }
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
+            poll_wake(); /* space freed on our rx ring */
             return (ssize_t)n;
         }
-        if (s->peer_closed || s->state == TCP_CLOSED) {
-            spin_unlock(&net_lock);
+        bool eof = (s->type == SOCK_UNIX)
+                       ? (!s->unix_peer || s->unix_peer->peer_dead)
+                       : (s->type != SOCK_NETLINK && s->type != SOCK_DGRAM &&
+                          (s->peer_closed || s->state == TCP_CLOSED));
+        if (eof) {
+            spin_unlock_irqrestore(&net_lock, daif);
             return 0; /* EOF */
         }
+        if (s->type == SOCK_DGRAM && s->reset) {
+            s->reset = false;
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -ECONNREFUSED; /* ICMP port unreachable came back */
+        }
         struct proc *p = proc_current();
+        if (nonblock) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EAGAIN;
+        }
         if (p && sig_actionable_mask(p) != 0) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             return -EINTR;
         }
         proc_sleep_unlock(s, &net_lock);
-        spin_unlock(&net_lock);
+        spin_unlock_irqrestore(&net_lock, daif);
     }
 }

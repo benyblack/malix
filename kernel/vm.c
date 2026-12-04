@@ -18,9 +18,12 @@
  * private anon copy on write (MAP_PRIVATE) or map the cache page writable and
  * mark it dirty (MAP_SHARED).
  *
- * Locking: a process's VMAs are only touched from its own thread.  Shared
- * state (page cache, page refcounts) carries its own locks.  tlb_flush_all()
- * broadcasts an invalidation so concurrent CPUs never keep stale PTEs. */
+ * Locking: each address space (struct mm, shared across CLONE_VM threads) has
+ * a spinlock guarding the VMA table structure, the brk/mmap cursors and the
+ * refcount.  The mm lock is held across fault handling and VMA-table
+ * mutations (all leaf operations are spinlock-only: page cache, page
+ * refcounts); tlb_flush_all() broadcasts an invalidation so concurrent CPUs
+ * never keep stale PTEs. */
 
 /* Linux mmap flag bits the kernel accepts and ignores */
 #define MMAP_IGNORE_FLAGS (0x100U |   /* MAP_GROWSDOWN */  \
@@ -37,23 +40,25 @@ static bool vma_contains(const struct vma *v, uint64_t va) {
     return v->len > 0 && va >= v->start && va < v->start + v->len;
 }
 
+/* Find the VMA covering va; mm->lock must be held */
 struct vma *vm_find_vma(struct proc *p, uint64_t va) {
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        if (vma_contains(&p->vmas[i], va)) {
-            return &p->vmas[i];
+    struct mm *m = p->mm;
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        if (vma_contains(&m->vmas[i], va)) {
+            return &m->vmas[i];
         }
     }
     return NULL;
 }
 
-int vm_ensure_vmas(struct proc *p, uint32_t n) {
-    if (p->vmas && p->vma_cap >= n) {
+int vm_ensure_vmas(struct mm *m, uint32_t n) {
+    if (m->vmas && m->vma_cap >= n) {
         return 0;
     }
     if (n > VMAS_MAX) {
         return -ENOMEM;
     }
-    uint32_t new_cap = p->vma_cap ? p->vma_cap : VMAS_INIT;
+    uint32_t new_cap = m->vma_cap ? m->vma_cap : VMAS_INIT;
     while (new_cap < n) {
         new_cap *= 2;
     }
@@ -65,20 +70,21 @@ int vm_ensure_vmas(struct proc *p, uint32_t n) {
         return -ENOMEM;
     }
     memset(nv, 0, new_cap * sizeof(struct vma));
-    if (p->vmas) {
-        memcpy(nv, p->vmas, p->vma_cap * sizeof(struct vma));
-        kfree(p->vmas);
+    if (m->vmas) {
+        memcpy(nv, m->vmas, m->vma_cap * sizeof(struct vma));
+        kfree(m->vmas);
     }
-    p->vmas    = nv;
-    p->vma_cap = new_cap;
+    m->vmas    = nv;
+    m->vma_cap = new_cap;
     return 0;
 }
 
 /* Find a free slot without growing the array (callers that hold VMA pointers
- * across allocation must vm_ensure_vmas() first so the array cannot move). */
-static int vma_find_free_slot(struct proc *p) {
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        if (p->vmas[i].len == 0) {
+ * across allocation must vm_ensure_vmas() first so the array cannot move).
+ * mm->lock held. */
+static int vma_find_free_slot(struct mm *m) {
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        if (m->vmas[i].len == 0) {
             return (int)i;
         }
     }
@@ -87,30 +93,31 @@ static int vma_find_free_slot(struct proc *p) {
 
 /* Guarantee at least `need` free slots, growing the array only when the
  * existing capacity really is exhausted (a full-capacity table with free
- * slots must never fail here). */
-static int vma_reserve(struct proc *p, uint32_t need) {
+ * slots must never fail here).  mm->lock held. */
+static int vma_reserve(struct mm *m, uint32_t need) {
     uint32_t free_slots = 0;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        if (p->vmas[i].len == 0 && ++free_slots >= need) {
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        if (m->vmas[i].len == 0 && ++free_slots >= need) {
             return 0;
         }
     }
-    return vm_ensure_vmas(p, p->vma_cap + (need - free_slots));
+    return vm_ensure_vmas(m, m->vma_cap + (need - free_slots));
 }
 
-static int vma_alloc_slot(struct proc *p) {
-    int slot = vma_find_free_slot(p);
+static int vma_alloc_slot(struct mm *m) {
+    int slot = vma_find_free_slot(m);
     if (slot >= 0) {
         return slot;
     }
-    if (vm_ensure_vmas(p, p->vma_cap + 1) < 0) {
+    if (vm_ensure_vmas(m, m->vma_cap + 1) < 0) {
         return -1;
     }
-    return vma_find_free_slot(p);
+    return vma_find_free_slot(m);
 }
 
 /* Release a mapped user page according to its kind.  Shared file pages are
- * synced back to the file first (writeback before dropping the mapping). */
+ * synced back to the file first (writeback before dropping the mapping).
+ * Exported for the address-space teardown in vm_mm_release. */
 static void release_mapped_page(uint64_t pa, const struct vma *vma) {
     void *kva = (void *)PHYS_TO_VIRT(pa);
     if (pagecache_owns_pa(pa)) {
@@ -125,26 +132,29 @@ static void release_mapped_page(uint64_t pa, const struct vma *vma) {
     }
 }
 
-/* Zap (clear) the PTEs in [addr, addr+len) and release the pages */
-static void zap_range(struct proc *p, uint64_t addr, uint64_t len,
+/* Zap (clear) the PTEs in [addr, addr+len) and release the pages.  PTEs are
+ * per-mm: the caller holds mm->lock, or owns the last reference (teardown). */
+static void zap_range(struct mm *m, uint64_t addr, uint64_t len,
                       const struct vma *vma) {
     for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
-        uint64_t pa = mmu_zap_user_page(p->pagetable, va);
+        uint64_t pa = mmu_zap_user_page(m, m->pagetable, va);
         if (pa) {
             release_mapped_page(pa, vma);
         }
     }
+    /* Only now may the table pages emptied above return to the allocator */
     tlb_flush_all();
+    mmu_free_parked_tables(m);
 }
 
-static bool vma_find_overlap(struct proc *p, uint64_t start, uint64_t len, uint64_t *end_out) {
+static bool vma_find_overlap(struct mm *m, uint64_t start, uint64_t len, uint64_t *end_out) {
     uint64_t end = start + len;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        if (p->vmas[i].len == 0) {
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        if (m->vmas[i].len == 0) {
             continue;
         }
-        uint64_t vs = p->vmas[i].start;
-        uint64_t ve = vs + p->vmas[i].len;
+        uint64_t vs = m->vmas[i].start;
+        uint64_t ve = vs + m->vmas[i].len;
         if (start < ve && end > vs) {
             if (end_out) {
                 *end_out = ve;
@@ -157,13 +167,14 @@ static bool vma_find_overlap(struct proc *p, uint64_t start, uint64_t len, uint6
 
 /* Split v at split_va (v->start < split_va < v_end): v keeps the head, a new
  * slot holds the tail with identical attributes (fresh inode ref).  Returns
- * the tail VMA or NULL.  Grows the array up front so `v` stays valid. */
-static struct vma *vma_split(struct proc *p, struct vma *v, uint64_t split_va) {
+ * the tail VMA or NULL.  Grows the array up front so `v` stays valid.
+ * mm->lock held. */
+static struct vma *vma_split(struct mm *m, struct vma *v, uint64_t split_va) {
     uint64_t v_end = v->start + v->len;
     if (split_va <= v->start || split_va >= v_end) {
         return NULL;
     }
-    if (vma_reserve(p, 1) < 0) {
+    if (vma_reserve(m, 1) < 0) {
         return NULL;
     }
     /* Snapshot attributes; allocate the tail slot (array cannot move now) */
@@ -181,11 +192,11 @@ static struct vma *vma_split(struct proc *p, struct vma *v, uint64_t split_va) {
         file_len_head = v->file_len - file_len_tail;
     }
 
-    int slot = vma_find_free_slot(p);
+    int slot = vma_find_free_slot(m);
     if (slot < 0) {
         return NULL;
     }
-    struct vma *tail = &p->vmas[slot];
+    struct vma *tail = &m->vmas[slot];
     tail->start    = split_va;
     tail->len      = tail_len;
     tail->prot     = prot;
@@ -201,14 +212,64 @@ static struct vma *vma_split(struct proc *p, struct vma *v, uint64_t split_va) {
     return tail;
 }
 
-/* Remove/shrink every VMA overlapping [start, start+len), releasing pages */
-static void vma_remove_range(struct proc *p, uint64_t start, uint64_t len) {
+/* Merge the VMA ending at `addr` into the one starting at `addr` when they
+ * are the same kind of mapping.  glibc grows and shrinks its malloc arenas
+ * with mprotect, which splits a mapping each time; without merging the VMA
+ * table would fill up for good.  Special regions (stack, brk heap) carry
+ * their own flag and never merge.  mm->lock held. */
+static void vma_merge_at(struct mm *m, uint64_t addr) {
+    struct vma *left = NULL, *right = NULL;
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *v = &m->vmas[i];
+        if (v->len == 0) {
+            continue;
+        }
+        if (v->start + v->len == addr) {
+            left = v;
+        } else if (v->start == addr) {
+            right = v;
+        }
+    }
+    if (!left || !right) {
+        return;
+    }
+    if (left->prot != right->prot || left->flags != right->flags ||
+        left->backing != right->backing || left->file != right->file) {
+        return;
+    }
+    uint64_t llen = left->len;
+    uint64_t lfl  = left->file_len;
+    uint64_t rfl  = right->file_len;
+    if (left->file) {
+        /* Same inode at contiguous offsets; the data window must be
+         * contiguous too (a tail beyond EOF may only be followed by more
+         * of the same) */
+        if (left->file_off + llen != right->file_off) {
+            return;
+        }
+        if (lfl < llen && rfl != 0) {
+            return;
+        }
+        left->file_len = (lfl >= llen) ? llen + rfl : lfl;
+    }
+    left->len = llen + right->len;
+    /* Both slots hold their own inode reference: the right one goes away */
+    if (right->file) {
+        fs_inode_put(right->file);
+    }
+    right->file = NULL;
+    right->len  = 0;
+}
+
+/* Remove/shrink every VMA overlapping [start, start+len), releasing pages.
+ * mm->lock held. */
+static void vma_remove_range(struct mm *m, uint64_t start, uint64_t len) {
     uint64_t end = start + len;
     /* Reserve one slot up front for a potential middle split so the array
      * cannot be reallocated while this function holds VMA pointers */
-    vma_reserve(p, 1);
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *v = &p->vmas[i];
+    vma_reserve(m, 1);
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *v = &m->vmas[i];
         if (v->len == 0) {
             continue;
         }
@@ -221,7 +282,7 @@ static void vma_remove_range(struct proc *p, uint64_t start, uint64_t len) {
         /* Zap only the pages that fall inside the removal window */
         uint64_t zap_from = start > vs ? start : vs;
         uint64_t zap_to   = end < ve ? end : ve;
-        zap_range(p, zap_from, zap_to - zap_from, v);
+        zap_range(m, zap_from, zap_to - zap_from, v);
 
         uint64_t left_off = start > vs ? start : vs;  /* split point (page aligned) */
 
@@ -249,35 +310,34 @@ static void vma_remove_range(struct proc *p, uint64_t start, uint64_t len) {
             struct inode *file = v->file;
             uint64_t tail_len = ve - end;
             uint64_t foff     = file ? v->file_off + (end - vs) : 0;
-            uint64_t flen     = 0;
-            v->file_len = v->file_len > (left_off - vs) ? v->file_len - (left_off - vs) : 0;
-            if (file) {
-                flen = v->file_len > (end - vs) ? (end - vs) : v->file_len;
-            }
+            uint64_t flen0    = v->file_len;
+            uint64_t flen     = flen0 > (end - vs) ? flen0 - (end - vs) : 0;
+            v->file_len = flen0 > (left_off - vs) ? flen0 - (left_off - vs) : 0;
             v->len = left_off - vs;
-            int j = vma_find_free_slot(p);
+            int j = vma_find_free_slot(m);
             if (j < 0) {
                 /* No slot for the right half; pages beyond `start` are already
                  * zapped, so the range is unmapped either way */
                 continue;
             }
-            p->vmas[j].start    = end;
-            p->vmas[j].len      = tail_len;
-            p->vmas[j].prot     = prot;
-            p->vmas[j].flags    = vflags;
-            p->vmas[j].backing  = backing;
-            p->vmas[j].file     = file ? fs_inode_get(file) : NULL;
-            p->vmas[j].file_off = foff;
-            p->vmas[j].file_len = flen;
+            m->vmas[j].start    = end;
+            m->vmas[j].len      = tail_len;
+            m->vmas[j].prot     = prot;
+            m->vmas[j].flags    = vflags;
+            m->vmas[j].backing  = backing;
+            m->vmas[j].file     = file ? fs_inode_get(file) : NULL;
+            m->vmas[j].file_off = foff;
+            m->vmas[j].file_len = flen;
         }
     }
 }
 
-static int64_t vma_hole_scan(struct proc *p, uint64_t len) {
+/* mm->lock held */
+static int64_t vma_hole_scan(struct mm *m, uint64_t len) {
     uint64_t cand = USER_MMAP_BASE;
     while (cand + len >= cand && cand + len <= USER_MMAP_LIMIT) {
         uint64_t next_end = 0;
-        if (!vma_find_overlap(p, cand, len, &next_end)) {
+        if (!vma_find_overlap(m, cand, len, &next_end)) {
             return (int64_t)cand;
         }
         cand = ALIGN_UP(next_end, PAGE_SIZE);
@@ -285,8 +345,10 @@ static int64_t vma_hole_scan(struct proc *p, uint64_t len) {
     return -ENOMEM;
 }
 
-int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
-                uint32_t flags, int fd, uint64_t offset) {
+/* mm->lock held */
+static int64_t vm_mmap_locked(struct mm *m, struct fdtable *ft, uint64_t addr,
+                              uint64_t length, uint32_t prot, uint32_t flags,
+                              int fd, uint64_t offset) {
     if (length == 0 || length > (USER_MMAP_LIMIT - USER_MMAP_BASE)) {
         return -EINVAL;
     }
@@ -321,14 +383,14 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
     uint64_t file_len = 0;
 
     if (!anon) {
-        if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FT_FILE ||
-            !p->ofile[fd]->inode) {
+        if (fd < 0 || fd >= NOFILE || !ft->ofile[fd] || ft->ofile[fd]->type != FT_FILE ||
+            !ft->ofile[fd]->inode) {
             return -EBADF;
         }
         if ((offset & (PAGE_SIZE - 1UL)) != 0) {
             return -EINVAL;
         }
-        uint32_t acc = p->ofile[fd]->flags & O_ACCMODE;
+        uint32_t acc = ft->ofile[fd]->flags & O_ACCMODE;
         if (acc == O_WRONLY && (prot & PROT_READ)) {
             return -EPERM;
         }
@@ -336,7 +398,7 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
             return -EACCES;
         }
         /* The VMA owns its own inode reference (released at munmap/exit) */
-        file = fs_inode_get(p->ofile[fd]->inode);
+        file = fs_inode_get(ft->ofile[fd]->inode);
         file_off = offset;
         /* Snapshot of readable file data; the tail beyond EOF reads as zeros */
         uint64_t avail = file->size > offset ? (uint64_t)file->size - offset : 0;
@@ -360,21 +422,21 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
             }
             return -EINVAL;
         }
-        if (noreplace && vma_find_overlap(p, addr, len, NULL)) {
+        if (noreplace && vma_find_overlap(m, addr, len, NULL)) {
             if (file) {
                 fs_inode_put(file);
             }
             return -EEXIST;
         }
         va = addr;
-        vma_remove_range(p, va, len);
+        vma_remove_range(m, va, len);
     } else {
         if (addr >= USER_MMAP_BASE &&
             addr + len >= addr && addr + len <= USER_MMAP_LIMIT &&
-            !vma_find_overlap(p, addr, len, NULL)) {
+            !vma_find_overlap(m, addr, len, NULL)) {
             va = addr; /* hint honored when free, like Linux */
         } else {
-            int64_t r = vma_hole_scan(p, len);
+            int64_t r = vma_hole_scan(m, len);
             if (r < 0) {
                 if (file) {
                     fs_inode_put(file);
@@ -385,7 +447,7 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
         }
     }
 
-    int slot = vma_alloc_slot(p);
+    int slot = vma_alloc_slot(m);
     if (slot < 0) {
         if (file) {
             fs_inode_put(file);
@@ -393,7 +455,7 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
         return -ENOMEM;
     }
 
-    struct vma *v = &p->vmas[slot];
+    struct vma *v = &m->vmas[slot];
     v->start    = va;
     v->len      = len;
     v->prot     = prot;
@@ -402,10 +464,21 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
     v->file     = file; /* reference transferred */
     v->file_off = file_off;
     v->file_len = file_len;
-    if (va == p->mmap_next) {
-        p->mmap_next = va + len;
+    if (va == m->mmap_next) {
+        m->mmap_next = va + len;
     }
+    vma_merge_at(m, va);
+    vma_merge_at(m, va + len);
     return (int64_t)va;
+}
+
+int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
+                uint32_t flags, int fd, uint64_t offset) {
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    int64_t r = vm_mmap_locked(m, p->fdtab, addr, length, prot, flags, fd, offset);
+    spin_unlock_irqrestore(&m->lock, daif);
+    return r;
 }
 
 int64_t vm_munmap(struct proc *p, uint64_t addr, uint64_t length) {
@@ -420,10 +493,13 @@ int64_t vm_munmap(struct proc *p, uint64_t addr, uint64_t length) {
     if (addr <= USER_SIGTRAMP_VA && addr + len > USER_SIGTRAMP_VA) {
         return -EINVAL;
     }
-    vma_remove_range(p, addr, len);
-    if (addr >= USER_MMAP_BASE && addr + len == p->mmap_next) {
-        p->mmap_next = addr;
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    vma_remove_range(m, addr, len);
+    if (addr >= USER_MMAP_BASE && addr + len == m->mmap_next) {
+        m->mmap_next = addr;
     }
+    spin_unlock_irqrestore(&m->lock, daif);
     return 0;
 }
 
@@ -436,14 +512,17 @@ int64_t vm_madvise_dontneed(struct proc *p, uint64_t addr, uint64_t length) {
     if (addr + len < addr || addr + len > USER_VA_LIMIT) {
         return -EINVAL;
     }
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
     if (!vm_find_vma(p, addr) && !vm_find_vma(p, addr + len - 1)) {
+        spin_unlock_irqrestore(&m->lock, daif);
         return -ENOMEM;
     }
     /* Drop the pages but KEEP the VMAs: anon re-faults as zeros, private file
      * pages re-fault from the page cache, shared pages are synced first. */
     uint64_t end = addr + len;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *v = &p->vmas[i];
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *v = &m->vmas[i];
         if (v->len == 0) {
             continue;
         }
@@ -454,8 +533,9 @@ int64_t vm_madvise_dontneed(struct proc *p, uint64_t addr, uint64_t length) {
         }
         uint64_t zap_from = addr > vs ? addr : vs;
         uint64_t zap_to   = end < ve ? end : ve;
-        zap_range(p, zap_from, zap_to - zap_from, v);
+        zap_range(m, zap_from, zap_to - zap_from, v);
     }
+    spin_unlock_irqrestore(&m->lock, daif);
     return 0;
 }
 
@@ -468,9 +548,11 @@ int64_t vm_msync(struct proc *p, uint64_t addr, uint64_t length) {
     if (addr + len < addr || addr + len > USER_VA_LIMIT) {
         return -EINVAL;
     }
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
     bool found = false;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *v = &p->vmas[i];
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *v = &m->vmas[i];
         if (v->len == 0 || v->backing != VMA_BACK_FILE ||
             !(v->flags & VMA_MAP_SHARED)) {
             continue;
@@ -489,8 +571,10 @@ int64_t vm_msync(struct proc *p, uint64_t addr, uint64_t length) {
         pagecache_sync_range(key, first, last);
     }
     if (!found && !vm_find_vma(p, addr)) {
+        spin_unlock_irqrestore(&m->lock, daif);
         return -ENOMEM;
     }
+    spin_unlock_irqrestore(&m->lock, daif);
     return 0;
 }
 
@@ -537,11 +621,14 @@ int64_t vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t pro
     }
     prot &= (PROT_READ | PROT_WRITE | PROT_EXEC);
 
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+
     /* Split boundary VMAs so covered ranges are exactly bounded */
     for (;;) {
         struct vma *v = NULL;
-        for (uint32_t i = 0; i < p->vma_cap; i++) {
-            struct vma *c = &p->vmas[i];
+        for (uint32_t i = 0; i < m->vma_cap; i++) {
+            struct vma *c = &m->vmas[i];
             if (c->len == 0 || c->start >= end || c->start + c->len <= addr) {
                 continue;
             }
@@ -555,15 +642,16 @@ int64_t vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t pro
             break;
         }
         uint64_t split = (v->start < addr && v->start + v->len > addr) ? addr : end;
-        if (!vma_split(p, v, split)) {
+        if (!vma_split(m, v, split)) {
+            spin_unlock_irqrestore(&m->lock, daif);
             return -ENOMEM;
         }
     }
 
     /* Verify full coverage (no unmapped holes) and update prot */
     uint64_t covered = 0;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *v = &p->vmas[i];
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *v = &m->vmas[i];
         if (v->len == 0 || v->start < addr || v->start + v->len > end) {
             continue;
         }
@@ -571,15 +659,13 @@ int64_t vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t pro
         v->prot = prot;
     }
     if (covered != len) {
-        /* Restore original prot on any split-but-uncovered VMAs is unnecessary:
-         * a hole means mprotect fails and callers treat the range as unchanged
-         * (Linux leaves already-split ranges with the new prot too). */
+        spin_unlock_irqrestore(&m->lock, daif);
         return -ENOMEM;
     }
 
     /* Rewrite live PTEs in the range */
     for (uint64_t va = addr; va < end; va += PAGE_SIZE) {
-        uint64_t pte = mmu_get_user_pte(p->pagetable, va);
+        uint64_t pte = mmu_get_user_pte(m->pagetable, va);
         if (!(pte & 1UL)) {
             continue;
         }
@@ -588,9 +674,12 @@ int64_t vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t pro
         if (!v) {
             continue;
         }
-        mmu_set_pte(p->pagetable, va, pa, mprotect_pte_flags(v, prot, pa), false);
+        mmu_set_pte(m->pagetable, va, pa, mprotect_pte_flags(v, prot, pa), false);
     }
+    vma_merge_at(m, addr);
+    vma_merge_at(m, end);
     tlb_flush_all();
+    spin_unlock_irqrestore(&m->lock, daif);
     return 0;
 }
 
@@ -598,8 +687,9 @@ int64_t vm_mprotect(struct proc *p, uint64_t addr, uint64_t length, uint32_t pro
 #define MREMAP_MAYMOVE 1U
 #define MREMAP_FIXED   2U
 
-int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
-                  uint64_t new_len, uint32_t flags, uint64_t new_addr) {
+/* mm->lock held */
+static int64_t vm_mremap_locked(struct mm *m, uint64_t old_addr, uint64_t old_len,
+                                uint64_t new_len, uint32_t flags, uint64_t new_addr) {
     if ((old_addr & (PAGE_SIZE - 1UL)) != 0 || old_len == 0 || new_len == 0 ||
         old_addr < USER_VA_MIN || old_addr >= USER_VA_LIMIT) {
         return -EINVAL;
@@ -621,8 +711,8 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
 
     /* Locate a single VMA fully covering [old_addr, old_end) */
     struct vma *v = NULL;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *c = &p->vmas[i];
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        struct vma *c = &m->vmas[i];
         if (c->len > 0 && c->start <= old_addr && c->start + c->len >= old_end) {
             v = c;
             break;
@@ -632,32 +722,36 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
         return -EFAULT;
     }
 
+    if (new_pg == old_pg) {
+        return (int64_t)old_addr; /* same size: the range stays as it is */
+    }
+
     /* Reserve slots up front (two splits + the moved clone) so VMA pointers
      * below stay valid even when the array grows */
-    if (vma_reserve(p, 3) < 0) {
+    if (vma_reserve(m, 3) < 0) {
         return -ENOMEM;
     }
 
-    /* Trim the containing VMA to exactly [old_addr, old_end) */
+    /* Trim the containing VMA down to exactly [old_addr, old_end).  Whatever
+     * follows at old_end -- a tail of the VMA just split off, or a foreign
+     * mapping -- may hold live pages of a different allocation: adjacent
+     * equal mappings are merged into one VMA, so "same VMA" does not mean
+     * "same allocation".  Nothing beyond old_end is ever absorbed below. */
     if (v->start < old_addr) {
-        v = vma_split(p, v, old_addr);
+        v = vma_split(m, v, old_addr);
         if (!v) {
             return -ENOMEM;
         }
     }
     if (v->start + v->len > old_end) {
-        if (!vma_split(p, v, old_end)) {
+        if (!vma_split(m, v, old_end)) {
             return -ENOMEM;
         }
-    }
-    /* `v` now covers exactly [old_addr, old_end) */
-    if (new_pg == old_pg) {
-        return (int64_t)old_addr;
     }
 
     /* Shrink: zap the tail and trim */
     if (new_pg < old_pg) {
-        zap_range(p, old_addr + new_pg, old_pg - new_pg, v);
+        zap_range(m, old_addr + new_pg, old_pg - new_pg, v);
         if (v->file) {
             uint64_t trim = old_pg - new_pg;
             v->file_len = v->file_len > trim ? v->file_len - trim : 0;
@@ -667,42 +761,23 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
             fs_inode_put(v->file);
             v->file = NULL;
         }
+        vma_merge_at(m, old_addr);
+        vma_merge_at(m, old_addr + new_pg);
         return (int64_t)old_addr;
     }
 
     uint64_t delta = new_pg - old_pg;
 
-    /* Grow in place: merge the following VMA when it is a continuation of the
-     * same mapping (attributes identical; happens right after the split), or
-     * when the following region is entirely free */
-    struct vma *next = NULL;
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *c = &p->vmas[i];
-        if (c->len > 0 && c->start == old_end) {
-            next = c;
-            break;
-        }
-    }
-    bool attrs_match = next && next->prot == v->prot && next->flags == v->flags &&
-                       next->backing == v->backing && next->file == v->file;
-    if (attrs_match && next->file &&
-        next->file_off != v->file_off + old_pg) {
-        attrs_match = false;
-    }
-    if (attrs_match && delta <= next->len) {
-        uint64_t trim = delta;
-        if (next->file) {
-            next->file_off += trim;
-            next->file_len = next->file_len > trim ? next->file_len - trim : 0;
-        }
-        next->start += trim;
-        next->len -= trim;
+    /* Grow in place, and only into free address space.  Like Linux, which
+     * expands a mapping only at the very end of its VMA and otherwise moves
+     * the pages: the range was trimmed to [old_addr, old_end) above, so any
+     * VMA found at old_end owns pages that must not change hands. */
+    if (old_end + delta >= old_end &&
+        old_end + delta <= USER_STACK_GUARD &&
+        !vma_find_overlap(m, old_end, delta, NULL)) {
         v->len += delta;
-        return (int64_t)old_addr;
-    }
-    if (!next && old_end + delta <= USER_STACK_GUARD &&
-        !vma_find_overlap(p, old_end, delta, NULL)) {
-        v->len += delta;
+        vma_merge_at(m, old_addr);
+        vma_merge_at(m, old_end + delta);
         return (int64_t)old_addr;
     }
 
@@ -713,7 +788,7 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
     /* Move to a new region preserving contents page by page */
     uint64_t dest = 0;
     if (flags & MREMAP_FIXED) {
-        if (vma_find_overlap(p, new_addr, new_pg, NULL) ||
+        if (vma_find_overlap(m, new_addr, new_pg, NULL) ||
             (new_addr <= old_end && new_addr + new_pg > old_addr)) {
             return -ENOMEM;
         }
@@ -722,7 +797,7 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
         }
         dest = new_addr;
     } else {
-        int64_t r = vma_hole_scan(p, new_pg);
+        int64_t r = vma_hole_scan(m, new_pg);
         if (r < 0) {
             return r;
         }
@@ -732,7 +807,7 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
     /* Copy currently-mapped pages; unmapped pages re-fault lazily in the
      * cloned VMA (same backing/prot). */
     for (uint64_t va = old_addr; va < old_end; va += PAGE_SIZE) {
-        uint64_t pte = mmu_get_user_pte(p->pagetable, va);
+        uint64_t pte = mmu_get_user_pte(m->pagetable, va);
         if (!(pte & 1UL)) {
             continue;
         }
@@ -743,7 +818,7 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
         void *np = palloc();
         if (!np) {
             /* Unwind: zap the pages we already moved */
-            zap_range(p, dest, va - old_addr, NULL);
+            zap_range(m, dest, va - old_addr, NULL);
             return -ENOMEM;
         }
         memcpy(np, (const void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
@@ -755,29 +830,29 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
              * writable so it behaves like an anon page from now on */
             pflags |= MMU_USER_RW;
         }
-        if (mmu_set_pte(p->pagetable, dest + (va - old_addr), VIRT_TO_PHYS(np),
+        if (mmu_set_pte(m->pagetable, dest + (va - old_addr), VIRT_TO_PHYS(np),
                         pflags, false) < 0) {
             pfree(np);
-            zap_range(p, dest, va - old_addr, NULL);
+            zap_range(m, dest, va - old_addr, NULL);
             return -ENOMEM;
         }
     }
     tlb_flush_all();
 
     /* Detach the old (exact-sized) VMA and install the moved clone */
-    int slot = vma_find_free_slot(p);
+    int slot = vma_find_free_slot(m);
     if (slot < 0) {
-        zap_range(p, dest, new_pg, NULL);
+        zap_range(m, dest, new_pg, NULL);
         return -ENOMEM;
     }
-    struct vma *nv = &p->vmas[slot];
+    struct vma *nv = &m->vmas[slot];
     if (nv == v) {
-        zap_range(p, dest, new_pg, NULL);
+        zap_range(m, dest, new_pg, NULL);
         return -ENOMEM;
     }
 
     /* Release v's pages; its inode reference transfers to the clone */
-    zap_range(p, v->start, v->len, v);
+    zap_range(m, v->start, v->len, v);
     nv->start    = dest;
     nv->len      = new_pg;
     nv->prot     = v->prot;
@@ -788,10 +863,21 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
     nv->file_len = v->file_len;
     v->len       = 0;
     v->file      = NULL;
-    if (dest == p->mmap_next) {
-        p->mmap_next = dest + new_pg;
+    if (dest == m->mmap_next) {
+        m->mmap_next = dest + new_pg;
     }
+    vma_merge_at(m, dest);
+    vma_merge_at(m, dest + new_pg);
     return (int64_t)dest;
+}
+
+int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
+                  uint64_t new_len, uint32_t flags, uint64_t new_addr) {
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    int64_t r = vm_mremap_locked(m, old_addr, old_len, new_len, flags, new_addr);
+    spin_unlock_irqrestore(&m->lock, daif);
+    return r;
 }
 
 /* --- mincore --- */
@@ -806,64 +892,94 @@ int vm_mincore(struct proc *p, uint64_t addr, uint64_t length, uint8_t *kvec) {
     if (end < addr || end > USER_VA_LIMIT) {
         return -EINVAL;
     }
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
     uint64_t n = len >> PAGE_SHIFT;
     uint64_t covered = 0;
+    int rc = 0;
     for (uint64_t i = 0; i < n; i++) {
         uint64_t va = addr + (i << PAGE_SHIFT);
-        uint64_t pte = mmu_get_user_pte(p->pagetable, va);
+        uint64_t pte = mmu_get_user_pte(m->pagetable, va);
         kvec[i] = (pte & 1UL) ? 1 : 0;
         struct vma *v = vm_find_vma(p, va);
         if (!v) {
-            return -ENOMEM; /* hole: Linux returns EAGAIN/ENOMEM mid-vector */
+            rc = -ENOMEM; /* hole: Linux returns EAGAIN/ENOMEM mid-vector */
+            break;
         }
         covered += PAGE_SIZE;
     }
-    if (covered != len) {
+    spin_unlock_irqrestore(&m->lock, daif);
+    if (rc == 0 && covered != len) {
         return -ENOMEM;
     }
-    return 0;
+    return rc;
 }
 
 int64_t vm_brk_resize(struct proc *p, uint64_t old_pg, uint64_t new_pg) {
+    (void)old_pg;
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
     /* Locate or create the heap VMA anchored at ALIGN_UP(brk_start) */
-    uint64_t heap_start = ALIGN_UP(p->brk_start, PAGE_SIZE);
+    uint64_t heap_start = ALIGN_UP(m->brk_start, PAGE_SIZE);
     struct vma *heap = NULL;
     if (new_pg > heap_start) {
-        for (uint32_t i = 0; i < p->vma_cap; i++) {
-            struct vma *v = &p->vmas[i];
-            if (v->len > 0 && v->backing == VMA_BACK_ZERO && v->start == heap_start) {
+        for (uint32_t i = 0; i < m->vma_cap; i++) {
+            struct vma *v = &m->vmas[i];
+            /* The flag, not just the address: a merged anonymous mapping
+             * could otherwise pass for the heap once brk was trimmed back */
+            if (v->len > 0 && (v->flags & VMA_HEAP) &&
+                v->backing == VMA_BACK_ZERO && v->start == heap_start) {
                 heap = v;
                 break;
             }
         }
         if (!heap) {
-            if (vma_find_overlap(p, heap_start, new_pg - heap_start, NULL)) {
+            if (vma_find_overlap(m, heap_start, new_pg - heap_start, NULL)) {
+                spin_unlock_irqrestore(&m->lock, daif);
                 return -ENOMEM;
             }
-            int slot = vma_alloc_slot(p);
+            int slot = vma_alloc_slot(m);
             if (slot < 0) {
+                spin_unlock_irqrestore(&m->lock, daif);
                 return -ENOMEM;
             }
-            heap = &p->vmas[slot];
+            heap = &m->vmas[slot];
             heap->start    = heap_start;
             heap->len      = 0;
             heap->prot     = PROT_READ | PROT_WRITE;
-            heap->flags    = VMA_MAP_PRIVATE;
+            heap->flags    = VMA_MAP_PRIVATE | VMA_HEAP;
             heap->backing  = VMA_BACK_ZERO;
             heap->file     = NULL;
             heap->file_off = 0;
             heap->file_len = 0;
+        } else {
+            /* Growing an existing heap VMA: refuse to collide with other
+             * mappings (mmap'd arenas above brk), like Linux ENOMEM. */
+            bool hit = false;
+            for (uint32_t k = 0; k < m->vma_cap; k++) {
+                struct vma *c = &m->vmas[k];
+                if (c->len > 0 && c != heap &&
+                    new_pg > c->start && heap_start < c->start + c->len) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                spin_unlock_irqrestore(&m->lock, daif);
+                return -ENOMEM;
+            }
         }
         heap->len = new_pg - heap_start;
     }
 
     if (new_pg < old_pg) {
         /* Shrink: release pages, trim (or drop) the heap VMA */
-        zap_range(p, new_pg, old_pg - new_pg, NULL);
+        zap_range(m, new_pg, old_pg - new_pg, NULL);
         if (heap) {
             heap->len = new_pg > heap_start ? new_pg - heap_start : 0;
         }
     }
+    spin_unlock_irqrestore(&m->lock, daif);
     return 0;
 }
 
@@ -875,8 +991,8 @@ static uint32_t vma_pte_flags(const struct vma *v, bool want_rw) {
     return flags;
 }
 
-/* Map a page of a file-backed VMA at va. */
-static int fault_in_file_page(struct proc *p, struct vma *v, uint64_t va, bool write) {
+/* Map a page of a file-backed VMA at va.  mm->lock held. */
+static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool write) {
     uint32_t pgidx_in_vma = (uint32_t)((va - v->start) >> PAGE_SHIFT);
     uint64_t page_file_start = v->file_off + ((uint64_t)pgidx_in_vma << PAGE_SHIFT);
     int64_t data_avail = (int64_t)(v->file_off + v->file_len) - (int64_t)page_file_start;
@@ -896,12 +1012,12 @@ static int fault_in_file_page(struct proc *p, struct vma *v, uint64_t va, bool w
                  * a future write, which is safe (writeback is idempotent). */
                 pagecache_mark_dirty(pg);
             }
-            mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg),
+            mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg),
                         vma_pte_flags(v, rw), false);
         } else {
             /* MAP_PRIVATE: always read-only + COW; writes copy to an anon page
              * and release this reference at that point (see break_cow). */
-            mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, false),
+            mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, false),
                         (v->prot & PROT_WRITE) != 0);
         }
         /* The PTE now owns the reference taken by pagecache_get_page; it is
@@ -913,10 +1029,10 @@ static int fault_in_file_page(struct proc *p, struct vma *v, uint64_t va, bool w
             if (!pg) {
                 return -ENOMEM;
             }
-            mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg),
+            mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg),
                         vma_pte_flags(v, true), false);
         } else {
-            mmu_set_pte(p->pagetable, va, mmu_zero_page_pa(), vma_pte_flags(v, false),
+            mmu_set_pte(m->pagetable, va, mmu_zero_page_pa(), vma_pte_flags(v, false),
                         false);
         }
     } else {
@@ -938,15 +1054,15 @@ static int fault_in_file_page(struct proc *p, struct vma *v, uint64_t va, bool w
         memcpy(pg, cached, PAGE_SIZE);
         memset((uint8_t *)pg + data_avail, 0, (size_t)(PAGE_SIZE - (uint64_t)data_avail));
         pagecache_put_page(cached);
-        mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg),
+        mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg),
                     vma_pte_flags(v, (v->prot & PROT_WRITE) != 0), false);
     }
     tlb_flush_all();
     return 0;
 }
 
-/* Break COW on a present, writable-denied PTE. */
-static int break_cow(struct proc *p, struct vma *v, uint64_t va, uint64_t pte) {
+/* Break COW on a present, writable-denied PTE.  mm->lock held. */
+static int break_cow(struct mm *m, struct vma *v, uint64_t va, uint64_t pte) {
     uint64_t pa = pte & MMU_PTE_ADDR_MASK;
     void *old_va = (void *)PHYS_TO_VIRT(pa);
 
@@ -956,7 +1072,7 @@ static int break_cow(struct proc *p, struct vma *v, uint64_t va, uint64_t pte) {
         if (!pg) {
             return -ENOMEM;
         }
-        mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
+        mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
         tlb_flush_all();
         return 0;
     }
@@ -965,7 +1081,7 @@ static int break_cow(struct proc *p, struct vma *v, uint64_t va, uint64_t pte) {
         if (v->flags & VMA_MAP_SHARED) {
             /* Shared cache page: remap writable and mark dirty */
             pagecache_mark_dirty(old_va);
-            mmu_set_pte(p->pagetable, va, pa, vma_pte_flags(v, true), false);
+            mmu_set_pte(m->pagetable, va, pa, vma_pte_flags(v, true), false);
             tlb_flush_all();
             return 0;
         }
@@ -975,7 +1091,7 @@ static int break_cow(struct proc *p, struct vma *v, uint64_t va, uint64_t pte) {
             return -ENOMEM;
         }
         memcpy(pg, old_va, PAGE_SIZE);
-        mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
+        mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
         pagecache_put_page(old_va);
         tlb_flush_all();
         return 0;
@@ -984,22 +1100,24 @@ static int break_cow(struct proc *p, struct vma *v, uint64_t va, uint64_t pte) {
     /* Plain anonymous COW page shared after fork */
     if (page_ref_get(old_va) == 1) {
         /* Sole remaining reference: upgrade back to writable in place */
-        mmu_set_pte(p->pagetable, va, pa, vma_pte_flags(v, true), false);
+        mmu_set_pte(m->pagetable, va, pa, vma_pte_flags(v, true), false);
     } else {
         void *pg = palloc();
         if (!pg) {
             return -ENOMEM;
         }
         memcpy(pg, old_va, PAGE_SIZE);
-        mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
+        mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
         pfree(old_va);
     }
     tlb_flush_all();
     return 0;
 }
 
-int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
-    if (!p || !p->pagetable) {
+/* mm->lock held */
+static int vm_handle_fault_locked(struct mm *m, uint64_t fault_va, bool write,
+                                  bool instr) {
+    if (!m || !m->pagetable) {
         return -1;
     }
     uint64_t va = ALIGN_DOWN(fault_va, PAGE_SIZE);
@@ -1010,7 +1128,13 @@ int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
         return -1; /* always mapped by exec; faulting here is fatal */
     }
 
-    struct vma *v = vm_find_vma(p, va);
+    struct vma *v = NULL;
+    for (uint32_t i = 0; i < m->vma_cap; i++) {
+        if (vma_contains(&m->vmas[i], va)) {
+            v = &m->vmas[i];
+            break;
+        }
+    }
     if (!v) {
         return -1; /* includes the stack guard page */
     }
@@ -1024,16 +1148,25 @@ int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
         return -1; /* PROT_NONE region: any access is fatal (like Linux) */
     }
 
-    uint64_t pte = mmu_get_user_pte(p->pagetable, va);
+    uint64_t pte = mmu_get_user_pte(m->pagetable, va);
     if (pte & 1UL) { /* present */
         if (write) {
-            return break_cow(p, v, va, pte);
+            return break_cow(m, v, va, pte);
         }
-        return -1; /* read/execute permission fault on a present page */
+        /* Read/execute fault on a present page: sibling threads (CLONE_VM)
+         * fault on the same lazily-mapped page at the same time, and whoever
+         * loses the race for mm->lock finds the PTE already valid.  The VMA
+         * check above passed, so retry the access when the mapping permits
+         * it (Linux "spurious fault"); anything else is a real fault. */
+        if (mmu_pte_permits(pte, instr)) {
+            return 0;
+        }
+        kprintf("[vm] fatal: present pte is unusable va=%lx pte=%lx\n", va, pte);
+        return -1;
     }
 
     if (v->backing == VMA_BACK_FILE) {
-        return fault_in_file_page(p, v, va, write);
+        return fault_in_file_page(m, v, va, write);
     }
     if (v->backing == VMA_BACK_ZERO) {
         if (write) {
@@ -1041,10 +1174,10 @@ int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
             if (!pg) {
                 return -ENOMEM;
             }
-            mmu_set_pte(p->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
+            mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg), vma_pte_flags(v, true), false);
         } else {
             /* Reads map the shared zero page; a later write COW-breaks it */
-            mmu_set_pte(p->pagetable, va, mmu_zero_page_pa(), vma_pte_flags(v, false),
+            mmu_set_pte(m->pagetable, va, mmu_zero_page_pa(), vma_pte_flags(v, false),
                         false);
         }
         tlb_flush_all();
@@ -1053,7 +1186,21 @@ int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
     return -1;
 }
 
+int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
+    if (!p || !p->mm) {
+        return -1;
+    }
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    int rc = vm_handle_fault_locked(m, fault_va, write, instr);
+    spin_unlock_irqrestore(&m->lock, daif);
+    return rc;
+}
+
 int vm_ensure_mapped(struct proc *p, uint64_t va, bool write) {
+    if (!p || !p->mm) {
+        return -1;
+    }
     uint64_t page = ALIGN_DOWN(va, PAGE_SIZE);
     if (page < USER_VA_MIN || page >= USER_VA_LIMIT) {
         return -1;
@@ -1061,45 +1208,104 @@ int vm_ensure_mapped(struct proc *p, uint64_t va, bool write) {
     if (page == USER_SIGTRAMP_VA) {
         return 0;
     }
-    if (mmu_get_user_pte(p->pagetable, page) & 1UL) {
+    struct mm *m = p->mm;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    if (mmu_get_user_pte(m->pagetable, page) & 1UL) {
+        spin_unlock_irqrestore(&m->lock, daif);
         return 0;
     }
-    return vm_handle_fault(p, page, write, false);
+    int rc = vm_handle_fault_locked(m, page, write, false);
+    spin_unlock_irqrestore(&m->lock, daif);
+    return rc;
 }
 
-void vm_destroy_mm(struct proc *p) {
-    if (!p || !p->pagetable) {
+/* --- shared mm lifecycle --- */
+
+struct mm *vm_mm_create(void) {
+    struct mm *m = (struct mm *)kzalloc(sizeof(*m));
+    if (!m) {
+        return NULL;
+    }
+    spin_init(&m->lock);
+    m->refcnt = 1;
+    return m;
+}
+
+void vm_mm_ref(struct mm *m) {
+    if (!m) {
         return;
     }
-    /* Release pages VMA by VMA first: shared file pages must sync their dirty
-     * data before the final page-cache reference is dropped. */
-    for (uint32_t i = 0; i < p->vma_cap; i++) {
-        struct vma *v = &p->vmas[i];
-        if (v->len > 0) {
-            zap_range(p, v->start, v->len, v);
-        }
-        if (v->file) {
-            /* Drop cache-only (clean) pages so MemFree returns to its
-             * pre-exec value once the last user of the binary goes away */
-            if (v->file->mount) {
-                struct pc_key key = { v->file->mount, v->file->ino };
-                pagecache_evict_clean(key);
-            }
-            fs_inode_put(v->file);
-            v->file = NULL;
-        }
-        v->len = 0;
-    }
-    mmu_destroy_user_pt(p->pagetable); /* frees leftover tables + sigtramp ref */
-    p->pagetable = NULL;
-    if (p->vmas) {
-        kfree(p->vmas);
-        p->vmas = NULL;
-    }
-    p->vma_cap = 0;
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    m->refcnt++;
+    spin_unlock_irqrestore(&m->lock, daif);
 }
 
-int vm_copy_vmas(struct proc *child, struct proc *parent) {
+void vm_mm_release(struct mm *m) {
+    if (!m) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&m->lock);
+    int rc = --m->refcnt;
+    uint64_t *pt = NULL;
+    struct vma *vmas = NULL;
+    struct inode *exec_in = NULL;
+    uint32_t vcap = m->vma_cap;
+    if (rc == 0) {
+        pt = m->pagetable;
+        vmas = m->vmas;
+        exec_in = m->exec_inode;
+        m->pagetable = NULL;
+        m->vmas = NULL;
+        m->vma_cap = 0;
+        m->exec_inode = NULL;
+    }
+    spin_unlock_irqrestore(&m->lock, daif);
+    if (rc > 0) {
+        return;
+    }
+    /* Last reference: release pages VMA by VMA, then the page tables */
+    if (pt) {
+        for (uint32_t i = 0; i < vcap; i++) {
+            struct vma *v = &vmas[i];
+            if (v->len > 0) {
+                for (uint64_t va = v->start; va < v->start + v->len; va += PAGE_SIZE) {
+                    uint64_t pa = mmu_zap_user_page(m, pt, va);
+                    if (pa) {
+                        release_mapped_page(pa, v);
+                    }
+                }
+            }
+            if (v->file) {
+                /* Evict the clean cache-only pages of this mapping now so
+                 * teardown does not wait for the periodic flush (MemFree
+                 * returns to its pre-exec value promptly) */
+                if (v->file->mount) {
+                    struct pc_key key = { v->file->mount, v->file->ino };
+                    pagecache_evict_clean(key);
+                }
+                fs_inode_put(v->file);
+                v->file = NULL;
+            }
+        }
+        tlb_flush_all();
+        mmu_free_parked_tables(m);
+        mmu_destroy_user_pt(pt);
+        if (vmas) {
+            kfree(vmas);
+        }
+    }
+    if (exec_in) {
+        struct pc_key key = { exec_in->mount, exec_in->ino };
+        fs_inode_put(exec_in);
+        pagecache_evict_clean(key);
+    }
+    kfree(m);
+}
+
+/* Caller must hold parent->lock (proc_clone serializes the whole fork copy:
+ * pagetable + VMAs) so a sibling thread cannot break COW or install PTEs
+ * mid-copy. */
+int vm_copy_vmas(struct mm *child, struct mm *parent) {
     if (parent->vma_cap == 0 || !parent->vmas) {
         return 0;
     }

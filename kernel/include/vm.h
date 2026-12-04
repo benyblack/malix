@@ -3,9 +3,14 @@
 
 #include <malix/types.h>
 
-/* VMA slot capacity: dynamic linker + libc + program maps need dozens of
- * regions; 256 leaves ample headroom without bloating struct proc. */
-#define VMAS_MAX  256
+#include "mmu.h"
+#include "spinlock.h"
+
+/* VMA slot capacity.  A threaded glibc program maps a stack per thread and
+ * grows/shrinks malloc arenas with mprotect, so the table is kmalloc'd per
+ * process and doubles on demand (adjacent equal mappings are merged, which
+ * keeps arena churn bounded). */
+#define VMAS_MAX  2048
 #define VMAS_INIT 64
 
 struct inode;
@@ -19,6 +24,7 @@ struct inode;
 #define VMA_MAP_SHARED 0x01U  /* writes hit the shared page cache page */
 #define VMA_MAP_PRIVATE 0x02U /* writes break COW into a private anon page */
 #define VMA_STACK 0x04U       /* grows on demand; guard page below start */
+#define VMA_HEAP  0x08U       /* the brk heap: never merged with neighbours */
 
 /* A VM area.  Areas are owned by their process and are only touched from that
  * process's own thread (syscall or its page faults), so no extra lock beyond
@@ -35,14 +41,33 @@ struct vma {
     struct inode *file; /* held reference for VMA_BACK_FILE */
 };
 
+/* Shared address space (CLONE_VM): pagetable + VMA table + heap/mmap cursors.
+ * The VMA table is mutated only under `lock` (concurrent mmap/munmap from
+ * sibling threads); faults read it under the same lock briefly. */
+struct mm {
+    uint64_t          *pagetable;
+    struct vma        *vmas;       /* kmalloc'd array of vma_cap slots */
+    uint32_t           vma_cap;
+    uint64_t           brk_start;
+    uint64_t           brk_end;
+    uint64_t           mmap_next;
+    struct inode      *exec_inode; /* held ref on the executable (lazy ELF) */
+    int                refcnt;
+    struct spinlock    lock;
+    /* Table pages emptied by zaps, freed after the TLB flush (mmu.c) */
+    void              *parked_tbl[MM_PARKED_TABLES];
+    uint32_t           nparked;
+};
+
 struct proc;
 
 void      vm_init(void);
-/* Find the VMA covering va (or NULL) */
+/* Find the VMA covering va (or NULL).  The mm lock must be held when the
+ * result is kept across operations that can mutate the table. */
 struct vma *vm_find_vma(struct proc *p, uint64_t va);
-/* Ensure p->vmas can hold at least n slots (kmalloc'd, grows up to VMAS_MAX).
- * Returns 0 or -ENOMEM. */
-int       vm_ensure_vmas(struct proc *p, uint32_t n);
+/* Ensure mm->vmas can hold at least n slots (kmalloc'd, grows up to VMAS_MAX).
+ * Returns 0 or -ENOMEM.  mm->lock must be held. */
+int       vm_ensure_vmas(struct mm *m, uint32_t n);
 
 /* Create an anonymous mapping (backing VMA_BACK_ZERO) or file mapping
  * (VMA_BACK_FILE, inode ref transferred in).  Handles MAP_FIXED + hole scan.
@@ -73,12 +98,17 @@ int       vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool in
  * VMA).  Used by copy_*_user so signals/argv can land on a lazy stack. */
 int       vm_ensure_mapped(struct proc *p, uint64_t va, bool write);
 
-/* Release the whole address space (drop per-page refs; file pages go back to
- * the page cache) and free page tables.  Also drops VMA inode references. */
-void      vm_destroy_mm(struct proc *p);
+/* Release one reference on a shared address space; the pages, page tables
+ * and the VMA table are released when the last reference goes away. */
+void      vm_mm_release(struct mm *m);
+/* Take one reference on a shared address space */
+void      vm_mm_ref(struct mm *m);
+/* Allocate an empty address space (refcnt 1) or NULL */
+struct mm *vm_mm_create(void);
 
-/* Dup VMAs into a child (for fork); FILE vmas take their own inode refs.
- * Returns 0 or negative errno (child must be torn down by caller). */
-int       vm_copy_vmas(struct proc *child, struct proc *parent);
+/* Dup VMAs into a fresh mm (for fork); FILE vmas take their own inode refs.
+ * CALLER HOLDS parent->lock.  Returns 0 or negative errno (child must be
+ * torn down by caller). */
+int       vm_copy_vmas(struct mm *child, struct mm *parent);
 
 #endif /* MALIX_VM_H */
