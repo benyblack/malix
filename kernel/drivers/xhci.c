@@ -117,6 +117,9 @@
 
 /* Input control context add-flags */
 #define XHCI_ADD_SLOT  (1U << 0)
+/* Input Control Context dword 2, bits 31:24: 1 for Address Device, Evaluate
+ * Context and Configure Endpoint (ignored by QEMU, checked by other models) */
+#define XHCI_ICTX_CONFIG_1 (1U << 24)
 #define XHCI_ADD_CTX(i) (1U << (i))
 
 /* Bounded waits.  Interrupts are masked until the scheduler starts, so
@@ -553,6 +556,7 @@ int xhci_evaluate_ep0(uint8_t slot_id, uint16_t mps) {
     slot_ctx[0] = XHCI_SLOT_CTX_ENTRIES(1);
     ep_ctx_fill(ep0, &s->ctl, XHCI_EP_CONTROL, mps, 0);
     ctrl[1] = XHCI_ADD_SLOT | XHCI_ADD_CTX(1);
+    ctrl[2] = XHCI_ICTX_CONFIG_1;
     s->mps0 = mps;
     return cmd_ctx_op(XHCI_TRB_EVALUATE, slot_id, VIRT_TO_PHYS(s->ictx));
 }
@@ -593,6 +597,7 @@ int xhci_start_int_ep(uint8_t slot_id, uint8_t ep, uint16_t mps,
     slot_ctx[0] = XHCI_SLOT_CTX_ENTRIES(ctx_idx);
     ep_ctx_fill(epc, &s->in, XHCI_EP_INT_IN, mps, interval);
     ctrl[1] = XHCI_ADD_SLOT | XHCI_ADD_CTX(ctx_idx);
+    ctrl[2] = XHCI_ICTX_CONFIG_1;
 
     if (cmd_ctx_op(XHCI_TRB_CONFIG_EP, slot_id, VIRT_TO_PHYS(s->ictx)) < 0) {
         kprintf("[usb] slot %u: configure endpoint failed (cc=%u)\n",
@@ -640,9 +645,11 @@ static void enumerate_port(uint8_t port, uint8_t speed) {
     s->id    = slot_id;
     s->port  = port;
     s->speed = speed;
-    /* EP0 max packet size from the port speed (USB 2.0/3.0 defaults); the
-     * class layer corrects it via Evaluate Context if the descriptor differs */
-    s->mps0 = (speed == 3U) ? 64U : (speed == 4U ? 512U : 8U);
+    /* EP0 max packet size until the device descriptor says otherwise: the
+     * USB default for the port speed (8 for low speed, 64 for full and
+     * high speed, 512 for SuperSpeed); the class layer corrects it via
+     * Evaluate Context if the descriptor differs */
+    s->mps0 = (speed == 4U) ? 512U : (speed == 2U ? 8U : 64U);
 
     void *ictx = palloc_zero();
     void *ctl_page = palloc_zero();
@@ -672,6 +679,7 @@ static void enumerate_port(uint8_t port, uint8_t speed) {
     slot_ctx[1] = XHCI_SLOT_ROOT_PORT(port);
     ep_ctx_fill(ep0, &s->ctl, XHCI_EP_CONTROL, s->mps0, 0);
     ctrl[1] = XHCI_ADD_SLOT | XHCI_ADD_CTX(1);
+    ctrl[2] = XHCI_ICTX_CONFIG_1;
     if (cmd_ctx_op(XHCI_TRB_ADDRESS_DEV, slot_id, VIRT_TO_PHYS(s->ictx)) < 0) {
         kprintf("[usb] xhci @ 0:%02x.%d: address device port %u failed (cc=%u)\n",
                 xhc.pci_dev, xhc.fn, port, xhc.cmd_cc);
