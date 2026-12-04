@@ -21,6 +21,7 @@ KERNEL_ELF   := $(BUILD_DIR)/malix.elf
 KERNEL_IMG   := $(BUILD_DIR)/malix.img
 INITRD_TAR   := $(BUILD_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
+MCC_HOST     := $(BUILD_DIR)/mcc-host
 
 QEMU         := qemu-system-aarch64
 QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
@@ -123,7 +124,8 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
+        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob \
+        mcc-host test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -196,6 +198,9 @@ test-dyn: build
 
 test-python: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-python
+
+mcc-host: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make mcc-host
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -281,6 +286,24 @@ test-dyn: $(KERNEL_ELF)
 test-python: $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF) --smp4
+
+# mcc-host: the same compiler as a native Linux binary, a cross-compiler for
+# the Malix target (tools/mcc-host is the freestanding runtime it runs on)
+mcc-host: $(MCC_HOST)
+
+$(BUILD_DIR)/obj/host/rt_linux.o: tools/mcc-host/rt_linux.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -mgeneral-regs-only \
+		-fno-stack-protector -c $< -o $@
+
+$(BUILD_DIR)/obj/host/crt0_linux.o: tools/mcc-host/crt0_linux.S
+	@mkdir -p $(dir $@)
+	$(CC) -c $< -o $@
+
+$(MCC_HOST): $(BUILD_DIR)/obj/user/bin/mcc.o $(BUILD_DIR)/obj/host/rt_linux.o $(BUILD_DIR)/obj/host/crt0_linux.o
+	@mkdir -p $(dir $@)
+	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-z,noexecstack -o $@ $^
+	@ls -lh $@
 
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
