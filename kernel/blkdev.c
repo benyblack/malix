@@ -137,10 +137,6 @@ static int dev_io_raw(struct blkdev *dev, uint64_t sector, uint32_t count,
     if (count == 0) {
         return 0;
     }
-    if (sector > dev->capacity_sectors ||
-        (uint64_t)count > dev->capacity_sectors - sector) {
-        return -EINVAL;
-    }
     if (is_write) {
         if (!dev->write_fn) {
             return -EIO; /* read-only device */
@@ -155,12 +151,28 @@ int blkdev_read(struct blkdev *dev, uint64_t sector, uint32_t count,
     if (!dev) {
         return -EINVAL;
     }
+    /* Bounds are relative to THIS device (partition children are strictly
+     * inside their parent; the MBR scan guarantees that). */
+    if (count == 0) {
+        return 0;
+    }
+    if (sector > dev->capacity_sectors ||
+        (uint64_t)count > dev->capacity_sectors - sector) {
+        return -EINVAL;
+    }
     return dev_io_raw(dev, dev->base_sector + sector, count, buf, false);
 }
 
 int blkdev_write(struct blkdev *dev, uint64_t sector, uint32_t count,
                  const void *buf) {
     if (!dev) {
+        return -EINVAL;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    if (sector > dev->capacity_sectors ||
+        (uint64_t)count > dev->capacity_sectors - sector) {
         return -EINVAL;
     }
     return dev_io_raw(dev, dev->base_sector + sector, count, (void *)buf,

@@ -110,6 +110,7 @@ KERNEL_C_SRCS := \
 	kernel/futex.c \
 	kernel/poll.c \
 	kernel/ext2.c \
+	kernel/fat.c \
 	kernel/procfs.c \
 	kernel/syscall.c \
 	kernel/linux_abi.c

@@ -2,6 +2,7 @@
 #include "blkdev.h"
 #include "board.h"
 #include "ext2.h"
+#include "fat.h"
 #include "fdt.h"
 #include "fs.h"
 #include "gic.h"
@@ -133,6 +134,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     sdhci_early_probe();
 #endif
     ext2_init();
+    fat_init();
     virtio_net_init();
     net_init();
     virtio_gpu_init();
