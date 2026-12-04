@@ -344,6 +344,46 @@ static void test_named_sockets(void) {
         fail("unix: send to a closed peer did not give EPIPE");
     }
 
+    /* ...and the reader sees the hang-up: POLLHUP at once and recv gives
+     * EOF (polled non-blocking, so a kernel that never notices answers
+     * EAGAIN instead of hanging this test) */
+    fcntl(a, F_SETFL, fcntl(a, F_GETFL) | O_NONBLOCK);
+    pf.fd = a;
+    pf.events = POLLIN;
+    pf.revents = 0;
+    rc = poll(&pf, 1, 200);
+    n = recv(a, buf, sizeof(buf));
+    if (rc == 1 && (pf.revents & POLLHUP) && (pf.revents & POLLIN) && n == 0) {
+        ok("unix: once the peer closed, poll reports POLLHUP and recv gives EOF");
+    } else {
+        printf("[fail] unix: closed peer: poll=%d revents=0x%x recv=%ld\n",
+               rc, pf.revents, (long)n);
+        failures++;
+    }
+
+    /* A listener that closes while a connection still waits for accept:
+     * that client has to learn it too (l2 and c2 are idle from above) */
+    if (bind_path(l2, "/tmp/sockorphan") == 0 && listen(l2, 2) == 0 &&
+        connect_path(c2, "/tmp/sockorphan") == 0) {
+        fcntl(c2, F_SETFL, fcntl(c2, F_GETFL) | O_NONBLOCK);
+        close(l2);
+        l2 = -1;
+        pf.fd = c2;
+        pf.revents = 0;
+        rc = poll(&pf, 1, 200);
+        n = recv(c2, buf, sizeof(buf));
+        if (rc == 1 && (pf.revents & POLLHUP) && n == 0 &&
+            send(c2, "x", 1) == -EPIPE) {
+            ok("unix: a listener closing with an unaccepted connection hangs that client up");
+        } else {
+            printf("[fail] unix: abandoned connection: poll=%d revents=0x%x recv=%ld\n",
+                   rc, pf.revents, (long)n);
+            failures++;
+        }
+    } else {
+        fail("unix: could not set up an unaccepted connection");
+    }
+
     /* Closing the listener releases the name */
     close(l);
     l3 = socket(AF_UNIX, SOCK_STREAM, 0);

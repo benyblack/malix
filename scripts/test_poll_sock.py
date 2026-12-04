@@ -22,6 +22,8 @@ PASS_LINES = [
     "[pass] unix: connect_path to an unknown name fails with ECONNREFUSED",
     "[pass] unix: a second bind_path on the same name fails",
     "[pass] unix: send to a closed peer fails with EPIPE",
+    "[pass] unix: once the peer closed, poll reports POLLHUP and recv gives EOF",
+    "[pass] unix: a listener closing with an unaccepted connection hangs that client up",
     "[pass] unix: the name is free again after close",
     "[pass] send: blocking unix send slept until the peer read",
     "[pass] send: peer received every byte both ways",

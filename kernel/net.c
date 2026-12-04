@@ -1184,6 +1184,27 @@ void sock_close(struct socket *s) {
         tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
         return;
     }
+    /* A listener takes its unanswered connections with it: they have no
+     * descriptor of their own, so their slots go free here and the clients
+     * that made them learn that nobody will ever accept */
+    struct socket *stale[ACCEPT_Q_CAP];
+    struct socket *orphans[ACCEPT_Q_CAP];
+    uint32_t nstale = 0, norphans = 0;
+    if (s->type == SOCK_UNIX && s->state == TCP_LISTEN) {
+        while (s->accept_head != s->accept_tail && nstale < ACCEPT_Q_CAP) {
+            struct socket *child = s->accept_q[s->accept_head % ACCEPT_Q_CAP];
+            struct socket *client = child->unix_peer;
+            s->accept_head++;
+            child->unix_peer = NULL;
+            child->used = false;
+            stale[nstale++] = child;
+            if (client) {
+                client->peer_dead = true;
+                client->unix_peer = NULL;
+                orphans[norphans++] = client;
+            }
+        }
+    }
     struct socket *peer = (s->type == SOCK_UNIX) ? s->unix_peer : NULL;
     if (peer) {
         peer->peer_dead = true;
@@ -1203,12 +1224,24 @@ void sock_close(struct socket *s) {
      * counterpart just closed */
     proc_wakeup(s);
     poll_wake();
+    for (uint32_t i = 0; i < nstale; i++) {
+        proc_wakeup(stale[i]); /* a client parked in send on an unanswered end */
+    }
+    for (uint32_t i = 0; i < norphans; i++) {
+        proc_wakeup(orphans[i]);
+    }
 
     if (send_fin) {
         tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
     }
     if (rx_buf) {
         kfree(rx_buf);
+    }
+    for (uint32_t i = 0; i < nstale; i++) {
+        if (stale[i]->rx_buf) {
+            kfree(stale[i]->rx_buf);
+            stale[i]->rx_buf = NULL;
+        }
     }
 }
 
@@ -1263,9 +1296,10 @@ uint32_t sock_poll_events(struct socket *s) {
         if (s->rx_rpos != s->rx_wpos) {
             ev |= POLLIN | POLLRDNORM;
         }
-        if (!s->unix_peer || s->unix_peer->peer_dead) {
+        /* peer_dead is set on the end that outlives its peer (sock_close) */
+        if (s->peer_dead || !s->unix_peer || !s->unix_peer->used) {
             /* peer closed: readable EOF; writes fail */
-            ev |= POLLIN | POLLRDHUP | POLLERR;
+            ev |= POLLIN | POLLRDNORM | POLLRDHUP | POLLERR;
             if (s->rx_rpos == s->rx_wpos) {
                 ev |= POLLHUP;
             }
@@ -1733,7 +1767,7 @@ static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
                 return -EBADF;
             }
             struct socket *peer = s->unix_peer;
-            if (!peer || peer->peer_dead || !peer->used) {
+            if (!peer || s->peer_dead || !peer->used) {
                 spin_unlock_irqrestore(&net_lock, daif);
                 return -EPIPE;
             }
@@ -1846,7 +1880,7 @@ static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
             return (ssize_t)n;
         }
         bool eof = (s->type == SOCK_UNIX)
-                       ? (!s->unix_peer || s->unix_peer->peer_dead)
+                       ? (s->peer_dead || !s->unix_peer || !s->unix_peer->used)
                        : (s->type != SOCK_NETLINK && s->type != SOCK_DGRAM &&
                           (s->peer_closed || s->state == TCP_CLOSED));
         if (eof) {
