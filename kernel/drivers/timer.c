@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "board.h"
 #include "gic.h"
+#include "input.h"
 #include "proc.h"
 #include "kstring.h"
 #include "smp.h"
@@ -49,6 +50,7 @@ void timer_handle_irq(void) {
     if (c->id == 0) {
         g_ticks++;
         uart_poll_rx();
+        input_tick(); /* poll-driven input devices (USB) */
     }
     write_cntp_tval(tick_interval);
     proc_tick();

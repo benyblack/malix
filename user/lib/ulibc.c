@@ -219,6 +219,11 @@ int reboot(uint32_t cmd) {
     return (int)__malix_syscall(SYS_REBOOT, (uint64_t)cmd, 0, 0, 0);
 }
 
+int poll(struct pollfd *fds, int nfds, int timeout_ms) {
+    return (int)__malix_syscall(SYS_POLL, (uint64_t)(uintptr_t)fds, (uint64_t)(int64_t)nfds,
+                                (uint64_t)(int64_t)timeout_ms, 0);
+}
+
 int socket(int domain, int type, int proto) {
     return (int)__malix_syscall(SYS_SOCKET, (uint64_t)domain, (uint64_t)type, (uint64_t)proto, 0);
 }
@@ -238,6 +243,14 @@ int accept(int fd, uint32_t *peer_ip, uint16_t *peer_port) {
 
 int connect(int fd, uint32_t ip, uint16_t port) {
     return (int)__malix_syscall(SYS_CONNECT, (uint64_t)fd, (uint64_t)ip, (uint64_t)port, 0);
+}
+
+int bind_path(int fd, const char *path) {
+    return (int)__malix_syscall(SYS_BIND_PATH, (uint64_t)fd, (uint64_t)(uintptr_t)path, 0, 0);
+}
+
+int connect_path(int fd, const char *path) {
+    return (int)__malix_syscall(SYS_CONNECT_PATH, (uint64_t)fd, (uint64_t)(uintptr_t)path, 0, 0);
 }
 
 ssize_t send(int fd, const void *buf, size_t len) {

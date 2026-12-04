@@ -1,25 +1,23 @@
 #include "virtio_input.h"
 #include "arch.h"
-#include "fs.h"
+#include "input.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "mm.h"
-#include "proc.h"
 #include "spinlock.h"
 #include "virtio.h"
 
-#define INPUT_RING_CAP   128U
+/* virtio-input: the device's event queue feeds the input core (input.c),
+ * which owns /dev/input.  Events arrive as Linux evdev records and are
+ * passed through unchanged, EV_SYN included. */
+
 #define INPUT_DMA_SLOTS  32U
 
 static struct spinlock            inp_lock = SPINLOCK_INIT;
 static struct virtio_dev         *inp_dev;
 static struct virtqueue           inp_eventq;
 static struct virtio_input_event *inp_dma_bufs;
-static struct virtio_input_event  inp_ring[INPUT_RING_CAP];
-static uint32_t                   inp_head;
-static uint32_t                   inp_tail;
 static bool                       inp_ready;
-static int                        inp_wait_chan;
 
 static void inp_repost(uint16_t desc_id) {
     if (desc_id >= INPUT_DMA_SLOTS) {
@@ -35,22 +33,13 @@ static void inp_repost(uint16_t desc_id) {
 static void inp_drain_used(void) {
     uint16_t id = 0;
     uint32_t len = 0;
-    bool got = false;
 
     while (virtq_poll_used(&inp_eventq, &id, &len)) {
         if (id < INPUT_DMA_SLOTS && len >= sizeof(struct virtio_input_event)) {
-            uint32_t next = (inp_head + 1U) % INPUT_RING_CAP;
-            if (next != inp_tail) {
-                inp_ring[inp_head] = inp_dma_bufs[id];
-                inp_head = next;
-                got = true;
-            }
+            struct virtio_input_event *ev = &inp_dma_bufs[id];
+            input_push(ev->type, ev->code, (int32_t)ev->value);
         }
         inp_repost(id);
-    }
-
-    if (got) {
-        proc_wakeup(&inp_wait_chan);
     }
 }
 
@@ -59,41 +48,6 @@ static void inp_irq_handler(void *ctx) {
     uint64_t daif = spin_lock_irqsave(&inp_lock);
     inp_drain_used();
     spin_unlock_irqrestore(&inp_lock, daif);
-}
-
-static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
-    (void)priv;
-    (void)off;
-    if (!inp_ready || len < sizeof(struct virtio_input_event)) {
-        return -EINVAL;
-    }
-
-    size_t max_ev = len / sizeof(struct virtio_input_event);
-    size_t count = 0;
-    struct virtio_input_event *out = (struct virtio_input_event *)dst;
-
-    spin_lock(&inp_lock);
-    inp_drain_used();
-
-    while (count == 0) {
-        while (count < max_ev && inp_tail != inp_head) {
-            out[count++] = inp_ring[inp_tail];
-            inp_tail = (inp_tail + 1U) % INPUT_RING_CAP;
-        }
-        if (count > 0) {
-            break;
-        }
-        struct proc *p = proc_current();
-        if (p && sig_actionable_mask(p) != 0) {
-            spin_unlock(&inp_lock);
-            return -EINTR;
-        }
-        proc_sleep_unlock(&inp_wait_chan, &inp_lock);
-        inp_drain_used();
-    }
-    spin_unlock(&inp_lock);
-
-    return (ssize_t)(count * sizeof(struct virtio_input_event));
 }
 
 int virtio_input_init(void) {
@@ -128,7 +82,7 @@ int virtio_input_init(void) {
     }
 
     inp_ready = true;
-    vfs_register_dev("input", input_dev_read, NULL, NULL, NULL);
+    input_register("virtio-input");
     kprintf("[inp]  virtio-input event device ready (/dev/input, IRQ %u)\n", inp_dev->irq);
     return 0;
 }

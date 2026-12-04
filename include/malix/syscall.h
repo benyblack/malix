@@ -54,6 +54,31 @@
 #define SYS_TCGETPGRP  55
 #define SYS_KILLPG     56
 
+/* Readiness and named unix sockets */
+#define SYS_POLL         57
+#define SYS_BIND_PATH    58
+#define SYS_CONNECT_PATH 59
+
+/* poll(): wait on several file descriptors at once */
+#define POLLIN      0x0001U
+#define POLLPRI     0x0002U
+#define POLLOUT     0x0004U
+#define POLLERR     0x0008U
+#define POLLHUP     0x0010U
+#define POLLNVAL    0x0020U
+#define POLLRDNORM  0x0040U
+#define POLLRDBAND  0x0080U
+#define POLLWRNORM  0x0100U
+#define POLLWRBAND  0x0200U
+#define POLLRDHUP   0x2000U
+
+struct pollfd {
+    int32_t fd;
+    int16_t events;  /* wanted: POLLIN, POLLOUT, ... */
+    int16_t revents; /* ready: the wanted bits, plus POLLERR, POLLHUP and
+                        POLLNVAL whenever they apply */
+};
+
 #define SYS_SOCKET   40
 #define SYS_BIND     41
 #define SYS_LISTEN   42

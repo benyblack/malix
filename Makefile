@@ -91,6 +91,7 @@ KERNEL_C_SRCS := \
 	kernel/drivers/virtio_net.c \
 	kernel/drivers/virtio_gpu.c \
 	kernel/drivers/virtio_input.c \
+	kernel/drivers/input.c \
 	kernel/net.c \
 	kernel/kmain.c \
 	kernel/board.c \

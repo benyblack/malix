@@ -6,6 +6,7 @@
 #include "fdt.h"
 #include "fs.h"
 #include "gic.h"
+#include "input.h"
 #include "kmalloc.h"
 #include "kprintf.h"
 #include "mm.h"
@@ -126,6 +127,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     proc_init();
     futex_init();
     poll_init();
+    input_init();
     procfs_init();
     blkdev_init();
     virtio_probe_all();

@@ -60,7 +60,13 @@ int          meminfo(struct malix_meminfo *mi);
 int64_t      uptime_ms(void);
 int          reboot(uint32_t cmd);
 
+/* Wait until any of nfds descriptors is ready for the events it asks for.
+ * Returns the number of ready descriptors, 0 when timeout_ms ran out (a
+ * negative timeout waits forever), or a negative errno (-EINTR). */
+int          poll(struct pollfd *fds, int nfds, int timeout_ms);
+
 /* Networking */
+#define AF_UNIX     1
 #define AF_INET     2
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
@@ -70,6 +76,11 @@ int          bind(int fd, uint32_t ip, uint16_t port);
 int          listen(int fd, int backlog);
 int          accept(int fd, uint32_t *peer_ip, uint16_t *peer_port);
 int          connect(int fd, uint32_t ip, uint16_t port);
+/* AF_UNIX stream sockets under a name (a path that lives in the kernel's
+ * socket table, not in the file system).  connect_path fails with
+ * -ECONNREFUSED while nobody listens on the name. */
+int          bind_path(int fd, const char *path);
+int          connect_path(int fd, const char *path);
 ssize_t      send(int fd, const void *buf, size_t len);
 ssize_t      recv(int fd, void *buf, size_t len);
 int          net_ping(uint32_t ip, uint16_t seq);
