@@ -73,6 +73,9 @@ class FdtBoardInfo(ctypes.Structure):
         ("pci_mmio32_base", ctypes.c_uint64),
         ("pci_mmio64_base", ctypes.c_uint64),
         ("pci_irq_map", ctypes.c_uint32 * 32),
+        ("sdhci_base", ctypes.c_uint64 * 2),
+        ("sdhci_irq", ctypes.c_uint32 * 2),
+        ("num_sdhci", ctypes.c_uint32),
     ]
 
 lib = ctypes.CDLL("/tmp/libfdt.so")
@@ -116,6 +119,7 @@ assert min(bases) == 0x0a000000 and max(bases) == 0x0a003e00
 assert min(irqs) == 48 and max(irqs) == 79
 # QEMU virt PCIe interrupt-map swizzles bus 0 INTA across SPIs 3..6 -> INTIDs 35..38
 assert [bi.pci_irq_map[d] for d in range(8)] == [35, 36, 37, 38, 35, 36, 37, 38], [bi.pci_irq_map[d] for d in range(8)]
+assert bi.num_sdhci == 0, f"virt DTB unexpectedly lists {bi.num_sdhci} SDHCI controllers"
 print("[pass] QEMU virt DTB (hvc + PCI interrupt-map) assertions passed")
 
 # Test 1b: real QEMU virt DTB with virtualization=on (EL2 -> psci=smc)
@@ -186,9 +190,14 @@ prop("ranges",
      u32(0x40000000, 0, 0xff800000, 0x00800000))
 begin_node("serial@7e201000")
 prop("compatible", b"arm,pl011\x00arm,primecell\x00")
-prop("reg", u32(0x7e201000, 0x1000))
+prop("reg", u32(0x7E201000, 0x1000))
 prop("interrupts", u32(0, 121, 4))
 prop("status", b"okay\x00")
+end_node()
+begin_node("mmc@7e300000")
+prop("compatible", b"brcm,bcm2711-emmc\x00brcm,bcm2835-sdhci\x00brcm,sdhci-iproc\x00")
+prop("reg", u32(0x7E300000, 0x100))
+prop("interrupts", u32(0, 126, 4))
 end_node()
 begin_node("interrupt-controller@40041000")
 prop("compatible", b"arm,gic-400\x00")
@@ -227,7 +236,10 @@ assert bi2.timer_irq == 30
 assert bi2.psci_method == FDT_PSCI_NONE
 assert bi2.has_spin_table is True
 assert [bi2.cpu_release_addr[i] for i in range(4)] == [0xd8, 0xe0, 0xe8, 0xf0]
-print("[pass] RPi4 ranges, timer, and spin-table assertions passed")
+assert bi2.num_sdhci == 1, f"RPi4 DTB: expected 1 SDHCI controller, got {bi2.num_sdhci}"
+assert bi2.sdhci_base[0] == 0xfe300000, hex(bi2.sdhci_base[0])
+assert bi2.sdhci_irq[0] == 158, bi2.sdhci_irq[0]  # GIC SPI 126 + 32
+print("[pass] RPi4 ranges, timer, spin-table, and EMMC SDHCI assertions passed")
 
 # Test 3: synthetic Apple Virtualization.framework DTB (GICv3, PCI ECAM + MMIO32/64, hypervisor model, no PL011)
 strings3 = bytearray()

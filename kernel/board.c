@@ -136,4 +136,16 @@ void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
         b->virtio[i].size = bi->virtio[i].size;
         b->virtio[i].irq  = bi->virtio[i].irq;
     }
+
+    /* SD host controllers: a live DTB overrides the board defaults. */
+    if (bi->num_sdhci > 0) {
+        b->num_sdhci = bi->num_sdhci;
+        if (b->num_sdhci > BOARD_SDHCI_MAX) {
+            b->num_sdhci = BOARD_SDHCI_MAX;
+        }
+        for (uint32_t i = 0; i < b->num_sdhci; i++) {
+            b->sdhci_base[i] = bi->sdhci_base[i];
+            b->sdhci_irq[i]  = bi->sdhci_irq[i];
+        }
+    }
 }
