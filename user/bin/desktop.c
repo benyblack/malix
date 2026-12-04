@@ -1490,7 +1490,8 @@ static void event_loop(void) {
 }
 
 int main(int argc, char **argv) {
-    signal(SIGPIPE, SIG_IGN);
+    /* sends to a vanished client fail with -EPIPE (Malix does not raise
+     * SIGPIPE), which send_all_or_drop handles by dropping the client */
     int first_prog = 1;
     if (argc > 1 && strcmp(argv[1], "-v") == 0) {
         verbose = 1;
