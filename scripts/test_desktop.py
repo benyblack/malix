@@ -101,6 +101,8 @@ def main() -> int:
     ap.add_argument("kernel", nargs="?", default="build/malix.elf")
     ap.add_argument("--input", choices=["virtio", "usb"], default="virtio",
                     help="virtio input devices (default) or qemu-xhci USB")
+    ap.add_argument("--stall", action="store_true",
+                    help="also run the stalled-client step (needs the outbox desktop)")
     args = ap.parse_args()
     kernel_elf = args.kernel
 
@@ -181,6 +183,19 @@ def main() -> int:
             os.write(master_fd, bytes([ch]))
             time.sleep(0.001)
 
+    def drain(seconds: float = 1.2) -> None:
+        """Keep reading the serial into buf for a while (a sleep alone
+        does not: nothing appends to buf outside the read paths)."""
+        nonlocal buf
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([master_fd], [], [], 0.1)
+            if rlist:
+                chunk = os.read(master_fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+
     def dump():
         """Screendump through the monitor and parse it."""
         if os.path.exists(PPM):
@@ -210,6 +225,11 @@ def main() -> int:
             {"type": "abs", "data": {"axis": "x", "value": ax}},
             {"type": "abs", "data": {"axis": "y", "value": ay}},
         ]})
+
+    def dpx(x: int, y: int) -> tuple[int, int]:
+        """The pixel the desktop derives from the tablet values for (x, y)"""
+        ax, ay = to_abs(x, y)
+        return (ax * 1023 // 32767, ay * 767 // 32767)
 
     def mouse_move(x: int, y: int):
         qmp_cmd(QMP_SOCK, abs_move(x, y))
@@ -316,13 +336,34 @@ def main() -> int:
         print("[pass] dragged Monitor to (%d,%d); old spot revealed, "
               "title bar at the new place" % nt2)
 
-        # --- 4. focus the terminal again and type uname -a ---
+        # --- 4. focus the terminal and type real text into it ---
         click(t1[0] + 300, t1[1] + 10)  # on Terminal's title bar
-        expect(r"\[desktop\] focus 1 'Terminal'", timeout=45.0)
-        for key in ("u", "n", "a", "m", "e", "spc", "minus", "a", "ret"):
+        expect(r"\[desktop\] focus 1 'Terminal'(?=[\r\n])", timeout=45.0)
+        typed = [("e", None), ("c", None), ("h", None), ("o", None), ("spc", None),
+                 ("t", None), ("y", None), ("p", None), ("e", None), ("d", None),
+                 ("minus", None), ("o", None), ("k", None), ("spc", None),
+                 ("shift-dot", None), ("spc", None), ("slash", None),
+                 ("d", None), ("e", None), ("v", None), ("slash", None),
+                 ("c", None), ("o", None), ("n", None), ("s", None), ("o", None),
+                 ("l", None), ("e", None), ("ret", None)]
+        for key, _ in typed:
             sendkey(key)
         expect(r"\[desktop\] char 13(?=[\r\n])", timeout=45.0)  # the Return key
-        time.sleep(2.0)  # let the shell answer and the desktop repaint
+        time.sleep(1.5)  # the shell runs the command, writes to /dev/console
+        # the typed TEXT must be right, not just some pixels: the command
+        # wrote to /dev/console, which is this serial line
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and \
+                not re.search(r"typed-ok\r*\n", buf[-3000:]):
+            rlist, _, _ = select.select([master_fd], [], [], 0.2)
+            if rlist:
+                chunk = os.read(master_fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+        assert re.search(r"typed-ok\r*\n", buf[-3000:]), \
+            "the typed command did not produce 'typed-ok' on the console"
+        time.sleep(1.0)
         pixel = dump()
         fg = (0xE5, 0xE5, 0xE5)  # the terminal's light grey
         cx0, cy0 = t1[0] + 1, t1[1] + 21
@@ -332,9 +373,25 @@ def main() -> int:
                 if pixel(x, y) == fg:
                     cnt += 1
         assert cnt >= 300, f"only {cnt} terminal-foreground pixels in the client area"
-        print(f"[pass] typed uname -a into the terminal ({cnt} foreground pixels)")
+        print(f"[pass] typed 'echo typed-ok > /dev/console' into the terminal "
+              f"({cnt} foreground pixels, text on the console)")
 
-        # --- 5. close Monitor with its close box (its title bar now pokes
+        # --- 5. close the Terminal with its close box; nothing must linger ---
+        click(t1[0] + t1[2] - 11, t1[1] + 11)  # centre of Terminal's close box
+        expect(r"\[desktop\] window 1 'Terminal' closed(?=[\r\n])", timeout=45.0)
+        time.sleep(1.5)  # the shell inside the pty dies of the hangup
+        send("ps")
+        read_until("PID", timeout=30.0)
+        drain(1.2)
+        last_ps = buf[buf.rindex("PID"):]
+        rows = re.findall(
+            r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+[A-Z]+\s+\d+\s+(\S+)\s*$",
+            last_ps, re.M)
+        assert "gterm" not in rows, f"gterm still alive: {rows}"
+        assert rows.count("sh") == 1, f"the terminal's shell still alive: {rows}"
+        print("[pass] Terminal closed; no gterm, one sh left")
+
+        # --- 6. close Monitor with its close box (its title bar now pokes
         # out past Terminal's right edge, so the box is clickable) ---
         mw = int(w2.group(4))  # Monitor's outer width from its window line
         bx = nt2[0] + mw - 11  # centre of the 12x12 close box
@@ -374,9 +431,101 @@ def main() -> int:
         assert white > 0, "no cursor-white pixel at the pointer position"
         print(f"[pass] cursor visible at (900,700) ({white} white pixels)")
 
-        # --- 8. Ctrl-Alt-Backspace: clean exit, no leaked pages ---
+        # --- 8. a stalled client must not freeze the desktop ---
+        run_stall = args.stall
+        if run_stall:
+            send("gstall &")
+            w4 = expect(r"\[desktop\] window (\d+) 'Stall' at \((-?\d+),(-?\d+)\) "
+                        r"(\d+)x(\d+)(?=[\r\n])", timeout=90.0)
+            s0 = (int(w4.group(2)), int(w4.group(3)))
+            print("[pass] gstall window %s at %s; flooding it with pointer moves"
+                  % (w4.group(1), s0))
+            # ~600 absolute moves across gstall's client area, in small batches
+            # (a single multi-hundred-event burst overruns the guest's input
+            # queue and wedges it kernel-side): each move becomes a MOUSE record
+            # for a client that never reads, so its 512-event outbox overflows
+            # and the desktop drops it - while every other window keeps working
+            for b in range(20):
+                events = []
+                for i in range(30):
+                    k = b * 30 + i
+                    qx = s0[0] + 4 + (k % 100)
+                    qy = s0[1] + 24 + (k % 60)
+                    events.append({"type": "abs",
+                                   "data": {"axis": "x", "value": qx * 32767 // 1023}})
+                    events.append({"type": "abs",
+                                   "data": {"axis": "y", "value": qy * 32767 // 767}})
+                qmp_cmd(QMP_SOCK, ("input-send-event", {"events": events}))
+                time.sleep(0.15)
+            expect(r"\[desktop\] drop \d+ 'Stall' stalled(?=[\r\n])", timeout=240.0)
+            print("[pass] stalled gstall dropped")
+            # the desktop must still be fully alive: move Files, launch a
+            # fresh Terminal from the menu, focus it, type into it
+            p0 = dpx(200, 95)
+            mouse_move(200, 95)
+            button(True)
+            p1 = dpx(230, 115)
+            mouse_move(230, 115)
+            button(False)
+            m = expect(r"\[desktop\] window (\d+) 'Files[^']*' moved to "
+                       r"\((\d+),(\d+)\)(?=[\r\n])", timeout=90.0)
+            exp = (p1[0] - (p0[0] - 72), p1[1] - (p0[1] - 82))
+            assert (int(m.group(2)), int(m.group(3))) == exp, \
+                f"Files moved to ({m.group(2)},{m.group(3)}), expected {exp}"
+            click(20, 10)  # the Menu button
+            expect(r"\[desktop\] menu open(?=[\r\n])", timeout=90.0)
+            click(40, 34)  # the first entry: Terminal
+            expect(r"\[desktop\] window 5 'Terminal' at "
+                   r"\((-?\d+),(-?\d+)\)(?=[\r\n])", timeout=90.0)
+            click(420, 140)  # on the new Terminal's title bar
+            expect(r"\[desktop\] focus 5 'Terminal'(?=[\r\n])", timeout=90.0)
+            sendkey("x")
+            expect(r"\[desktop\] char 120(?=[\r\n])", timeout=90.0)
+            send("kill %2")  # gstall: the desktop already dropped it
+            read_until("malix:/# ", timeout=60.0)
+            print("[pass] desktop responsive during/after the stall "
+                  "(Files moved to %s, fresh gterm typed)" % (exp,))
+
+        # --- 9. Menu -> Exit: the desktop and every client must be gone ---
+        # launch a fresh Monitor first, so its EOF exit line is exercised
+        # too (the first Monitor left through its close box, and gfile's
+        # CLOSE path is silent by design - only EOF prints their lines)
+        click(20, 10)
+        expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
+        click(40, 70)  # the third entry: Monitor
+        expect(r"\[desktop\] window 4 'Monitor' at "
+               r"\((-?\d+),(-?\d+)\) (\d+)x(\d+)(?=[\r\n])", timeout=90.0)
+        click(20, 10)  # the Menu button again
+        expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
+        click(40, 88)  # the fourth entry: Exit
+        expect(r"\[desktop\] menu close 'Exit'(?=[\r\n])", timeout=45.0)
+        expect(r"\[desktop\] exited(?=[\r\n])", timeout=45.0)
+        time.sleep(2.0)  # the clients see EOF and leave
+        send("ps")
+        read_until("PID", timeout=30.0)
+        drain(1.2)
+        last_ps = buf[buf.rindex("PID"):]
+        rows = re.findall(
+            r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+[A-Z]+\s+\d+\s+(\S+)\s*$",
+            last_ps, re.M)
+        for gone in ("gterm", "gfile", "gmon", "gstall"):
+            assert gone not in rows, f"{gone} outlived the desktop: {rows}"
+        # every client sees EOF when the desktop exits and prints its one
+        # exit line; gterm's has counted once per session (close box here,
+        # EOF at Menu -> Exit), gfile and gmon print exactly once
+        assert buf.count("gterm: leaving") >= 1, "gterm printed no exit line"
+        for line in ("gfile: desktop gone", "gmon: desktop gone"):
+            assert buf.count(line) == 1, \
+                f"expected exactly one '{line}' on the console, got {buf.count(line)}"
+        print("[pass] Menu -> Exit: desktop and all clients gone, one exit "
+              "line each")
+
+        # --- 10. second session: Ctrl-Alt-Backspace must end it too ---
+        send("desktop gterm &")
+        expect(r"\[desktop\] window 1 'Terminal' at ", timeout=90.0)
         sendkey("ctrl-alt-backspace")
-        expect(r"\[desktop\] exited", timeout=45.0)
+        expect(r"\[desktop\] exited(?=[\r\n])", timeout=45.0)
+        print("[pass] Ctrl-Alt-Backspace ended the second session")
         time.sleep(2.0)
         send("free")
         read_until("Cached:", timeout=60.0)

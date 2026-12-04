@@ -13,6 +13,8 @@
  * observable behaviour; the log lines on stderr are a contract with the
  * test, keep their formats. */
 
+extern const uint8_t font8x16[95][16];
+
 #define PANEL_H   22
 #define TITLE_H   20
 #define CLOSE_BOX 12
@@ -39,18 +41,28 @@
 #define C_POPUP     0x2C3140u
 #define C_CURSOR    0xFFFFFFu
 
-/* A client's request accumulator: one gui_req record plus its payload */
+#define OUTBOX_CAP 512              /* events; 8 KiB, the peer ring's size */
+
+/* A client's request accumulator plus the events it has not taken yet */
 struct client {
     int      fd;                     /* socket, -1 when the slot is free */
     int      win;                    /* index in wins[], -1 until WIN_NEW */
     uint32_t have;                   /* bytes held in buf */
     uint8_t  buf[sizeof(struct gui_req) + GUI_TEXT_MAX];
+    /* the outbox: a client that stops reading gets its events queued here
+     * (the socket is non-blocking) instead of freezing the desktop; when
+     * the ring overflows the client is dropped like a disconnect */
+    struct gui_event outbox[OUTBOX_CAP];
+    uint32_t ob_head;                /* oldest queued event */
+    uint32_t ob_count;               /* queued events */
+    uint32_t ob_bytes;               /* head-event bytes already sent */
 };
 
 struct win {
     int      used;
     int      id;                     /* stable, logged number, 1 upward */
     int      fd;                     /* owning client's socket */
+    int      ci;                     /* owning client's slot in clients[] */
     int      ox, oy;                 /* outer rectangle on screen */
     int      cw, ch;                 /* client area size */
     char     title[GUI_TITLE_MAX];
@@ -184,10 +196,6 @@ static void outline_px(uint32_t *buf, int bw, int bh, int x, int y, int w, int h
 static void text_px(uint32_t *buf, int bw, int bh, int x, int y,
                     const char *s, int n, uint32_t px_color,
                     const struct rect *clip) {
-    /* declared here, not at file scope: mcc turns a file-scope `extern`
-     * array into a definition and the multi-source link then fails with
-     * "duplicate symbol" (block-scope externs are fine) */
-    extern const uint8_t font8x16[95][16];
     for (int i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c < 0x20u || c > 0x7Eu) {
@@ -514,7 +522,82 @@ static void flush_dirty(void) {
 
 /* --- Windows --- */
 
-static void send_all_or_drop(int wi, const struct gui_event *ev);
+static void drop_client(int ci);
+
+/* Queue one event; a MOUSE/BUTTON/WHEEL supersedes an unconsumed MOUSE
+ * (a stalled client needs no stale positions), an overflow drops it */
+static void outbox_push(int ci, const struct gui_event *ev) {
+    struct client *c = &clients[ci];
+    if (c->ob_count > 0 &&
+        (ev->type == GUI_EV_MOUSE || ev->type == GUI_EV_BUTTON ||
+         ev->type == GUI_EV_WHEEL)) {
+        struct gui_event *last =
+            &c->outbox[(c->ob_head + c->ob_count - 1) % OUTBOX_CAP];
+        if (last->type == GUI_EV_MOUSE) {
+            *last = *ev;
+            return;
+        }
+    }
+    if (c->ob_count == OUTBOX_CAP) {
+        int wi = c->win;
+        if (wi >= 0 && wins[wi].used) {
+            dprintf(STDERR_FILENO, "[desktop] drop %d '%s' stalled\n",
+                    wins[wi].id, wins[wi].title);
+        } else {
+            dprintf(STDERR_FILENO, "[desktop] drop stalled\n");
+        }
+        drop_client(ci);
+        return;
+    }
+    c->outbox[(c->ob_head + c->ob_count) % OUTBOX_CAP] = *ev;
+    c->ob_count++;
+}
+
+/* Write from the outbox while the peer's ring takes more; a partial send
+ * keeps the unsent tail of the head event queued in front of the rest */
+static void outbox_flush(int ci) {
+    struct client *c = &clients[ci];
+    while (c->fd >= 0 && c->ob_count > 0) {
+        const uint8_t *p = (const uint8_t *)&c->outbox[c->ob_head] + c->ob_bytes;
+        size_t len = sizeof(struct gui_event) - c->ob_bytes;
+        ssize_t n = send(c->fd, p, len);
+        if (n == (ssize_t)len) {
+            c->ob_bytes = 0;
+            c->ob_head = (c->ob_head + 1) % OUTBOX_CAP;
+            c->ob_count--;
+        } else if (n < 0 && n != -EAGAIN) {
+            drop_client(ci);         /* -EPIPE: the client is gone */
+            return;
+        } else if (n > 0) {
+            c->ob_bytes += (uint32_t)n;
+        } else {
+            return;                  /* the peer's ring is full again */
+        }
+    }
+}
+
+/* The only way an event reaches a client: straight to the socket, or
+ * lined up in the outbox behind the unsent tail when the peer is slow */
+static void client_send(int ci, const struct gui_event *ev) {
+    struct client *c = &clients[ci];
+    if (c->fd < 0) {
+        return;
+    }
+    if (c->ob_count > 0) {
+        outbox_push(ci, ev);
+        return;
+    }
+    ssize_t n = send(c->fd, ev, sizeof(*ev));
+    if (n == (ssize_t)sizeof(*ev)) {
+        return;
+    }
+    if (n < 0 && n != -EAGAIN) {
+        drop_client(ci);             /* -EPIPE: the client is gone */
+        return;
+    }
+    c->ob_bytes = n > 0 ? (uint32_t)n : 0;
+    outbox_push(ci, ev);
+}
 
 static void win_event(int wi, uint32_t type, int32_t a, int32_t b) {
     struct gui_event ev;
@@ -525,28 +608,7 @@ static void win_event(int wi, uint32_t type, int32_t a, int32_t b) {
     if (wi < 0 || wi >= MAX_WIN || !wins[wi].used || wins[wi].fd < 0) {
         return;
     }
-    send_all_or_drop(wi, &ev);
-}
-
-/* Send one event to the window's client; a dead socket drops the client */
-static void send_all_or_drop(int wi, const struct gui_event *ev) {
-    int fd = wins[wi].fd;
-    const uint8_t *p = (const uint8_t *)ev;
-    size_t len = sizeof(*ev);
-    while (len > 0) {
-        ssize_t n = send(fd, p, len);
-        if (n <= 0) {
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (clients[i].fd == fd) {
-                    drop_client(i);
-                    return;
-                }
-            }
-            return;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
+    client_send(wins[wi].ci, &ev);
 }
 
 static void focus_set(int wi) {
@@ -745,6 +807,7 @@ static void handle_request(int ci, const struct gui_req *r, const uint8_t *paylo
         w->used = 1;
         w->id = next_id++;
         w->fd = c->fd;
+        w->ci = ci;
         w->cw = cw;
         w->ch = ch;
         w->pix = pix;
@@ -840,6 +903,9 @@ static void drop_client(int ci) {
         remove_window(wi, 1); /* a client that disconnects loses its window */
     }
     c->have = 0;
+    c->ob_head = 0;
+    c->ob_count = 0;
+    c->ob_bytes = 0;
 }
 
 static void accept_new_client(void) {
@@ -861,6 +927,9 @@ static void accept_new_client(void) {
     clients[slot].fd = fd;
     clients[slot].win = -1;
     clients[slot].have = 0;
+    clients[slot].ob_head = 0;
+    clients[slot].ob_count = 0;
+    clients[slot].ob_bytes = 0;
 }
 
 /* --- Keyboard --- */
@@ -873,16 +942,53 @@ static int is_modifier(uint16_t code) {
 }
 
 /* The character a key types under the current modifiers (US layout),
- * or -1 when it types nothing */
+ * or -1 when it types nothing.  Linux key codes are NOT contiguous for
+ * the letters (Q..P = 16..25, A..L = 30..38, Z..M = 44..50, with the
+ * punctuation row in between), so every key is matched by name. */
 static int key_char(uint16_t code) {
     int c = -1;
-    if (code >= KEY_A && code <= KEY_Z) {
-        c = 'a' + (code - KEY_A);
+    switch (code) {
+    /* the letters, top row down */
+    case KEY_Q: c = 'q'; break;
+    case KEY_W: c = 'w'; break;
+    case KEY_E: c = 'e'; break;
+    case KEY_R: c = 'r'; break;
+    case KEY_T: c = 't'; break;
+    case KEY_Y: c = 'y'; break;
+    case KEY_U: c = 'u'; break;
+    case KEY_I: c = 'i'; break;
+    case KEY_O: c = 'o'; break;
+    case KEY_P: c = 'p'; break;
+    case KEY_A: c = 'a'; break;
+    case KEY_S: c = 's'; break;
+    case KEY_D: c = 'd'; break;
+    case KEY_F: c = 'f'; break;
+    case KEY_G: c = 'g'; break;
+    case KEY_H: c = 'h'; break;
+    case KEY_J: c = 'j'; break;
+    case KEY_K: c = 'k'; break;
+    case KEY_L: c = 'l'; break;
+    case KEY_Z: c = 'z'; break;
+    case KEY_X: c = 'x'; break;
+    case KEY_C: c = 'c'; break;
+    case KEY_V: c = 'v'; break;
+    case KEY_B: c = 'b'; break;
+    case KEY_N: c = 'n'; break;
+    case KEY_M: c = 'm'; break;
+    }
+    if (c >= 0) {
+        /* Shift and Caps Lock flip the case (but not together), Ctrl
+         * combos are the control characters: Ctrl+C = 3, D = 4, Z = 26 */
         if (kb_shift != kb_caps) {
             c -= 32;
         }
-    } else if (code >= KEY_1 && code <= KEY_0) {
-        /* shifted digits: !@#$%^&*() */
+        if (kb_ctrl) {
+            c &= 0x1F;
+        }
+        return c;
+    }
+    if (code >= KEY_1 && code <= KEY_0) {
+        /* the digits 1..0, shifted: !@#$%^&*() */
         static const char dshift[10] = { ')', '!', '@', '#', '$', '%', '^', '&', '*', '(' };
         int d = (code == KEY_0) ? 0 : (code - KEY_1 + 1);
         c = kb_shift ? dshift[d] : '0' + d;
@@ -921,10 +1027,9 @@ static int key_char(uint16_t code) {
         case KEY_KPASTERISK: c = '*';                   break;
         default:             c = -1;                    break;
         }
-    }
-    if (kb_ctrl && c >= 0x20 && c <= 0x7E) {
-        /* Ctrl combos are the control characters: Ctrl+C = 3, D = 4, Z = 26 */
-        c &= 0x1F;
+        if (kb_ctrl && c >= 0x20 && c <= 0x7E) {
+            c &= 0x1F;
+        }
     }
     return c;
 }
@@ -1337,6 +1442,8 @@ static void reap_children(void) {
 }
 
 static void shutdown_desktop(void) {
+    /* closing the sockets hands every client an EOF, which is the gui.h
+     * contract: the apps wake, print their exit line and leave */
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].fd >= 0) {
             close(clients[i].fd);
@@ -1400,7 +1507,8 @@ static void event_loop(void) {
             cli_i[i] = -1;
             if (clients[i].fd >= 0) {
                 fds[nfds].fd = clients[i].fd;
-                fds[nfds].events = POLLIN;
+                fds[nfds].events = POLLIN |
+                    (clients[i].ob_count > 0 ? POLLOUT : 0);
                 fds[nfds].revents = 0;
                 cli_i[i] = nfds++;
             }
@@ -1412,8 +1520,6 @@ static void event_loop(void) {
         }
 
         if (inp_i >= 0 && (fds[inp_i].revents & POLLIN)) {
-            /* one record per ready descriptor: the next poll keeps draining;
-             * a blocking read here could run past the end of the queue */
             struct input_event ev;
             ssize_t got = read(inpf, &ev, sizeof(ev));
             if (got == (ssize_t)sizeof(ev)) {
@@ -1441,6 +1547,16 @@ static void event_loop(void) {
         }
 
         pointer_flush(); /* devices that never send SYN_REPORT still work */
+
+        /* clients whose outbox the peer has drained again */
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (cli_i[i] < 0 || clients[i].fd < 0 || clients[i].ob_count == 0) {
+                continue;
+            }
+            if (fds[cli_i[i]].revents & POLLOUT) {
+                outbox_flush(i);
+            }
+        }
 
         /* key auto-repeat: after 500 ms, 30 per second */
         now = now_ms();
@@ -1487,8 +1603,6 @@ static void event_loop(void) {
 }
 
 int main(int argc, char **argv) {
-    /* sends to a vanished client fail with -EPIPE (Malix does not raise
-     * SIGPIPE), which send_all_or_drop handles by dropping the client */
     int first_prog = 1;
     if (argc > 1 && strcmp(argv[1], "-v") == 0) {
         verbose = 1;

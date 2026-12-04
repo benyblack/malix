@@ -74,6 +74,7 @@ static int cur_param;
 static char tbuf[COLS + 1];
 
 static void view_home(void);
+static void shutdown_gterm(void);
 
 static int imax1(int v) {
     return v > 1 ? v : 1;
@@ -648,6 +649,11 @@ static void handle_gui_event(const struct gui_event *ev) {
         focused = ev->a != 0;
         row_dirty[tcy] = 1;
         break;
+    case GUI_EV_CLOSE:
+        /* the user closed the window (close box, menu Exit, desktop
+         * shutdown): hang up the shell and leave */
+        shutdown_gterm();
+        break;
     case GUI_EV_ERR:
         dprintf(STDERR_FILENO, "gterm: the desktop refused the window\n");
         exit(1);
@@ -658,7 +664,9 @@ static void handle_gui_event(const struct gui_event *ev) {
 }
 
 static void shutdown_gterm(void) {
-    /* closing the master hangs up the child; the desktop sees EOF too */
+    /* one stderr line, then close the master (which hangs up the shell)
+     * and the desktop connection; the desktop sees EOF too */
+    dprintf(STDERR_FILENO, "gterm: leaving\n");
     if (mfd >= 0) {
         close(mfd);
     }

@@ -133,8 +133,8 @@ GUI_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/gui.o \
 	$(BUILD_DIR)/obj/user/lib/font8x16.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon
-GUI_PROGS  := desktop gterm gfile gmon
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon gstall
+GUI_PROGS  := desktop gterm gfile gmon gstall
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
