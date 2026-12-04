@@ -120,7 +120,7 @@ struct tty *tty_console(void);
 struct tty *tty_pty_alloc(void);
 /* Open bookkeeping (called from fs_open for ptmx / pts/N files) */
 int      tty_master_open(struct tty *t);
-int      tty_slave_open(struct tty *t, pid_t opener_sid);
+int      tty_slave_open(struct tty *t);
 void     tty_master_close(struct tty *t);
 void     tty_slave_close(struct tty *t);
 

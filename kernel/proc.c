@@ -429,6 +429,29 @@ bool tty_is_console_file(struct file *f) {
     return strcmp(f->inode->name, "console") == 0 || strcmp(f->inode->name, "tty") == 0;
 }
 
+/* True while the session's leader (the controlling process of a terminal
+ * it owns) is still running.  proc_lock held. */
+static bool session_leader_alive_locked(pid_t sid) {
+    if (sid <= 0) {
+        return false;
+    }
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *q = &procs[i];
+        if (q->leader == q && q->tgid == sid && q->sid == sid && slot_live(q) &&
+            q->state != PSTATE_ZOMBIE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool proc_session_leader_alive(pid_t sid) {
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    bool alive = session_leader_alive_locked(sid);
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return alive;
+}
+
 int sys_setsid_impl(struct proc *p) {
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     for (int i = 0; i < NPROC; i++) {
@@ -440,11 +463,15 @@ int sys_setsid_impl(struct proc *p) {
     }
     p->sid  = p->tgid;
     p->pgrp = p->tgid;
-    /* Claim the console as this session's controlling terminal (Malix sh
-     * job control keeps working; the console keeps its raw behaviour) */
+    /* The console is the controlling terminal of the session that finds it
+     * unowned (the login shell at startup; Malix sh job control relies on
+     * it).  A daemon's setsid() must not take it away from the shell that
+     * started it. */
     struct tty *con = tty_console();
-    tty_set_session(con, p->sid);
-    tty_set_fg_pgrp(con, p->pgrp);
+    if (!session_leader_alive_locked(tty_session_of(con))) {
+        tty_set_session(con, p->sid);
+        tty_set_fg_pgrp(con, p->pgrp);
+    }
     spin_unlock_irqrestore(&proc_lock, daif);
     return 0;
 }
@@ -570,10 +597,14 @@ int tty_tcsetpgrp(struct proc *p, int fd, pid_t pgrp) {
     }
     pid_t tsid = tty_session_of(t);
     if (tsid != 0 && tsid != p->sid) {
-        return -ENOTTY;
+        /* a terminal whose session leader is gone can be adopted */
+        if (proc_session_leader_alive(tsid)) {
+            return -ENOTTY;
+        }
+        tsid = 0;
     }
     if (tsid == 0) {
-        /* Unclaimed pty: the caller's session becomes the owner */
+        /* Unclaimed tty: the caller's session becomes the owner */
         tty_set_session(t, p->sid);
     }
     uint64_t daif = spin_lock_irqsave(&proc_lock);
@@ -718,6 +749,29 @@ int proc_kill_pgrp(pid_t pgrp, int sig) {
         smp_wakeup_others();
     }
     return rc;
+}
+
+/* A controlling terminal hung up: its controlling process (the session
+ * leader) gets SIGHUP + SIGCONT; its jobs hear it from the leader. */
+void proc_hangup_session(pid_t sid) {
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *leader = &procs[i];
+        if (leader->leader != leader || leader->tgid != sid || leader->sid != sid ||
+            !slot_live(leader) || leader->state == PSTATE_ZOMBIE) {
+            continue;
+        }
+        group_signal_locked(leader, SIGHUP, &woke);
+        bool w2 = false;
+        group_continue_locked(leader, &w2);
+        woke |= w2;
+        break;
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
 }
 
 int proc_kill(pid_t pid, int sig) {

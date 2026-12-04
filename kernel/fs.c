@@ -1070,8 +1070,7 @@ static struct file *tty_open_locked(const char *canon, uint32_t flags, int *err_
             return NULL;
         }
         t = tty_get(n + 1);
-        struct proc *opener = proc_current();
-        if (tty_slave_open(t, opener ? opener->sid : 0) < 0) {
+        if (tty_slave_open(t) < 0) {
             if (err_out) *err_out = -ENXIO;
             return NULL;
         }
@@ -1125,6 +1124,13 @@ static struct file *tty_open_locked(const char *canon, uint32_t flags, int *err_
         }
         if (!t) {
             t = tty_console();
+        }
+        if (t != tty_console() && tty_slave_open(t) < 0) {
+            /* a controlling pty counts its /dev/tty files on the slave side:
+             * closing one must not hang the master up while the session
+             * still holds the terminal */
+            if (err_out) *err_out = -ENXIO;
+            return NULL;
         }
         in = resolve_locked(root_inode, "/dev/tty", SYMLINK_MAX_DEPTH);
         (void)0;

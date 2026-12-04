@@ -249,6 +249,10 @@ void         proc_exec_becomes_leader(void); /* execve from a sub-thread */
 pid_t        proc_waitpid(pid_t pid, int *status_out, int options);
 int          proc_kill(pid_t pid, int sig);
 int          proc_kill_pgrp(pid_t pgrp, int sig);
+/* True while a terminal-owning session still has its leader */
+bool         proc_session_leader_alive(pid_t sid);
+/* Controlling terminal hung up: SIGHUP+SIGCONT to the session leader */
+void         proc_hangup_session(pid_t sid);
 int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
 void         proc_check_signals(struct trap_frame *tf);
 int          proc_sigreturn(struct trap_frame *tf);
