@@ -4,6 +4,13 @@ import Dispatch
 import Foundation
 import Virtualization
 
+// MARK: - Guest Screen
+
+// The scanout geometry: one 1024x768 virtio-gpu framebuffer, shared by the
+// device configuration, the AppKit window and --inject's pixel coordinates.
+private let guestScreenWidth = 1024
+private let guestScreenHeight = 768
+
 // MARK: - Helpers
 
 private func writeStderr(_ message: String) {
@@ -32,7 +39,7 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
       --cpus <n>          Number of vCPUs (default: 2, clamped to host limits)
       --mem <MiB>         Guest memory size in MiB (default: 128)
       --net               Attach a NAT virtio-net device
-      --gpu               Attach a virtio-gpu device with a 640x480 scanout
+      --gpu               Attach a virtio-gpu device with a 1024x768 scanout
                           (works in headless mode for automated tests), plus
                           the USB keyboard + pointing input devices
       --gui               Open a native macOS window showing the Malix
@@ -214,11 +221,11 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
     let entropyDevice: VZEntropyDeviceConfiguration = VZVirtioEntropyDeviceConfiguration()
     config.entropyDevices = [entropyDevice]
 
-    // Optional virtio-gpu graphics device (640x480 scanout; works headless too).
+    // Optional virtio-gpu graphics device (1024x768 scanout; works headless too).
     if options.enableGpu {
         let scanout = VZVirtioGraphicsScanoutConfiguration(
-            widthInPixels: 640,
-            heightInPixels: 480
+            widthInPixels: guestScreenWidth,
+            heightInPixels: guestScreenHeight
         )
         let graphicsDevice = VZVirtioGraphicsDeviceConfiguration()
         graphicsDevice.scanouts = [scanout]
@@ -265,12 +272,12 @@ private func runGuiWindow(vm: VZVirtualMachine) -> Never {
         view.virtualMachine = vm
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            contentRect: NSRect(x: 0, y: 0, width: guestScreenWidth, height: guestScreenHeight),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Malix (Apple Silicon Virtualization.framework)"
+        window.title = "Malix"
         window.contentView = view
         window.center()
         window.makeKeyAndOrderFront(nil)
