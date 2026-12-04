@@ -77,6 +77,7 @@ KERNEL_C_SRCS := \
 		kernel/drivers/virtio_console.c \
 	kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
+	kernel/drivers/sdhci.c \
 	kernel/drivers/virtio.c \
 	kernel/drivers/virtio_blk.c \
 	kernel/drivers/virtio_net.c \

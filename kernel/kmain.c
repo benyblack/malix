@@ -15,6 +15,7 @@
 #include "poll.h"
 #include "tty.h"
 #include "procfs.h"
+#include "sdhci.h"
 #include "smp.h"
 #include "timer.h"
 #include "uart.h"
@@ -126,6 +127,9 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     procfs_init();
     virtio_probe_all();
     virtio_blk_init();
+#if defined(BOARD_RASPI4B)
+    sdhci_early_probe();
+#endif
     ext2_init();
     virtio_net_init();
     net_init();
