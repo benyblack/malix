@@ -973,36 +973,14 @@ static uint32_t epoll_item_events(struct linux_epoll *ep, int idx,
     return rev;
 }
 
-/* Shared poll/pselect core over a KERNEL-side pollfd array.
- * deadline_tick: absolute tick deadline or 0 = forever.
- * Returns number of ready fds, 0 on timeout, or -EINTR.
- * Like Linux, POLLERR/POLLHUP/POLLNVAL are reported even when not asked
- * for (a hung-up pty master wakes a select() that watches POLLIN only). */
-static int64_t linux_poll_kernel(struct proc *p, struct linux_pollfd *pfds,
-                                 int nfds, uint64_t deadline_tick) {
-    struct fdtable *ft = p->fdtab;
-    uint64_t gen = poll_gen_snapshot();
-    for (;;) {
-        int ready = 0;
-        for (int i = 0; i < nfds; i++) {
-            uint32_t ev = poll_file_events(ft, pfds[i].fd);
-            pfds[i].revents = (int16_t)(ev & (pfds[i].events | POLL_ALWAYS));
-            if (pfds[i].revents != 0) {
-                ready++;
-            }
-        }
-        if (ready > 0) {
-            return ready;
-        }
-        if (deadline_tick != 0 && timer_ticks() >= deadline_tick) {
-            return 0;
-        }
-        int rc = poll_block(deadline_tick, &gen);
-        if (rc == -EINTR && sig_actionable_mask(p) != 0) {
-            return -EINTR;
-        }
-    }
-}
+/* The shared scan+block core lives in kernel/poll.c (poll_wait); both ABIs
+ * run the exact same loop.  struct linux_pollfd and struct pollfd have the
+ * same layout (int32 fd, int16 events, int16 revents): verified statically. */
+_Static_assert(sizeof(struct linux_pollfd) == sizeof(struct pollfd),
+               "linux_pollfd must match struct pollfd");
+_Static_assert(__builtin_offsetof(struct linux_pollfd, revents) ==
+               __builtin_offsetof(struct pollfd, revents),
+               "linux_pollfd must match struct pollfd");
 
 static uint64_t rel_ns_to_deadline(uint64_t ns) {
     if (ns == 0) {
@@ -2009,7 +1987,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             sig_set_blocked(p, newmask, SIG_SETMASK);
             swapped = true;
         }
-        ret = linux_poll_kernel(p, pfds, scan, deadline);
+        ret = poll_wait(p, (struct pollfd *)pfds, scan, deadline);
         if (swapped) {
             sig_set_blocked(p, saved_blocked, SIG_SETMASK);
         }
@@ -2079,10 +2057,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             }
         }
         if (n > 0) {
-            ret = linux_poll_kernel(p, pfds, n, deadline);
+            ret = poll_wait(p, (struct pollfd *)pfds, n, deadline);
         } else {
             /* no fds watched: timeout/signal wait only */
-            ret = linux_poll_kernel(p, pfds, 0, deadline);
+            ret = poll_wait(p, (struct pollfd *)pfds, 0, deadline);
         }
         if (swapped) {
             sig_set_blocked(p, saved_blocked, SIG_SETMASK);
