@@ -6,6 +6,7 @@
 struct proc;
 struct fdtable;
 struct file;
+struct pollfd;
 
 /* Linux poll/event bits */
 #define POLLIN      0x0001U
@@ -47,5 +48,12 @@ uint64_t poll_gen_snapshot(void);
  * woken/expired, -EINTR when a signal is actionable.  The caller must
  * re-scan after EVERY return. */
 int      poll_block(uint64_t deadline_tick, uint64_t *gen0_inout);
+
+/* Shared scan+block poll core for both ABIs over a KERNEL-side pollfd
+ * array (deadline_tick: absolute tick deadline, 0 = wait forever).
+ * Returns the number of descriptors with a non-zero revents, 0 on
+ * timeout, -EINTR when a signal is actionable. */
+int      poll_wait(struct proc *p, struct pollfd *pfds, int nfds,
+                   uint64_t deadline_tick);
 
 #endif /* MALIX_POLL_H */

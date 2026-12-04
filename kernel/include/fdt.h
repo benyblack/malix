@@ -43,6 +43,8 @@ struct fdt_board_info {
     uint64_t sdhci_base[FDT_MAX_SDHCI];
     uint32_t sdhci_irq[FDT_MAX_SDHCI];       /* GIC INTID, or 0 if unknown */
     uint32_t num_sdhci;
+    /* /chosen bootargs, truncated at 255 characters ("" when absent) */
+    char     bootargs[256];
 };
 
 bool     fdt_valid(const void *dtb);

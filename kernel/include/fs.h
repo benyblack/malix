@@ -16,11 +16,14 @@ struct socket;
 typedef ssize_t (*dev_read_fn)(void *priv, uint32_t off, void *dst, size_t len);
 typedef ssize_t (*dev_write_fn)(void *priv, uint32_t off, const void *src, size_t len);
 typedef int     (*dev_ioctl_fn)(void *priv, uint32_t req, uint64_t arg);
+/* Readiness for the poll engine (POLL* bits, 0 = nothing ready) */
+typedef uint32_t (*dev_poll_fn)(void *priv);
 
 struct vfs_dev {
     dev_read_fn  read;
     dev_write_fn write;
     dev_ioctl_fn ioctl;
+    dev_poll_fn  poll; /* optional: without it the device reports always-ready */
     void        *priv;
 };
 
@@ -92,6 +95,8 @@ void          fs_init(const void *initrd_start, size_t initrd_size);
 int           vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data);
 int           vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_fn,
                                dev_ioctl_fn ioctl_fn, void *priv);
+/* Attach a poll readiness callback to a registered /dev/<name> device */
+void          vfs_dev_set_poll(const char *name, dev_poll_fn poll_fn);
 /* Register a character device under dev/<path> (one level) with an st_rdev */
 int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor);
 

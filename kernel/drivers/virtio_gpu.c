@@ -240,18 +240,41 @@ static ssize_t fb_dev_write(void *priv, uint32_t off, const void *src, size_t le
     return (ssize_t)len;
 }
 
+/* Clip a caller rectangle to the screen; false when it is empty */
+static bool fb_clip_rect(int32_t x, int32_t y, int32_t w, int32_t h,
+                         uint32_t *cx, uint32_t *cy, uint32_t *cw, uint32_t *ch) {
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = x + w;
+    int32_t y1 = y + h;
+    if (x1 <= 0 || y1 <= 0 ||
+        x0 >= (int32_t)gpu_width || y0 >= (int32_t)gpu_height) {
+        return false;
+    }
+    if (x1 > (int32_t)gpu_width)  x1 = (int32_t)gpu_width;
+    if (y1 > (int32_t)gpu_height) y1 = (int32_t)gpu_height;
+    *cx = (uint32_t)x0;
+    *cy = (uint32_t)y0;
+    *cw = (uint32_t)(x1 - x0);
+    *ch = (uint32_t)(y1 - y0);
+    return true;
+}
+
 static int fb_dev_ioctl(void *priv, uint32_t req, uint64_t arg) {
     (void)priv;
     if (!gpu_ready) {
         return -EIO;
     }
+    struct proc *p = proc_current();
     if (req == FBIO_GET_INFO) {
         struct fb_info info;
         info.width  = gpu_width;
         info.height = gpu_height;
         info.pitch  = gpu_width * 4U;
         info.bpp    = 32U;
-        struct proc *p = proc_current();
         if (!p || copy_to_user(p, arg, &info, sizeof(info)) < 0) {
             return -EFAULT;
         }
@@ -259,6 +282,44 @@ static int fb_dev_ioctl(void *priv, uint32_t req, uint64_t arg) {
     }
     if (req == FBIO_FLUSH) {
         return virtio_gpu_flush(0, 0, gpu_width, gpu_height);
+    }
+    if (req == FBIO_BLIT) {
+        /* Copy the caller's rectangle into the shadow buffer row by row
+         * (user pages can straddle rows and unmapped bytes report EFAULT) */
+        struct fb_blit bl;
+        if (!p || copy_from_user(p, &bl, arg, sizeof(bl)) < 0) {
+            return -EFAULT;
+        }
+        uint32_t cx, cy, cw, ch;
+        if (!fb_clip_rect(bl.x, bl.y, bl.w, bl.h, &cx, &cy, &cw, &ch)) {
+            return 0; /* fully clipped: nothing to do */
+        }
+        const uint8_t *src = (const uint8_t *)bl.data;
+        size_t stride = bl.stride ? (size_t)bl.stride : (size_t)bl.w * 4UL;
+        /* Rows/columns the clip skipped (cx >= bl.x, cy >= bl.y after
+         * clipping): the caller's rectangle may start off-screen */
+        int32_t skip_y = (int32_t)cy - bl.y;
+        int32_t skip_x = (int32_t)cx - bl.x;
+        for (uint32_t row = 0; row < ch; row++) {
+            const void *u = src + (size_t)(skip_y + (int32_t)row) * stride +
+                            (size_t)skip_x * 4UL;
+            void *d = (uint8_t *)gpu_fb + ((size_t)(cy + row) * gpu_width + cx) * 4UL;
+            if (copy_from_user(p, d, (uint64_t)(uintptr_t)u, (size_t)cw * 4UL) < 0) {
+                return -EFAULT;
+            }
+        }
+        return 0;
+    }
+    if (req == FBIO_FLUSH_RECT) {
+        struct fb_rect rc;
+        if (!p || copy_from_user(p, &rc, arg, sizeof(rc)) < 0) {
+            return -EFAULT;
+        }
+        uint32_t cx, cy, cw, ch;
+        if (!fb_clip_rect(rc.x, rc.y, rc.w, rc.h, &cx, &cy, &cw, &ch)) {
+            return 0; /* fully clipped: nothing to show */
+        }
+        return virtio_gpu_flush(cx, cy, cw, ch);
     }
     return -EINVAL;
 }
@@ -292,6 +353,8 @@ int virtio_gpu_init(void) {
     struct gpu_resp_display_info info_resp;
     gpu_width  = GPU_DEFAULT_WIDTH;
     gpu_height = GPU_DEFAULT_HEIGHT;
+    /* Use the host's mode when it is one we can back (bounded by the
+     * 1280x800 maximum the DMA window was sized for) */
     if (gpu_send_cmd(&info_req, sizeof(info_req), &info_resp, sizeof(info_resp)) == 0 &&
         info_resp.hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO &&
         info_resp.pmodes[0].enabled &&
@@ -299,12 +362,6 @@ int virtio_gpu_init(void) {
         info_resp.pmodes[0].r.height > 0 && info_resp.pmodes[0].r.height <= 800U) {
         gpu_width  = info_resp.pmodes[0].r.width;
         gpu_height = info_resp.pmodes[0].r.height;
-    }
-
-    /* Keep framebuffer memory reasonable (cap at 640x480 for fast DMA) */
-    if (gpu_width > 640U || gpu_height > 480U) {
-        gpu_width  = GPU_DEFAULT_WIDTH;
-        gpu_height = GPU_DEFAULT_HEIGHT;
     }
 
     gpu_fb_size = (size_t)gpu_width * (size_t)gpu_height * 4UL;
