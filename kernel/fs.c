@@ -1613,6 +1613,11 @@ int fs_ioctl(struct file *f, uint32_t req, uint64_t arg) {
     if (f->type == FT_DEV && f->inode && f->inode->dev && f->inode->dev->ioctl) {
         return f->inode->dev->ioctl(f->inode->dev->priv, req, arg);
     }
+    if (f->type == FT_TTY) {
+        /* Same dispatch the Linux ABI uses: termios/winsize/pty ioctls on
+         * the console, /dev/ptmx and /dev/pts/N; arg is a user VA */
+        return tty_ioctl(f->tty, f->tty_master, req, arg, proc_current());
+    }
     return -EINVAL;
 }
 
