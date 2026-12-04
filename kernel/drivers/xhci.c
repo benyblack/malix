@@ -93,7 +93,7 @@
 #define XHCI_TRT_IN   (3U << 16)
 
 /* Endpoint types (spec 6.2.3) */
-#define XHCI_EP_CONTROL 5U
+#define XHCI_EP_CONTROL 4U
 #define XHCI_EP_INT_IN  7U
 
 /* Completion codes (spec 6.4.5) */
@@ -197,6 +197,7 @@ struct xhci_state {
 };
 
 static struct xhci_state xhc;
+static bool xhc_vz_forced; /* usbforce on an Apple VZ controller */
 
 /* --- Register access --- */
 
@@ -435,9 +436,7 @@ static int submit_cmd(const struct xhci_trb *t) {
     uint64_t daif = spin_lock_irqsave(&xhc.lock);
     xhc.cmd_done = false;
     ring_put(&xhc.cmd, t);
-    kprintf("[usb] dbg: doorbell...\n");
     db_ring(0, 0); /* doorbell 0 targets the command ring */
-    kprintf("[usb] dbg: doorbell rung\n");
     spin_unlock_irqrestore(&xhc.lock, daif);
     if (!wait_flag(&xhc.cmd_done, XHCI_CMD_TICKS)) {
         return -EIO;
@@ -644,7 +643,6 @@ void xhci_set_report_handler(xhci_report_fn fn) {
 
 static void enumerate_port(uint8_t port, uint8_t speed) {
     uint8_t slot_id = 0;
-    kprintf("[usb] dbg: enable slot\n");
     if (cmd_enable_slot(&slot_id) < 0) {
         kprintf("[usb] xhci @ 0:%02x.%d: enable slot port %u failed (cc=%u)\n",
                 xhc.pci_dev, xhc.fn, port, xhc.cmd_cc);
@@ -694,7 +692,6 @@ static void enumerate_port(uint8_t port, uint8_t speed) {
     ep_ctx_fill(ep0, &s->ctl, XHCI_EP_CONTROL, s->mps0, 0);
     ctrl[1] = XHCI_ADD_SLOT | XHCI_ADD_CTX(1);
     ctrl[2] = XHCI_ICTX_CONFIG_1;
-    kprintf("[usb] dbg: address device (port %u speed %u mps0 %u)\n", port, speed, s->mps0);
     if (cmd_ctx_op(XHCI_TRB_ADDRESS_DEV, slot_id, VIRT_TO_PHYS(s->ictx)) < 0) {
         kprintf("[usb] xhci @ 0:%02x.%d: address device port %u failed (cc=%u)\n",
                 xhc.pci_dev, xhc.fn, port, xhc.cmd_cc);
@@ -802,6 +799,7 @@ uint32_t xhci_init(void) {
     uint64_t bar0;
     uint64_t bar0_sz;
     if (apple_vz) {
+        xhc_vz_forced = true;
         /* Forced path: VZ owns this device's config space -- 32-bit writes
          * to the command/status register terminate the VM -- so the BARs
          * are programmed by hand (32-bit BAR0 from the MMIO32 window) and
