@@ -100,11 +100,19 @@
 #define SDHCI_NISEN_INSERT     0x0040
 #define SDHCI_EISEN_CMDTIMEOUT 0x0001
 
+#include "spinlock.h"
+
 struct sdhci_host {
-    uint64_t base_pa;   /* physical base of the register window */
-    uint32_t irq;       /* GIC INTID (informational; driver polls) */
-    const char *name;   /* "emmc" / "emmc2" for logs */
-    bool        present;
+    uint64_t base_pa;            /* physical base of the register window */
+    uint32_t irq;                /* GIC INTID (informational; driver polls) */
+    const char *name;            /* "emmc" / "emmc2" for logs */
+    uint16_t hcver;              /* host controller version register */
+    uint64_t capareg;            /* capabilities (no DMA, PIO-only) */
+    uint32_t rca;                /* card relative address (CMD3) */
+    uint64_t capacity_sectors;   /* total 512-byte sectors (from CSD) */
+    bool     sdhc;               /* CCS: block addressing (vs SDSC byte) */
+    bool     present;            /* identified and selected */
+    struct spinlock io_lock;     /* serialises command+PIO sequences */
 };
 
 /* Probe the given controller: reset it, enable the clock, detect a card and

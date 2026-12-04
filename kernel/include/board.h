@@ -133,6 +133,12 @@
 #include "fdt.h"
 
 #define BOARD_MAX_CPUS 4U
+#define BOARD_SDHCI_MAX 2U
+
+struct board_sdhci_slot {
+    uint64_t base;
+    uint32_t irq;
+};
 
 enum board_psci_method {
     PSCI_METHOD_NONE = 0,
@@ -171,6 +177,9 @@ struct board {
     uint64_t               cpu_release_addr[BOARD_MAX_CPUS];
     struct board_virtio_dev virtio[FDT_MAX_VIRTIO];
     uint32_t               num_virtio;
+    uint64_t               sdhci_base[BOARD_SDHCI_MAX];
+    uint32_t               sdhci_irq[BOARD_SDHCI_MAX];
+    uint32_t               num_sdhci;
     uint64_t               pci_ecam_pa;
     uint64_t               pci_mmio32_pa;
     uint64_t               pci_mmio64_pa;

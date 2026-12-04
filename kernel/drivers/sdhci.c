@@ -1,23 +1,41 @@
 /*
- * SDHCI front-end (PIO, polling) for the BCM2711 SD controllers.
+ * SDHCI front-end (PIO, polling, bounded timeouts) plus the SD memory card
+ * protocol core, for the BCM2711 SD controllers of the Raspberry Pi 4B:
+ * the Arasan "EMMC" SDHCI at 0xFE300000 (where QEMU's raspi4b -sd card
+ * lands) and EMMC2 at 0xFE340000 (the real hardware card slot).
  *
- * Behaviour matches QEMU's hw/sd/sdhci.c model exactly:
- *  - SDHC_CMD_INHIBIT is never set by the QEMU model on issue, so command
- *    completion is polled via the Normal Interrupt Status Command-Complete
- *    bit (enable + write-1-to-clear), not via the Present State bits.
- *  - The controllers have pending-insert-quirk: the card-insert status bit
- *    only latches once Card Insertion Status Enable is written to 0x34; a
- *    card present at reset already shows in PRNSTS.
- *  - All data moves through the Buffer Data Port (0x20) as sequential 32-bit
- *    accesses; the model refills/flushes its FIFO synchronously.
+ * Protocol notes (matched against QEMU v10 hw/sd/sd.c and hw/sd/sdhci.c):
+ *  - The model never sets Command-Inhibit on issue, so command completion
+ *    is polled through the Normal Interrupt Status Command-Complete bit.
+ *  - The controllers have pending-insert-quirk; a card present at reset
+ *    already shows in PRNSTS, so presence is polled there.
+ *  - capareg 0x52134b4 advertises no SDMA/ADMA: all data moves through the
+ *    Buffer Data Port as sequential 32-bit accesses.
+ *  - Multi-block transfers are bracketed with CMD23 (SET_BLOCK_COUNT,
+ *    supported by the model's spec-v3 card) so the card returns to
+ *    transfer state by itself; a failed transfer is aborted with CMD12.
+ *  - SDSC cards use byte addressing plus CMD16 block length; SDHC cards
+ *    (CCS set in the ACMD41 OCR) use 512-byte block addressing.
+ *
+ * Boot must stay resilient: an absent controller, absent card or timeout
+ * never hangs; every step is bounded.
  */
 #include "arch.h"
+#include "blkdev.h"
 #include "board.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "sdhci.h"
+#include "spinlock.h"
 
-#define POLL_MAX_ITERS 1000000u
+#define SDHCI_ETIMEDOUT 110
+
+/* Poll budgets: TCG is slow but finite; these are generous yet bounded. */
+#define POLL_MAX_ITERS   2000000u
+#define ACMD41_ATTEMPTS  100u
+#define XFER_MAX_BLOCKS  128u /* per blkdev chunk (blkcnt register is 16-bit) */
+
+/* --- Register access ---------------------------------------------------- */
 
 static inline uintptr_t sdhci_va(const struct sdhci_host *h, uint32_t off) {
     return PHYS_TO_VIRT(h->base_pa + off);
@@ -47,19 +65,21 @@ static void sdhci_wr8(const struct sdhci_host *h, uint32_t off, uint8_t val) {
     mmio_write8(sdhci_va(h, off), val);
 }
 
-#define SDHCI_ETIMEDOUT 110
+/* --- Low-level waits ---------------------------------------------------- */
 
-/* Wait until (prnsts & mask) == 0 (bits clear) with a bounded poll. */
+/* Wait for both command-inhibit bits clear, bounded. */
 static int sdhci_wait_idle(const struct sdhci_host *h) {
     for (uint32_t i = 0; i < POLL_MAX_ITERS; i++) {
-        if ((sdhci_rd(h, SDHCI_REG_PRNSTS) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) == 0) {
+        if ((sdhci_rd(h, SDHCI_REG_PRNSTS) &
+             (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) == 0) {
             return 0;
         }
     }
     return -SDHCI_ETIMEDOUT;
 }
 
-/* Wait until a normal-interrupt-status bit (or error) latches; clears it. */
+/* Wait until a normal-interrupt-status bit (or an error) latches, then
+ * write 1 to clear it.  *err_out receives the error status when -EIO. */
 static int sdhci_wait_nis(const struct sdhci_host *h, uint16_t bit,
                           uint16_t *err_out) {
     for (uint32_t i = 0; i < POLL_MAX_ITERS; i++) {
@@ -81,41 +101,110 @@ static int sdhci_wait_nis(const struct sdhci_host *h, uint16_t bit,
 
 bool sdhci_card_present(const struct sdhci_host *h) {
     uint32_t prnsts = sdhci_rd(h, SDHCI_REG_PRNSTS);
+    /* QEMU models Card-Inserted at PRNSTS bit 16 (0x10000); the SDHCI
+     * specification has it at bit 12.  Accept either. */
     return (prnsts & (SDHCI_CARD_PRESENT | SDHCI_CARD_INSERTED)) != 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Probe / identification (milestone 1: bring-up + diagnostics)        */
-/* ------------------------------------------------------------------ */
+/* --- Command layer ------------------------------------------------------ */
 
-int sdhci_probe_controller(struct sdhci_host *h, uint64_t base_pa,
-                           uint32_t irq, const char *name) {
-    memset(h, 0, sizeof(*h));
-    h->base_pa = base_pa;
-    h->irq = irq;
-    h->name = name;
+/* CMDREG response-type field */
+#define RSP_NONE 0u
+#define RSP_136  1u
+#define RSP_48   2u
+#define RSP_48B  3u
 
+/* Issue a command (optionally with data present) and wait for completion.
+ * On success *resp0 (if non-NULL) receives Response register 0, which for
+ * 48-bit responses carries the 32-bit argument exactly as the card built
+ * it (QEMU loads the first four response bytes big-endian). */
+static int sd_cmd(struct sdhci_host *h, uint8_t idx, uint32_t arg,
+                  uint32_t rsp, bool data, uint32_t trnmod,
+                  uint32_t *resp0) {
+    if (sdhci_wait_idle(h) < 0) {
+        return -SDHCI_ETIMEDOUT;
+    }
+    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF); /* clear stale status */
+    sdhci_wr(h, SDHCI_REG_ARGUMENT, arg);
+    uint32_t cmdreg = ((uint32_t)idx << SDHCI_CMD_IDX_SHIFT) | rsp |
+                      (data ? SDHCI_CMD_DATA_PRESENT : 0u);
+    /* A 32-bit write to TRNMOD (0x0C) sets transfer mode [15:0] and command
+     * register [31:16]; writing the upper byte triggers the command. */
+    sdhci_wr(h, SDHCI_REG_TRNMOD,
+             (trnmod & SDHCI_TRNMOD_MASK) | (cmdreg << 16));
+    int rc = sdhci_wait_nis(h, SDHCI_NIS_CMDCMP, NULL);
+    if (rc == 0 && resp0 && rsp != RSP_NONE) {
+        *resp0 = sdhci_rd(h, SDHCI_REG_RSP0);
+    }
+    return rc;
+}
+
+/* 136-bit response (R2: CID/CSD): QEMU packs the 16-byte payload into the
+ * four response registers big-endian; rspreg[3] only holds bytes 0-2. */
+static int sd_cmd_r2(struct sdhci_host *h, uint8_t idx, uint32_t arg,
+                     uint8_t out[15]) {
+    if (sdhci_wait_idle(h) < 0) {
+        return -SDHCI_ETIMEDOUT;
+    }
+    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF);
+    sdhci_wr(h, SDHCI_REG_ARGUMENT, arg);
+    uint32_t cmdreg = ((uint32_t)idx << SDHCI_CMD_IDX_SHIFT) | RSP_136;
+    sdhci_wr(h, SDHCI_REG_TRNMOD, cmdreg << 16);
+    int rc = sdhci_wait_nis(h, SDHCI_NIS_CMDCMP, NULL);
+    if (rc < 0) {
+        return rc;
+    }
+    uint32_t r0 = sdhci_rd(h, SDHCI_REG_RSP0);
+    uint32_t r1 = sdhci_rd(h, SDHCI_REG_RSP1);
+    uint32_t r2 = sdhci_rd(h, SDHCI_REG_RSP2);
+    uint32_t r3 = sdhci_rd(h, SDHCI_REG_RSP3);
+    /* out[0..2] = r3's 24 bits, out[3..6] = r2, out[7..10] = r1,
+     * out[11..14] = r0 (each big-endian), byte 15 (CRC7) is not latched. */
+    out[0]  = (uint8_t)(r3 >> 16);
+    out[1]  = (uint8_t)(r3 >> 8);
+    out[2]  = (uint8_t)r3;
+    out[3]  = (uint8_t)(r2 >> 24);
+    out[4]  = (uint8_t)(r2 >> 16);
+    out[5]  = (uint8_t)(r2 >> 8);
+    out[6]  = (uint8_t)r2;
+    out[7]  = (uint8_t)(r1 >> 24);
+    out[8]  = (uint8_t)(r1 >> 16);
+    out[9]  = (uint8_t)(r1 >> 8);
+    out[10] = (uint8_t)r1;
+    out[11] = (uint8_t)(r0 >> 24);
+    out[12] = (uint8_t)(r0 >> 16);
+    out[13] = (uint8_t)(r0 >> 8);
+    out[14] = (uint8_t)r0;
+    return 0;
+}
+
+/* STOP_TRANSMISSION to resynchronise the card after a failed data transfer. */
+static void sd_abort_transfer(struct sdhci_host *h) {
+    uint32_t resp0 = 0;
+    (void)sd_cmd(h, 12, 0, RSP_48B, false, 0, &resp0);
+}
+
+/* --- Controller bring-up ------------------------------------------------ */
+
+/* Reset, power, clock and interrupt-status enables.  Returns 0 when the
+ * controller registers read back plausibly. */
+static int sdhci_controller_reset(struct sdhci_host *h) {
     uint32_t ver = sdhci_rd16(h, SDHCI_REG_HCVER);
     uint64_t cap = sdhci_rd(h, SDHCI_REG_CAPAB) |
                    ((uint64_t)sdhci_rd(h, SDHCI_REG_CAPAB + 4) << 32);
-    uint32_t prnsts = sdhci_rd(h, SDHCI_REG_PRNSTS);
-    kprintf("[sdhci] %s base=0x%llx irq=%u hcver=0x%x capareg=0x%llx prnsts=0x%x\n",
-            name, (unsigned long long)base_pa, irq, ver,
-            (unsigned long long)cap, prnsts);
-
-    if (!sdhci_card_present(h)) {
-        kprintf("[sdhci] %s: no card present\n", name);
-        return -ENODEV;
+    if (ver == 0xFFFFFFFFu || cap == 0xFFFFFFFFFFFFFFFFull) {
+        return -ENODEV; /* no register window (absent controller) */
     }
+    h->hcver = (uint16_t)ver;
+    h->capareg = cap;
 
-    /* Software reset (write via the byte lane of SWRST at 0x2F). */
     sdhci_wr8(h, SDHCI_REG_SWRST, SDHCI_RESET_ALL);
     for (uint32_t i = 0; i < POLL_MAX_ITERS; i++) {
         if ((sdhci_rd8(h, SDHCI_REG_SWRST) & SDHCI_RESET_ALL) == 0) {
             break;
         }
     }
-    /* Clock: internal oscillator on, wait stable, then gate the SD bus. */
+    /* Internal clock on; the model latches INT_STABLE when INT_EN is set. */
     sdhci_wr16(h, SDHCI_REG_CLKCON, SDHCI_CLOCK_INT_EN);
     for (uint32_t i = 0; i < POLL_MAX_ITERS; i++) {
         if (sdhci_rd16(h, SDHCI_REG_CLKCON) & SDHCI_CLOCK_INT_STABLE) {
@@ -123,104 +212,338 @@ int sdhci_probe_controller(struct sdhci_host *h, uint64_t base_pa,
         }
     }
     sdhci_wr16(h, SDHCI_REG_CLKCON, SDHCI_CLOCK_ALL);
-    /* Bus voltage 3.3 V + power on. */
+    /* Bus voltage 3.3 V + power on (capareg supports V33/V18 windows). */
     sdhci_wr8(h, SDHCI_REG_PWRCON, SDHCI_PWR_V33 | SDHCI_POWER_ON);
-    /* Status enables: command/transfer complete + (for the quirk) insert. */
+    /* Completion status enables; SDHCI_EISEN_CMDTIMEOUT flags timeouts, and
+     * the Card Insertion enable satisfies the pending-insert quirk. */
     sdhci_wr(h, SDHCI_REG_NORINTSTSEN,
-               SDHCI_NISEN_CMDCMP | SDHCI_NISEN_TRSCMP | SDHCI_NISEN_RBUFRDY |
-                   SDHCI_NISEN_INSERT | ((uint32_t)SDHCI_EISEN_CMDTIMEOUT << 16));
-    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF); /* clear latched status */
-    prnsts = sdhci_rd(h, SDHCI_REG_PRNSTS);
-    kprintf("[sdhci] %s: reset ok, clk on, prnsts=0x%x norintsts=0x%x\n",
-            name, prnsts, sdhci_rd16(h, SDHCI_REG_NORINTSTS));
+             SDHCI_NISEN_CMDCMP | SDHCI_NISEN_TRSCMP | SDHCI_NISEN_RBUFRDY |
+                 SDHCI_NISEN_INSERT | ((uint32_t)SDHCI_EISEN_CMDTIMEOUT << 16));
+    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF);
+    return 0;
+}
 
+/* --- Card identification ------------------------------------------------ */
+
+/* Parse CSD v1 (SDSC) or v2 (SDHC) into total sectors of 512 bytes. */
+static int sd_capacity_from_csd(const uint8_t csd[15], uint64_t *sectors_out) {
+    uint64_t bytes;
+    if ((csd[0] & 0xC0u) == 0x40u) {
+        /* CSD v2.0: device size = csd[7:9] 22 bits, unit 512 KiB */
+        uint32_t csize = ((uint32_t)(csd[7] & 0x3Fu) << 16) |
+                         ((uint32_t)csd[8] << 8) | csd[9];
+        bytes = ((uint64_t)csize + 1u) * 512ull * 1024ull;
+    } else {
+        /* CSD v1.0: capacity = (csize+1) << (mult+2+read_bl_len) */
+        uint32_t read_bl_len = csd[5] & 0x0Fu;
+        uint32_t csize = ((uint32_t)(csd[6] & 0x03u) << 10) |
+                         ((uint32_t)csd[7] << 2) | (csd[8] >> 6);
+        uint32_t mult = (((uint32_t)csd[9] & 0x03u) << 1) | (csd[10] >> 7);
+        if (read_bl_len > 11u) {
+            return -EIO;
+        }
+        bytes = ((uint64_t)csize + 1u) << (mult + 2u + read_bl_len);
+    }
+    if (bytes < BLKDEV_SECTOR_SIZE) {
+        return -EIO;
+    }
+    *sectors_out = bytes / BLKDEV_SECTOR_SIZE;
+    return 0;
+}
+
+/* Full identification: CMD0, CMD8 (v2 voltage echo), ACMD41 loop with HCS,
+ * CMD2 (CID), CMD3 (RCA), CMD9 (CSD), CMD7 (select), CMD16 for SDSC.
+ * Returns 0 with h->present/capacity/sdhc filled in. */
+static int sd_card_identify(struct sdhci_host *h) {
+    uint32_t resp0 = 0;
+    bool card_v2 = false;
+    int rc;
+
+    /* CMD0: GO_IDLE_STATE (no response). */
+    rc = sd_cmd(h, 0, 0, RSP_NONE, false, 0, NULL);
+    if (rc < 0) {
+        kprintf("[sdhci] %s: CMD0 failed (%d)\n", h->name, rc);
+        return rc;
+    }
+
+    /* CMD8: SEND_IF_COND -- SD v2 cards echo the check pattern back. */
+    rc = sd_cmd(h, 8, 0x1AAu, RSP_48, false, 0, &resp0);
+    if (rc == 0 && (resp0 & 0xFFu) == 0xAAu) {
+        card_v2 = true;
+    }
+
+    /* ACMD41: SD_SEND_OP_COND with HCS (v2 only), poll power-up busy bit. */
+    bool powered = false;
+    uint32_t ocr = 0;
+    for (uint32_t attempt = 0; attempt < ACMD41_ATTEMPTS; attempt++) {
+        rc = sd_cmd(h, 55, 0, RSP_48, false, 0, NULL);
+        if (rc < 0) {
+            kprintf("[sdhci] %s: CMD55 failed (%d)\n", h->name, rc);
+            return rc;
+        }
+        uint32_t acmd41_arg = 0x00FF8000u; /* voltage window 3.2-3.4 V + */
+        if (card_v2) {
+            acmd41_arg |= 0x40000000u;     /* HCS: host supports SDHC */
+        }
+        rc = sd_cmd(h, 41, acmd41_arg, RSP_48, false, 0, &resp0);
+        if (rc < 0) {
+            kprintf("[sdhci] %s: ACMD41 failed (%d)\n", h->name, rc);
+            return rc;
+        }
+        ocr = resp0;
+        if (ocr & 0x80000000u) {
+            powered = true;
+            break;
+        }
+    }
+    if (!powered) {
+        kprintf("[sdhci] %s: card never powered up (ocr=0x%x)\n", h->name, ocr);
+        return -SDHCI_ETIMEDOUT;
+    }
+    h->sdhc = (ocr & 0x40000000u) != 0;
+
+    /* CMD2: ALL_SEND_CID (R2). */
+    uint8_t cid[15];
+    rc = sd_cmd_r2(h, 2, 0, cid);
+    if (rc < 0) {
+        kprintf("[sdhci] %s: CMD2 failed (%d)\n", h->name, rc);
+        return rc;
+    }
+
+    /* CMD3: SEND_RELATIVE_ADDR; the card picks its own RCA (upper half). */
+    rc = sd_cmd(h, 3, 0, RSP_48, false, 0, &resp0);
+    if (rc < 0) {
+        kprintf("[sdhci] %s: CMD3 failed (%d)\n", h->name, rc);
+        return rc;
+    }
+    h->rca = resp0 >> 16;
+
+    /* CMD9: SEND_CSD (R2) -> capacity. */
+    uint8_t csd[15];
+    rc = sd_cmd_r2(h, 9, (uint32_t)h->rca << 16, csd);
+    if (rc < 0) {
+        kprintf("[sdhci] %s: CMD9 failed (%d)\n", h->name, rc);
+        return rc;
+    }
+    uint64_t sectors = 0;
+    rc = sd_capacity_from_csd(csd, &sectors);
+    if (rc < 0 || sectors == 0) {
+        kprintf("[sdhci] %s: bad CSD geometry\n", h->name);
+        return -EIO;
+    }
+    h->capacity_sectors = sectors;
+
+    /* CMD7: SELECT/DESELECT_CARD with the card's RCA -> transfer state. */
+    rc = sd_cmd(h, 7, (uint32_t)h->rca << 16, RSP_48B, false, 0, &resp0);
+    if (rc < 0) {
+        kprintf("[sdhci] %s: CMD7 failed (%d)\n", h->name, rc);
+        return rc;
+    }
+
+    /* CMD16: SET_BLOCKLEN 512 for SDSC byte-addressed cards (SDHC ignores
+     * the block length and always uses 512-byte units). */
+    if (!h->sdhc) {
+        rc = sd_cmd(h, 16, BLKDEV_SECTOR_SIZE, RSP_48, false, 0, &resp0);
+        if (rc < 0) {
+            kprintf("[sdhci] %s: CMD16 failed (%d)\n", h->name, rc);
+            return rc;
+        }
+    }
     h->present = true;
     return 0;
 }
 
-void sdhci_identify_probe(struct sdhci_host *h) {
-    /* CMD0: GO_IDLE_STATE, no response. */
-    if (sdhci_wait_idle(h) < 0) {
-        kprintf("[sdhci] %s: CMD0 busy timeout\n", h->name);
-        return;
-    }
-    sdhci_wr(h, SDHCI_REG_ARGUMENT, 0);
-    sdhci_wr(h, SDHCI_REG_TRNMOD, 0); /* cmdreg[15:0] = 0: no response */
-    int rc = sdhci_wait_nis(h, SDHCI_NIS_CMDCMP, NULL);
-    kprintf("[sdhci] %s: CMD0 rc=%d\n", h->name, rc);
+/* --- PIO data transfers -------------------------------------------------- */
 
-    /* CMD8: SEND_IF_COND, R7 (arg 0x1AA echoed back on v2.00+ cards). */
-    if (sdhci_wait_idle(h) < 0) {
-        return;
+/* Issue a block read/write of `count` sectors starting at `sector`
+ * (512-byte units).  CMD23 + CMD18/25 keep the card in sync. */
+static int sd_transfer_blocks(struct sdhci_host *h, uint64_t sector,
+                              uint32_t count, uint8_t *buf, bool is_read) {
+    if (count == 0 || count > XFER_MAX_BLOCKS) {
+        return -EINVAL;
     }
-    sdhci_wr(h, SDHCI_REG_ARGUMENT, 0x1AAu);
-    sdhci_wr(h, SDHCI_REG_TRNMOD,
-             ((8u << SDHCI_CMD_IDX_SHIFT) | SDHCI_CMDRSP_48) << 16);
-    rc = sdhci_wait_nis(h, SDHCI_NIS_CMDCMP, NULL);
-    kprintf("[sdhci] %s: CMD8 rc=%d rsp0=0x%x\n", h->name, rc,
-            rc == 0 ? sdhci_rd(h, SDHCI_REG_RSP0) : 0);
 
-    /* ACMD41 loop: CMD55 + SD_SEND_OP_COND with HCS, poll the OCR busy bit. */
-    uint32_t ocr = 0;
-    bool ready = false;
-    for (uint32_t attempt = 0; attempt < 64; attempt++) {
-        if (sdhci_wait_idle(h) < 0) {
-            kprintf("[sdhci] %s: CMD55 busy timeout\n", h->name);
-            return;
-        }
-        sdhci_wr(h, SDHCI_REG_ARGUMENT, 0);
-        sdhci_wr(h, SDHCI_REG_TRNMOD,
-                 ((55u << SDHCI_CMD_IDX_SHIFT) | SDHCI_CMDRSP_48) << 16);
-        if (sdhci_wait_nis(h, SDHCI_NIS_CMDCMP, NULL) < 0) {
-            kprintf("[sdhci] %s: CMD55 failed\n", h->name);
-            return;
-        }
+    uint64_t addr = h->sdhc ? sector : sector * BLKDEV_SECTOR_SIZE;
 
-        if (sdhci_wait_idle(h) < 0) {
-            kprintf("[sdhci] %s: ACMD41 busy timeout\n", h->name);
-            return;
+    /* CMD23: SET_BLOCK_COUNT (spec v3.01+; the model's card supports it). */
+    int rc = sd_cmd(h, 23, count, RSP_48, false, 0, NULL);
+    if (rc < 0) {
+        return rc;
+    }
+
+    /* Program block size (512) and count, then issue the data command:
+     * the model starts the PIO transfer synchronously inside the command. */
+    sdhci_wr(h, SDHCI_REG_BLKSIZE,
+             ((uint32_t)count << 16) | BLKDEV_SECTOR_SIZE);
+    uint32_t trnmod = SDHCI_TRNS_BLK_CNT_EN;
+    if (count > 1u) {
+        trnmod |= SDHCI_TRNS_MULTI;
+    }
+    if (is_read) {
+        trnmod |= SDHCI_TRNS_READ;
+    }
+    rc = sd_cmd(h, is_read ? 18u : 25u, (uint32_t)addr, RSP_48, true, trnmod,
+                NULL);
+    if (rc < 0) {
+        sd_abort_transfer(h);
+        return rc;
+    }
+
+    uint32_t *words = (uint32_t *)(void *)buf;
+    for (uint32_t blk = 0; blk < count; blk++) {
+        uint16_t ready_bit = is_read ? SDHCI_DATA_AVAILABLE
+                                     : SDHCI_SPACE_AVAILABLE;
+        uint32_t i;
+        for (i = 0; i < POLL_MAX_ITERS; i++) {
+            if (sdhci_rd(h, SDHCI_REG_PRNSTS) & ready_bit) {
+                break;
+            }
         }
-        sdhci_wr(h, SDHCI_REG_ARGUMENT, 0x40FF8000u); /* HCS | window */
-        sdhci_wr(h, SDHCI_REG_TRNMOD,
-                 ((41u << SDHCI_CMD_IDX_SHIFT) | SDHCI_CMDRSP_48) << 16);
-        if (sdhci_wait_nis(h, SDHCI_NIS_CMDCMP, NULL) < 0) {
-            kprintf("[sdhci] %s: ACMD41 failed\n", h->name);
-            return;
+        if (i == POLL_MAX_ITERS) {
+            kprintf("[sdhci] %s: %s timeout (block %u/%u)\n", h->name,
+                    is_read ? "read" : "write", blk + 1u, count);
+            sd_abort_transfer(h);
+            return -SDHCI_ETIMEDOUT;
         }
-        ocr = sdhci_rd(h, SDHCI_REG_RSP0);
-        if (ocr & 0x80000000u) {
-            ready = true;
-            break;
+        for (uint32_t w = 0; w < BLKDEV_SECTOR_SIZE / 4u; w++) {
+            if (is_read) {
+                words[(size_t)blk * (BLKDEV_SECTOR_SIZE / 4u) + w] =
+                    sdhci_rd(h, SDHCI_REG_BDATA);
+            } else {
+                sdhci_wr(h, SDHCI_REG_BDATA,
+                         words[(size_t)blk * (BLKDEV_SECTOR_SIZE / 4u) + w]);
+            }
         }
     }
-    kprintf("[sdhci] %s: ACMD41 ready=%d ocr=0x%x (%s)\n", h->name, ready, ocr,
-            (ocr & 0x40000000u) ? "SDHC" : "SDSC");
+
+    /* Transfer-complete status (end transfer latches it for reads and
+     * writes alike). */
+    rc = sdhci_wait_nis(h, SDHCI_NIS_TRSCMP, NULL);
+    if (rc < 0) {
+        sd_abort_transfer(h);
+        return rc;
+    }
+    return 0;
 }
 
-/* Board bring-up: probe the two BCM2711 controllers in order and run the
- * SD identification sequence on whichever one has a card.  Only the
- * raspi4b board has these controllers; other boards never probe them. */
+/* --- blkdev front ------------------------------------------------------- */
+
+static int sd_bd_read(void *priv, uint64_t sector, uint32_t count, void *buf) {
+    struct sdhci_host *h = (struct sdhci_host *)priv;
+    if (!h || !h->present || !buf) {
+        return -EINVAL;
+    }
+    uint8_t *dst = (uint8_t *)buf;
+    while (count > 0) {
+        uint32_t chunk = count > XFER_MAX_BLOCKS ? XFER_MAX_BLOCKS : count;
+        uint64_t daif = spin_lock_irqsave(&h->io_lock);
+        int rc = sd_transfer_blocks(h, sector, chunk, dst, true);
+        spin_unlock_irqrestore(&h->io_lock, daif);
+        if (rc < 0) {
+            return rc;
+        }
+        sector += chunk;
+        count -= chunk;
+        dst += (size_t)chunk * BLKDEV_SECTOR_SIZE;
+    }
+    return 0;
+}
+
+static int sd_bd_write(void *priv, uint64_t sector, uint32_t count,
+                       const void *buf) {
+    struct sdhci_host *h = (struct sdhci_host *)priv;
+    if (!h || !h->present || !buf) {
+        return -EINVAL;
+    }
+    const uint8_t *src = (const uint8_t *)buf;
+    while (count > 0) {
+        uint32_t chunk = count > XFER_MAX_BLOCKS ? XFER_MAX_BLOCKS : count;
+        uint64_t daif = spin_lock_irqsave(&h->io_lock);
+        int rc = sd_transfer_blocks(h, sector, chunk, (uint8_t *)(void *)src,
+                                    false);
+        spin_unlock_irqrestore(&h->io_lock, daif);
+        if (rc < 0) {
+            return rc;
+        }
+        sector += chunk;
+        count -= chunk;
+        src += (size_t)chunk * BLKDEV_SECTOR_SIZE;
+    }
+    return 0;
+}
+
+/* --- Board bring-up ----------------------------------------------------- */
+
+int sdhci_probe_controller(struct sdhci_host *h, uint64_t base_pa,
+                           uint32_t irq, const char *name) {
+    memset(h, 0, sizeof(*h));
+    spin_init(&h->io_lock);
+    h->base_pa = base_pa;
+    h->irq = irq;
+    h->name = name;
+
+    int rc = sdhci_controller_reset(h);
+    if (rc < 0) {
+        return rc;
+    }
+    if (!sdhci_card_present(h)) {
+        kprintf("[sdhci] %s at 0x%llx (irq %u): no card present\n", name,
+                (unsigned long long)base_pa, irq);
+        return -ENODEV;
+    }
+
+    rc = sd_card_identify(h);
+    if (rc < 0) {
+        kprintf("[sdhci] %s: card identification failed (%d)\n", name, rc);
+        return rc;
+    }
+
+    uint64_t mib = (h->capacity_sectors * BLKDEV_SECTOR_SIZE) / (1024u * 1024u);
+    kprintf("[sdhci] %s at 0x%llx (irq %u): SD card ready: %lu sectors "
+            "(%lu MiB, %s)\n",
+            name, (unsigned long long)base_pa, irq,
+            (unsigned long)h->capacity_sectors, (unsigned long)mib,
+            h->sdhc ? "SDHC block-addressed" : "SDSC byte-addressed");
+    return 0;
+}
+
+/* Register an identified card as a blkdev and scan its MBR. */
+static void sdhci_register_blkdev(struct sdhci_host *h) {
+    struct blkdev *bd = blkdev_register("sd0", h->capacity_sectors,
+                                        sd_bd_read, sd_bd_write, h);
+    if (bd) {
+        blkdev_scan_partitions(bd);
+    }
+}
+
+/* Probe the BCM2711 controllers in order (QEMU wires the card onto the
+ * Arasan EMMC at 0xFE300000, real hardware has the slot on EMMC2 at
+ * 0xFE340000) and attach the first card found to the block layer. */
 void sdhci_early_probe(void) {
 #if defined(BOARD_RASPI4B)
     static struct sdhci_host hosts[2];
 
-    static const struct {
-        uint64_t    pa;
-        uint32_t    irq;
-        const char *name;
-    } slots[2] = {
-        { BOARD_SDHCI0_PA, BOARD_SDHCI0_IRQ, "emmc" },
-        { BOARD_SDHCI1_PA, BOARD_SDHCI1_IRQ, "emmc2" },
-    };
-
-    for (size_t i = 0; i < 2; i++) {
-        int rc = sdhci_probe_controller(&hosts[i], slots[i].pa, slots[i].irq,
-                                        slots[i].name);
-        if (rc == 0) {
-            sdhci_identify_probe(&hosts[i]);
+    for (uint32_t i = 0; i < BOARD_SDHCI_MAX; i++) {
+        uint64_t base = g_board.sdhci_base[i];
+        uint32_t irq = g_board.sdhci_irq[i];
+        if (base == 0) {
+            continue;
+        }
+        int rc = sdhci_probe_controller(&hosts[i], base, irq,
+                                        i == 0 ? "emmc" : "emmc2");
+        if (rc == 0 && !blkdev_find("sd0")) {
+            sdhci_register_blkdev(&hosts[i]);
         }
     }
 #else
     /* Not a BCM2711 board: nothing to probe. */
 #endif
+}
+
+uint64_t sdhci_capacity_sectors(const struct sdhci_host *h) {
+    return h ? h->capacity_sectors : 0;
+}
+
+bool sdhci_card_is_sdhc(const struct sdhci_host *h) {
+    return h ? h->sdhc : false;
 }

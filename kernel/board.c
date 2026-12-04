@@ -50,6 +50,15 @@ void board_init_defaults(struct board *b) {
 #else
     b->num_virtio = 0;
 #endif
+
+#if defined(BOARD_RASPI4B)
+    /* BCM2711 SD host controllers; a live DTB (board_apply_fdt) overrides. */
+    b->sdhci_base[0] = (uint64_t)BOARD_SDHCI0_PA;
+    b->sdhci_irq[0]  = (uint32_t)BOARD_SDHCI0_IRQ;
+    b->sdhci_base[1] = (uint64_t)BOARD_SDHCI1_PA;
+    b->sdhci_irq[1]  = (uint32_t)BOARD_SDHCI1_IRQ;
+    b->num_sdhci     = 2;
+#endif
 }
 
 void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
