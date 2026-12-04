@@ -770,7 +770,7 @@ static void fat_release(struct inode *in) {
 static const struct vfs_ops fat_ops = {
     .name     = "fat",
     .lookup   = fat_lookup,
-    .create   = NULL, /* read-only: the VFS core reports EPERM */
+    .create   = NULL, /* read-only: the VFS core reports EROFS */
     .unlink   = NULL,
     .read     = fat_read,
     .write    = NULL,
@@ -778,6 +778,7 @@ static const struct vfs_ops fat_ops = {
     .readdir  = fat_readdir,
     .stat     = fat_stat,
     .release  = fat_release,
+    .readonly = true,
 };
 
 /* --- Mount ---------------------------------------------------------------- */

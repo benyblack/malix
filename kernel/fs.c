@@ -1154,6 +1154,12 @@ static struct file *tty_open_locked(const char *canon, uint32_t flags, int *err_
     return f;
 }
 
+/* Error for a mutating call on a mount that does not implement it: a
+ * read-only filesystem says so, the pseudo-filesystems say EPERM as before. */
+static int vfs_readonly_err(const struct vfs_mount *mnt) {
+    return (mnt->ops && mnt->ops->readonly) ? -EROFS : -EPERM;
+}
+
 struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out) {
     spin_lock(&fs_lock);
     char canon[PATH_MAX];
@@ -1187,7 +1193,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
             }
             if (!mnt->ops || !mnt->ops->create) {
                 spin_unlock(&fs_lock);
-                if (err_out) *err_out = -EPERM;
+                if (err_out) *err_out = vfs_readonly_err(mnt);
                 return NULL;
             }
             rc = mnt->ops->create(mnt, rel, FT_FILE, &in);
@@ -1222,7 +1228,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
             if (!mnt->ops || !mnt->ops->truncate) {
                 inode_put_locked(in);
                 spin_unlock(&fs_lock);
-                if (err_out) *err_out = -EPERM;
+                if (err_out) *err_out = vfs_readonly_err(mnt);
                 return NULL;
             }
             int trc = mnt->ops->truncate(in, 0);
@@ -1558,8 +1564,9 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         }
         if (f->inode->mount) {
             if (!f->inode->mount->ops || !f->inode->mount->ops->write) {
+                int rc = vfs_readonly_err(f->inode->mount);
                 spin_unlock(&fs_lock);
-                return -EPERM;
+                return rc;
             }
             if (f->flags & O_APPEND) {
                 f->offset = f->inode->size;
@@ -1662,7 +1669,7 @@ int fs_mkdir(struct inode *cwd, const char *path) {
         }
         if (!mnt->ops || !mnt->ops->create) {
             spin_unlock(&fs_lock);
-            return -EPERM;
+            return vfs_readonly_err(mnt);
         }
         struct inode *in = NULL;
         int rc = mnt->ops->create(mnt, rel, FT_DIR, &in);
@@ -1708,9 +1715,13 @@ int fs_unlink(struct inode *cwd, const char *path) {
     const char *rel = "";
     struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
     if (mnt) {
-        if (rel[0] == '\0' || !mnt->ops || !mnt->ops->unlink) {
+        if (rel[0] == '\0') {
             spin_unlock(&fs_lock);
             return -EPERM;
+        }
+        if (!mnt->ops || !mnt->ops->unlink) {
+            spin_unlock(&fs_lock);
+            return vfs_readonly_err(mnt);
         }
         int rc = mnt->ops->unlink(mnt, rel);
         spin_unlock(&fs_lock);
@@ -1869,8 +1880,9 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
     spin_lock(&fs_lock);
     if (in->mount) {
         if (!in->mount->ops || !in->mount->ops->truncate) {
+            int rc = vfs_readonly_err(in->mount);
             spin_unlock(&fs_lock);
-            return -EPERM;
+            return rc;
         }
         int rc = in->mount->ops->truncate(in, size);
         if (rc == 0) {
