@@ -140,7 +140,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
-        test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-gpu test-desktop test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-all \
         clean clean-all docker-image docker-shell
@@ -206,6 +206,9 @@ test-net: build
 
 test-gpu: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-gpu
+
+test-desktop: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-desktop
 
 test-smp: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-smp
@@ -306,6 +309,11 @@ test-net: $(KERNEL_ELF)
 test-gpu: $(KERNEL_ELF)
 	python3 scripts/test_gpu.py $(KERNEL_ELF)
 
+# The desktop: virtio input for now; the USB path needs --input usb once
+# the USB input driver has landed
+test-desktop: $(KERNEL_ELF)
+	python3 scripts/test_desktop.py $(KERNEL_ELF) --input virtio
+
 test-smp: $(KERNEL_ELF)
 	python3 scripts/test_smp.py $(KERNEL_ELF)
 
@@ -363,7 +371,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
