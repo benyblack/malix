@@ -142,7 +142,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
-        test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-all \
         clean clean-all docker-image docker-shell
@@ -211,6 +211,9 @@ test-gpu: build
 
 test-desktop: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-desktop
+
+test-apps: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-apps
 
 test-usb: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-usb
@@ -317,10 +320,14 @@ test-net: $(KERNEL_ELF)
 test-gpu: $(KERNEL_ELF)
 	python3 scripts/test_gpu.py $(KERNEL_ELF)
 
-# The desktop: virtio input for now; the USB path needs --input usb once
-# the USB input driver has landed
+# The desktop, once with virtio keyboard and tablet and once with qemu-xhci
+# and USB keyboard and tablet: the same /dev/input stream either way
 test-desktop: $(KERNEL_ELF)
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input virtio
+	python3 scripts/test_desktop.py $(KERNEL_ELF) --input usb
+
+test-apps: $(KERNEL_ELF)
+	python3 scripts/test_apps.py $(KERNEL_ELF)
 
 test-usb: $(KERNEL_ELF)
 	python3 scripts/test_usb.py $(KERNEL_ELF)
@@ -385,7 +392,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
