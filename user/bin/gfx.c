@@ -151,9 +151,11 @@ static void render_raycast(uint32_t *fb, uint32_t w, uint32_t h,
     }
 }
 
-/* --input [n]: read n events (default 1), one line per event */
-static int read_input_events(int count) {
-    int fd = open("/dev/input", O_RDONLY);
+/* --input [n]: read n events (default 1), one line per event.
+ * --input-nb [n]: the same on a non-blocking descriptor: stops with one
+ * EAGAIN line when the queue has nothing more */
+static int read_input_events(int count, int nonblock) {
+    int fd = open("/dev/input", O_RDONLY | (nonblock ? O_NONBLOCK : 0));
     if (fd < 0) {
         dprintf(STDERR_FILENO, "gfx: cannot open /dev/input\n");
         return 1;
@@ -161,6 +163,10 @@ static int read_input_events(int count) {
     for (int i = 0; i < count; i++) {
         struct input_event ev;
         ssize_t n = read(fd, &ev, sizeof(ev));
+        if (nonblock && n == -EAGAIN) {
+            printf("[input] nothing waiting (EAGAIN)\n");
+            break;
+        }
         if (n != (ssize_t)sizeof(ev)) {
             dprintf(STDERR_FILENO, "gfx: input read failed (%ld)\n", n);
             close(fd);
@@ -169,6 +175,51 @@ static int read_input_events(int count) {
         printf("[input] type=%u code=%u value=%u\n", ev.type, ev.code, ev.value);
     }
     close(fd);
+    return 0;
+}
+
+/* --input-storm ms: drain /dev/input without blocking for ms milliseconds
+ * and report how many events arrived -- a reader that keeps running while
+ * a device floods the queue */
+static int input_storm(int ms) {
+    int fd = open("/dev/input", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        dprintf(STDERR_FILENO, "gfx: cannot open /dev/input\n");
+        return 1;
+    }
+    int64_t t0 = uptime_ms();
+    long total = 0;
+    for (;;) {
+        struct pollfd pf;
+        pf.fd = fd;
+        pf.events = POLLIN;
+        pf.revents = 0;
+        int prc = poll(&pf, 1, 50);
+        if (prc < 0) {
+            dprintf(STDERR_FILENO, "gfx: input poll failed (%d)\n", prc);
+            close(fd);
+            return 1;
+        }
+        for (;;) {
+            struct input_event ev;
+            ssize_t n = read(fd, &ev, sizeof(ev));
+            if (n == (ssize_t)sizeof(ev)) {
+                total++;
+                continue;
+            }
+            if (n != -EAGAIN) {
+                dprintf(STDERR_FILENO, "gfx: input read failed (%ld)\n", n);
+                close(fd);
+                return 1;
+            }
+            break;
+        }
+        if (uptime_ms() - t0 >= ms) {
+            break;
+        }
+    }
+    close(fd);
+    printf("[input] storm: %ld events in %d ms\n", total, ms);
     return 0;
 }
 
@@ -246,7 +297,8 @@ static int blit_quadrants(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "--input") == 0) {
+    if (argc > 1 && (strcmp(argv[1], "--input") == 0 ||
+                     strcmp(argv[1], "--input-nb") == 0)) {
         int count = 1;
         if (argc > 2) {
             count = atoi(argv[2]);
@@ -254,10 +306,17 @@ int main(int argc, char **argv) {
                 count = 1;
             }
         }
-        return read_input_events(count);
+        return read_input_events(count, argv[1][7] == '-');
     }
     if (argc > 1 && strcmp(argv[1], "--blit") == 0) {
         return blit_quadrants();
+    }
+    if (argc > 1 && strcmp(argv[1], "--input-storm") == 0) {
+        int ms = argc > 2 ? atoi(argv[2]) : 1000;
+        if (ms < 1) {
+            ms = 1;
+        }
+        return input_storm(ms);
     }
 
     int fd = open("/dev/fb0", O_RDWR);

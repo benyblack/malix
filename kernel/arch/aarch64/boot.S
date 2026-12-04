@@ -314,6 +314,19 @@ __reloc_code_end:
 #endif
     str x5, [x1, #(3 * 8)]
 
+#ifdef BOARD_VIRT
+    /*
+     * L1[256] (0x4000000000..0x43FFFFFFFF): the high PCI window QEMU virt
+     * hands out when a PCI device is attached -- ECAM at 0x4010000000 and
+     * 64-bit BARs in the MMIO64 window below it (live FDT supplies both).
+     * Device-nGnRnE like the other Device blocks; on boards without PCI
+     * nothing ever touches this slot.
+     */
+    mov x4, #0x4000000000
+    orr x5, x4, x2
+    str x5, [x1, #(256 * 8)]
+#endif
+
 #ifdef BOARD_APPLEVZ
     /* L1[4] (0x100000000..0x13FFFFFFF): PCI MMIO64 window for 64-bit BARs (Device-nGnRnE) */
     mov x4, #0x100000000

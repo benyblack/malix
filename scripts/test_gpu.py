@@ -9,6 +9,7 @@ from a second virtio-input device (the tablet).
 
 import json
 import os
+import re
 import pty
 import select
 import socket
@@ -185,6 +186,17 @@ def main() -> int:
         assert "[input] type=1 code=30 value=1" in inp_out, f"unexpected input:\n{inp_out}"
         print("[pass] virtio-input received live keyboard event (EV_KEY KEY_A press)")
 
+        # A non-blocking read on an empty queue answers EAGAIN at once
+        # instead of sleeping (a reader that drains /dev/input until EAGAIN)
+        send("gfx --input-nb 10")
+        nb_out = read_until("malix:/# ", timeout=8.0)
+        assert "[input] nothing waiting (EAGAIN)" in nb_out, (
+            f"non-blocking read on an empty queue did not answer EAGAIN:\n{nb_out[-600:]}"
+        )
+        assert "[input] type=" not in nb_out.split("gfx --input-nb 10", 1)[1].split(
+            "nothing waiting", 1)[0], nb_out[-600:]
+        print("[pass] /dev/input read with O_NONBLOCK returns EAGAIN on an empty queue")
+
         # FBIO_BLIT + FBIO_FLUSH_RECT: four coloured quadrants, sampled at
         # each quadrant's centre (no whole-frame write happens in this mode)
         send("gfx --blit")
@@ -240,6 +252,41 @@ def main() -> int:
             assert needle in inp_out, f"missing {needle!r} in mouse event output:\n{inp_out}"
         assert "[fail]" not in inp_out, inp_out
         print("[pass] virtio-tablet delivered monitor-injected ABS moves and BTN_LEFT")
+
+        # ...and a non-blocking reader gets queued events, then EAGAIN
+        qmp_cmd(qmp_sock, abs_move(8192, 8192))
+        qmp_cmd(qmp_sock, abs_move(24576, 24576))
+        send("gfx --input-nb 10")
+        nb_out = read_until("malix:/# ", timeout=8.0)
+        for needle in ("[input] type=3 code=0 value=8192",
+                       "[input] type=3 code=0 value=24576",
+                       "[input] nothing waiting (EAGAIN)"):
+            assert needle in nb_out, f"missing {needle!r} in:\n{nb_out[-800:]}"
+        assert nb_out.count("[input] type=") == 6, nb_out[-800:]
+        print("[pass] /dev/input read with O_NONBLOCK drains queued events, then EAGAIN")
+
+        # An input storm while a reader drains /dev/input in a tight loop:
+        # every event the queue holds comes out, EAGAIN ends each drain, and
+        # the guest is still there afterwards
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(qmp_sock)
+        s.recv(4096)
+        s.sendall(b'{"execute":"qmp_capabilities"}\n')
+        s.recv(4096)
+        send("gfx --input-storm 2500")
+        time.sleep(0.8)
+        for i in range(300):
+            v = (i * 97) % 32768
+            s.sendall((json.dumps({"execute": "input-send-event", "arguments": {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": v}},
+                {"type": "abs", "data": {"axis": "y", "value": 32767 - v}}]}}) + "\n").encode("ascii"))
+        s.close()
+        storm_out = read_until("malix:/# ", timeout=30.0)
+        m = re.search(r"\[input\] storm: (\d+) events in 2500 ms", storm_out)
+        assert m is not None, f"the reader did not come back from the storm:\n{storm_out[-600:]}"
+        assert int(m.group(1)) >= 50, f"only {m.group(1)} events through the storm:\n{storm_out[-600:]}"
+        print(f"[pass] input storm: {m.group(1)} events read while the device flooded the queue, guest alive")
 
         send("poweroff")
         proc.wait(timeout=10.0)

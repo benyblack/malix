@@ -92,6 +92,8 @@ KERNEL_C_SRCS := \
 	kernel/drivers/virtio_gpu.c \
 	kernel/drivers/virtio_input.c \
 	kernel/drivers/input.c \
+	kernel/drivers/xhci.c \
+	kernel/drivers/usbhid.c \
 	kernel/net.c \
 	kernel/kmain.c \
 	kernel/board.c \
@@ -140,9 +142,9 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
-        test test-ext2 test-net test-gpu test-desktop test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
-        mcc-host test-mcc-native test-poll-sock test-all \
+        mcc-host test-mcc-native test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -209,6 +211,9 @@ test-gpu: build
 
 test-desktop: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-desktop
+
+test-usb: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-usb
 
 test-poll-sock: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-poll-sock
@@ -317,6 +322,9 @@ test-gpu: $(KERNEL_ELF)
 test-desktop: $(KERNEL_ELF)
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input virtio
 
+test-usb: $(KERNEL_ELF)
+	python3 scripts/test_usb.py $(KERNEL_ELF)
+
 test-poll-sock: $(KERNEL_ELF)
 	python3 scripts/test_poll_sock.py $(KERNEL_ELF)
 
@@ -377,7 +385,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)

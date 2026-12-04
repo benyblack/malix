@@ -20,7 +20,16 @@ static void pci_ensure_cursors(void) {
 }
 
 bool pci_has_ecam(void) {
-    return g_board.pci_ecam_pa != 0UL && g_board.pci_ecam_pa < 0x100000000UL;
+    /* Only trust ECAMs inside windows the early page tables map as device
+     * memory (boot.S): the 32-bit windows on every board, Apple's MMIO64
+     * window (L1[4]), and QEMU virt's high PCI window (L1[16]).  An ECAM
+     * outside them would fault on first access. */
+    uint64_t ecam = g_board.pci_ecam_pa;
+    if (ecam == 0UL) {
+        return false;
+    }
+    return ecam < 0x140000000UL ||
+           (ecam >= 0x4000000000UL && ecam < 0x4400000000UL);
 }
 
 uint32_t pci_cfg_read32(uintptr_t cfg, uint32_t off) {
