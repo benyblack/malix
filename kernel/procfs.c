@@ -1,5 +1,6 @@
 #include "procfs.h"
 #include "arch.h"
+#include "board.h"
 #include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
@@ -15,6 +16,7 @@ enum procfs_kind {
     PROC_UPTIME,
     PROC_MEMINFO,
     PROC_CPUINFO,
+    PROC_CMDLINE,
     PROC_PID_DIR,
     PROC_PID_STATUS,
     PROC_PID_CMDLINE,
@@ -174,6 +176,12 @@ static size_t procfs_generate(const struct procfs_node *pn, char *buf, size_t ca
         break;
     }
 
+    case PROC_CMDLINE:
+        /* The kernel command line, exactly as the firmware gave it (Linux
+         * does not append a newline either) */
+        sb_puts(&sb, g_board.cmdline);
+        break;
+
     case PROC_PID_STATUS: {
         struct malix_procinfo info;
         if (!find_proc_info(pn->pid, &info)) {
@@ -274,6 +282,12 @@ static int procfs_lookup(struct vfs_mount *mnt, const char *relpath, struct inod
         *out = in;
         return 0;
     }
+    if (strcmp(relpath, "cmdline") == 0) {
+        struct inode *in = procfs_alloc_inode(mnt, PROC_CMDLINE, 0, FT_FILE, 6U, "cmdline");
+        if (!in) return -ENOMEM;
+        *out = in;
+        return 0;
+    }
 
     /* Check <pid> or <pid>/<file> */
     const char *slash = strchr(relpath, '/');
@@ -366,7 +380,14 @@ static int procfs_readdir(struct inode *dir, uint32_t index, struct malix_dirent
             strcpy(de->name, "cpuinfo");
             return 1;
         }
-        uint32_t pidx = index - 4U;
+        if (index == 4) {
+            de->ino = 6U;
+            de->type = FT_FILE;
+            de->size = 0;
+            strcpy(de->name, "cmdline");
+            return 1;
+        }
+        uint32_t pidx = index - 5U;
         pid_t pid = proc_listed_pid((int)pidx);
         if (pid > 0) {
             struct sbuf sb;

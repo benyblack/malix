@@ -519,6 +519,12 @@ int fdt_parse_board(const void *dtb, struct fdt_board_info *out) {
                 size_t copy = plen < sizeof(out->model) - 1 ? plen : sizeof(out->model) - 1;
                 memcpy(out->model, val, copy);
                 out->model[copy] = '\0';
+            } else if (depth == 1 && strcmp(ctx->name, "chosen") == 0 &&
+                       strcmp(pname, "bootargs") == 0 && plen > 0) {
+                /* The kernel command line (QEMU -append / boot scripts) */
+                size_t copy = plen < sizeof(out->bootargs) - 1 ? plen : sizeof(out->bootargs) - 1;
+                memcpy(out->bootargs, val, copy);
+                out->bootargs[copy] = '\0';
             } else if (strcmp(pname, "#address-cells") == 0 && plen == 4) {
                 ctx->addr_cells = be32(val);
                 ctx->has_addr_cells = true;
