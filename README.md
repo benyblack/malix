@@ -28,6 +28,32 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - **Raspberry Pi 4B (`BOARD=raspi4b`)**: boots in `qemu-system-aarch64 -M raspi4b` with 4 Cortex-A72 cores brought online via spin-table, PL011 UART0 (`0xFE201000`, IRQ 153), GIC-400 (`0xFF841000`/`0xFF842000`), and live BCM2711 DTB support.
 - **Native Apple Silicon macOS VM (`BOARD=applevz` + `tools/malix-vm`)**: Swift `Virtualization.framework` launcher (`build/malix-vm`) booting Malix natively on Apple Silicon hardware virtualization with split 2 MiB L2 early page tables, GICv3, PCIe ECAM, VirtIO-PCI Modern Console (interrupt-driven RX + TX), multi-core SMP via PSCI `hvc`, and clean PSCI poweroff.
 
+## Raspberry Pi 4B SD card boot (`make sdcard`, `make test-sdcard`)
+
+Malix boots on the Raspberry Pi 4B from a properly laid-out SD card: the kernel finds the card at runtime, parses the MBR, mounts the FAT boot partition **read-only at `/boot`** and the ext2 partition at `/disk`.
+
+```bash
+make sdcard        # -> build-raspi4b/malix.img + build/sdcard.img (MBR: p1 FAT32 boot, p2 ext2)
+make test-sdcard   # boots QEMU -M raspi4b -sd build/sdcard.img and verifies the whole stack
+```
+
+What the stack does (all under QEMU `-M raspi4b -sd`):
+
+- **SDHCI driver, PIO + polling** (`kernel/drivers/sdhci.c`): probes both BCM2711 controllers at runtime — the Arasan "EMMC" SDHCI at `0xFE300000` (where QEMU's `-sd` card is attached) and EMMC2 at `0xFE340000` (the real Pi 4 slot) — taking base/IRQ from the live DTB (`brcm,bcm2835-sdhci` / `brcm,bcm2711-emmc*` nodes) when present, board defaults otherwise. Card identification is attempted on each controller whether or not its card-detect bit is set (the Pi 4 slot has no card-detect switch). SD protocol core (CMD0/CMD8/ACMD41+HCS/CMD2/CMD3/CMD9/CMD7/CMD16, CMD23 + CMD18/25 data transfers), SDSC byte addressing and SDHC block addressing, the bus at 400 kHz until the card is in transfer state and at 25 MHz after it, error status cleared through the Error Interrupt Status register, bounded timeouts everywhere: no card or absent controller never hangs boot.
+- **Block layer** (`kernel/blkdev.c`): devices + MBR primary partitions as child devices; `virtio-blk` registers behind the same layer on `virt`, so raw whole-disk ext2 test disks keep working unchanged.
+- **Read-only FAT12/16/32 with VFAT long file names** (`kernel/fat.c`) mounted at `/boot`: lookup, readdir, stat and reads; create/write/unlink/truncate are refused with `EROFS`. `config.txt`, `kernel8.img`, a long-name file and a `docs/` subdirectory are verified byte-exact by the test, and the test also checks the generated partitions with the host's `fsck.fat` and `e2fsck -fn`.
+- **`scripts/make_sdcard.py`** writes a deterministic card image (pure-Python FAT writer; ext2 via `mke2fs`): partition 1 = FAT32 LBA (type `0x0C`) at LBA 2048 with `kernel8.img` and `config.txt` (`arm_64bit=1`, `enable_uart=1`, `dtoverlay=disable-bt`), partition 2 = ext2 with a few files. `--type fat16|fat12`, `--size-mib` and `--no-ext2` cover the other test variants; `--firmware-dir DIR` copies real firmware files onto the boot partition; `--extra-dir DIR` adds a file tree to the ext2 partition (the test uses it to stage static busybox, which reads `/boot` through the Linux ABI and gets "Read-only file system" on writes).
+
+**On real hardware**: the card must additionally contain the Raspberry Pi firmware files (`bootcode.bin`, `start4.elf`, `fixup4.dat`, plus `config.txt` and `kernel8.img` which `make sdcard` already provides). Copy them from a Raspberry Pi OS boot partition, or pass `--firmware-dir`:
+
+```bash
+python3 scripts/make_sdcard.py sdcard.img build-raspi4b/malix.img --firmware-dir /path/to/pi-boot-firmware
+```
+
+The `dtoverlay=disable-bt` line matters on real hardware: the Pi 4 wires the PL011 UART to the Bluetooth chip by default, and the overlay routes it back to GPIO14/15 on the 40-pin header, where Malix's PL011 driver (`0xFE201000`) expects the serial console; `enable_uart=1` enables it.
+
+**Honest status**: the QEMU path (`-M raspi4b -sd`, card on the EMMC SDHCI at `0xFE300000`, SDSC and SDHC, FAT32/16/12) is covered by `make test-sdcard`. The EMMC2 path (`0xFE340000`, GIC SPI 62) that real Pi 4 hardware uses is implemented from the SD Host Controller and SD card specifications and the BCM2711 device tree bindings, and is probed at runtime, but is **untested on real hardware**: nothing here has been verified against a physical Pi 4 or a physical card's timing.
+
 ## Supported Boards
 
 | Board (`BOARD=`) | Output Dir | Link / RAM Base | Interrupt Controller | Console | SMP Bring-up |
@@ -61,6 +87,8 @@ make test-mcc       # Tier 3B self-hosting C compiler running inside Malix
 make test-fdt       # Tier 4 FDT/DTB parser (virt, raspi4b, applevz)
 make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)
+make sdcard         # Tier 5 Raspberry Pi 4B boot card image (MBR + FAT32 boot + ext2)
+make test-sdcard    # Tier 5 SD card boot: SDHCI/SD card driver, MBR, FAT /boot, ext2 /disk
 make test-vm        # Tier 4 native Apple Silicon Virtualization.framework (2 & 4 vCPUs)
 
 make test-all       # Run the entire suite end-to-end across all 4 tiers

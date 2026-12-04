@@ -35,6 +35,17 @@
 #define BOARD_PCI_MMIO32_PA     0
 #define BOARD_PCI_MMIO64_PA     0
 
+/*
+ * SD/MMC host controllers.  QEMU's raspi4b wires the -sd card onto the
+ * Arasan "EMMC" SDHCI at 0xFE300000 (GIC INTID 158, shared with EMMC2);
+ * a real Pi 4 has its card slot on EMMC2 at 0xFE340000 (INTID 94).  The
+ * driver probes both at runtime; the live DTB overrides these defaults.
+ */
+#define BOARD_SDHCI0_PA         0xFE300000
+#define BOARD_SDHCI0_IRQ        158
+#define BOARD_SDHCI1_PA         0xFE340000
+#define BOARD_SDHCI1_IRQ        94
+
 /* TTBR1 early 1 GiB block layout: L1[0..2]=Normal RAM, L1[3]=Device MMIO (0xFC000000..) */
 #define BOARD_L1_0_IS_RAM       1
 #define BOARD_L1_1_IS_RAM       1
@@ -122,6 +133,12 @@
 #include "fdt.h"
 
 #define BOARD_MAX_CPUS 4U
+#define BOARD_SDHCI_MAX 2U
+
+struct board_sdhci_slot {
+    uint64_t base;
+    uint32_t irq;
+};
 
 enum board_psci_method {
     PSCI_METHOD_NONE = 0,
@@ -160,6 +177,9 @@ struct board {
     uint64_t               cpu_release_addr[BOARD_MAX_CPUS];
     struct board_virtio_dev virtio[FDT_MAX_VIRTIO];
     uint32_t               num_virtio;
+    uint64_t               sdhci_base[BOARD_SDHCI_MAX];
+    uint32_t               sdhci_irq[BOARD_SDHCI_MAX];
+    uint32_t               num_sdhci;
     uint64_t               pci_ecam_pa;
     uint64_t               pci_mmio32_pa;
     uint64_t               pci_mmio64_pa;

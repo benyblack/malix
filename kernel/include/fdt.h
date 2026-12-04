@@ -5,6 +5,7 @@
 
 #define FDT_MAX_VIRTIO 32
 #define FDT_MAX_CPUS   16
+#define FDT_MAX_SDHCI  2
 
 #define FDT_PSCI_NONE  0U
 #define FDT_PSCI_HVC   1U
@@ -38,6 +39,10 @@ struct fdt_board_info {
     uint64_t pci_mmio32_base;                /* PCI MMIO32 window base, or 0 */
     uint64_t pci_mmio64_base;                /* PCI MMIO64 window base, or 0 */
     uint32_t pci_irq_map[32];                /* PCI bus 0 dev 0..31 INTA -> GIC INTID, or 0 */
+    /* SD host controllers (e.g. BCM2711 EMMC/EMMC2), in DTB order */
+    uint64_t sdhci_base[FDT_MAX_SDHCI];
+    uint32_t sdhci_irq[FDT_MAX_SDHCI];       /* GIC INTID, or 0 if unknown */
+    uint32_t num_sdhci;
 };
 
 bool     fdt_valid(const void *dtb);

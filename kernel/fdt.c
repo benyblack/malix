@@ -358,6 +358,23 @@ static void process_node(struct fdt_node_ctx *stack, int depth,
         return;
     }
 
+    /* SD host controllers (BCM2711 "EMMC" and EMMC2).  The compatible list
+     * in upstream DTBs is e.g. "brcm,bcm2711-emmc", "brcm,bcm2835-sdhci",
+     * "brcm,sdhci-iproc" or "brcm,bcm2711-emmc2"; substring matching makes
+     * one check cover them all. */
+    if (compat_contains(node->compat, node->compat_len, "brcm,bcm2835-sdhci") ||
+        compat_contains(node->compat, node->compat_len, "brcm,sdhci-iproc") ||
+        compat_contains(node->compat, node->compat_len, "brcm,bcm2711-emmc")) {
+        if (out->num_sdhci < FDT_MAX_SDHCI) {
+            out->sdhci_base[out->num_sdhci] =
+                translate_addr(stack, depth, read_cells(node->reg, p_ac));
+            out->sdhci_irq[out->num_sdhci] =
+                parse_gic_irq(node->interrupts, node->interrupts_len);
+            out->num_sdhci++;
+        }
+        return;
+    }
+
     /* Generic PCIe ECAM host bridge */
     if (compat_contains(node->compat, node->compat_len, "pci-host-ecam-generic")) {
         out->pci_ecam_base = translate_addr(stack, depth, read_cells(node->reg, p_ac));

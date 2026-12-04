@@ -235,7 +235,21 @@ def assert_raspi4_boot(boot: str, expect_live_fdt: bool) -> None:
     if expect_live_fdt:
         assert "(defaults)" not in boot, f"Expected live FDT, got defaults:\n{boot}"
     assert "[virtio] no VirtIO devices found" in boot, f"Missing graceful no-virtio message:\n{boot}"
-    assert "[ext2] no virtio-blk device" in boot, f"Missing graceful no-ext2 message:\n{boot}"
+    # Track 5: the BCM2711 SDHCI controllers are probed on every raspi4b
+    # boot; without -sd they report no card, and ext2/fat find no block
+    # device (the old "[ext2] no virtio-blk device" line is gone).
+    assert "[sdhci] emmc at 0xfe300000 (irq 158): no card present" in boot, \
+        f"Missing honest no-SD-card message:\n{boot}"
+    assert "[sdhci] emmc2 at 0xfe340000 (irq 94): no card present" in boot, \
+        f"Missing honest no-EMMC2-card message:\n{boot}"
+    # Both card-less controllers run (and fail) card identification: that
+    # path must leave no error status latched behind.
+    assert "error status left latched" not in boot, \
+        f"SDHCI error status survived card identification:\n{boot}"
+    assert "[ext2] no block device with an ext2 filesystem" in boot, \
+        f"Missing graceful no-ext2 message:\n{boot}"
+    assert "[fat] no FAT partition found" in boot, \
+        f"Missing graceful no-FAT message:\n{boot}"
     assert "[smp]  CPU 1 online" in boot, f"CPU 1 failed to come online:\n{boot}"
     assert "[smp]  CPU 2 online" in boot, f"CPU 2 failed to come online:\n{boot}"
     assert "[smp]  CPU 3 online" in boot, f"CPU 3 failed to come online:\n{boot}"

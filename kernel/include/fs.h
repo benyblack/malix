@@ -35,6 +35,7 @@ struct vfs_ops {
     int     (*readdir)(struct inode *dir, uint32_t index, struct malix_dirent *de);
     int     (*stat)(struct inode *in, struct malix_stat *st);
     void    (*release)(struct inode *in); /* optional cleanup for transient/ephemeral inodes */
+    bool    readonly; /* mutating ops are NULL and fail with -EROFS (not -EPERM) */
 };
 
 struct vfs_mount {

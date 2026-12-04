@@ -6,7 +6,7 @@
 #include "kstring.h"
 #include "pagecache.h"
 #include "spinlock.h"
-#include "virtio_blk.h"
+#include "blkdev.h"
 
 #define EXT2_SUPER_MAGIC               0xEF53U
 #define EXT2_ROOT_INO                  2U
@@ -133,6 +133,7 @@ _Static_assert(sizeof(struct ext2_inode) == 128,       "ext2_inode must be 128 b
 
 struct ext2_fs {
     struct ext2_superblock sb;
+    struct blkdev *dev;             /* backing block device (disk or partition) */
     uint32_t block_size;
     uint32_t sectors_per_block;
     uint32_t ptrs_per_block;
@@ -172,7 +173,7 @@ static int ext2_read_block_u(const struct ext2_fs *fs, uint32_t block, void *buf
         return -EINVAL;
     }
     uint64_t sector = (uint64_t)block * (uint64_t)fs->sectors_per_block;
-    return virtio_blk_read(sector, fs->sectors_per_block, buf);
+    return blkdev_read(fs->dev, sector, fs->sectors_per_block, buf);
 }
 
 static int ext2_write_block_u(const struct ext2_fs *fs, uint32_t block, const void *buf) {
@@ -180,12 +181,12 @@ static int ext2_write_block_u(const struct ext2_fs *fs, uint32_t block, const vo
         return -EINVAL;
     }
     uint64_t sector = (uint64_t)block * (uint64_t)fs->sectors_per_block;
-    return virtio_blk_write(sector, fs->sectors_per_block, buf);
+    return blkdev_write(fs->dev, sector, fs->sectors_per_block, buf);
 }
 
 static int ext2_flush_sb_u(struct ext2_fs *fs) {
     /* Superblock always lives at byte offset 1024 (sectors 2..3) */
-    return virtio_blk_write(2, 2, &fs->sb);
+    return blkdev_write(fs->dev, 2, 2, &fs->sb);
 }
 
 static int ext2_read_bgd_u(const struct ext2_fs *fs, uint32_t group, struct ext2_group_desc *gd) {
@@ -1610,16 +1611,55 @@ static const struct vfs_ops ext2_ops = {
     .release  = ext2_release,
 };
 
+/* Pick the block device whose superblock (byte offset 1024 into the device)
+ * carries the ext2 magic.  Partitioned disks are searched first (a Linux
+ * type 0x83 partition wins over a magic-detected one), then whole disks
+ * (the legacy raw-ext2 layout of every pre-existing test disk). */
+static struct blkdev *ext2_pick_device(void) {
+    /* Boot-time only; static to keep the 1 KiB superblock off the stack. */
+    static uint8_t sb_buf[BLKDEV_SECTOR_SIZE * 2];
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < blkdev_count(); i++) {
+            struct blkdev *dev = blkdev_get(i);
+            bool candidate = false;
+            if (pass == 0 && dev->parent != NULL) {
+                candidate = (dev->part_type == 0x83);
+            } else if (pass == 1 && dev->parent == NULL &&
+                       blkdev_first_child(dev) == NULL) {
+                candidate = true; /* unpartitioned whole disk */
+            }
+            if (!candidate) {
+                continue;
+            }
+            if (dev->capacity_sectors < 4u) {
+                continue;
+            }
+            if (blkdev_read(dev, 2, 2, sb_buf) < 0) {
+                continue;
+            }
+            const struct ext2_superblock *sb =
+                (const struct ext2_superblock *)sb_buf;
+            if (sb->s_magic == EXT2_SUPER_MAGIC) {
+                return dev;
+            }
+        }
+    }
+    return NULL;
+}
+
 void ext2_init(void) {
     spin_init(&ext2_io_lock);
     memset(&ext2_state, 0, sizeof(ext2_state));
 
-    if (!virtio_blk_present()) {
-        kprintf("[ext2] no virtio-blk device\n");
+    struct blkdev *dev = ext2_pick_device();
+    if (!dev) {
+        kprintf("[ext2] no block device with an ext2 filesystem\n");
         return;
     }
+    ext2_state.dev = dev;
 
-    if (virtio_blk_read(2, 2, &ext2_state.sb) < 0) {
+    if (blkdev_read(dev, 2, 2, &ext2_state.sb) < 0) {
         kprintf("[ext2] failed to read superblock\n");
         return;
     }
@@ -1636,7 +1676,7 @@ void ext2_init(void) {
     }
 
     ext2_state.block_size        = 1024U << ext2_state.sb.s_log_block_size;
-    ext2_state.sectors_per_block = ext2_state.block_size / VIRTIO_BLK_SECTOR_SIZE;
+    ext2_state.sectors_per_block = ext2_state.block_size / BLKDEV_SECTOR_SIZE;
     ext2_state.ptrs_per_block    = ext2_state.block_size / (uint32_t)sizeof(uint32_t);
     ext2_state.inode_size        = (ext2_state.sb.s_rev_level >= 1U &&
                                     ext2_state.sb.s_inode_size >= 128U)
@@ -1676,7 +1716,8 @@ void ext2_init(void) {
         pagecache_set_flush(mnt, ext2_writeback_page);
     }
 
-    kprintf("[ext2] mounted /disk (%u blocks x %u B, %u inodes, inode_size=%u)\n",
+    kprintf("[ext2] mounted /disk from %s (%u blocks x %u B, %u inodes, inode_size=%u)\n",
+            dev->name,
             ext2_state.sb.s_blocks_count,
             ext2_state.block_size,
             ext2_state.sb.s_inodes_count,
