@@ -404,6 +404,7 @@ def main() -> int:
         bx = nt2[0] + mw - 11  # centre of the 12x12 close box
         click(bx, nt2[1] + 11)
         expect(r"\[desktop\] window 2 'Monitor' closed(?=[\r\n])", timeout=45.0)
+        expect(r"gmon: leaving(?=[\r\n])", timeout=45.0)
         time.sleep(1.0)
         pixel = dump()
         assert pixel(300, 10) == panel_c, \
@@ -524,10 +525,12 @@ def main() -> int:
             read_until("PID", timeout=30.0)
             drain(1.0)
             last_ps = buf[buf.rindex("PID"):]
+            # a ZOMBIE row is a process SIGTERM already killed, waiting for
+            # the shell to reap it at its next prompt: that is not "alive"
             rows = re.findall(
-                r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+[A-Z]+\s+\d+\s+(\S+)\s*$",
+                r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+([A-Z]+)\s+\d+\s+(\S+)\s*$",
                 last_ps, re.M)
-            if "gstall" in rows:
+            if any(state != "ZOMBIE" and name == "gstall" for state, name in rows):
                 send("kill -9 %2")  # SIGTERM did not take: escalate
                 read_until("malix:/# ", timeout=30.0)
                 time.sleep(1.0)
@@ -536,8 +539,8 @@ def main() -> int:
 
         # --- 9. Menu -> Exit: the desktop and every client must be gone ---
         # launch a fresh Monitor first, so its EOF exit line is exercised
-        # too (the first Monitor left through its close box, and gfile's
-        # CLOSE path is silent by design - only EOF prints their lines)
+        # too (the first Monitor left through its close box with its own
+        # exit line, as every client does now)
         click(20, 10)
         expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
         click(40, 70)  # the third entry: Monitor
@@ -558,10 +561,13 @@ def main() -> int:
             last_ps, re.M)
         for gone in ("gterm", "gfile", "gmon", "gstall"):
             assert gone not in rows, f"{gone} outlived the desktop: {rows}"
-        # every client sees EOF when the desktop exits and prints its one
-        # exit line; gterm's has counted once per session (close box here,
-        # EOF at Menu -> Exit), gfile and gmon print exactly once
+        # every client prints one exit line on the way out: gterm's counts
+        # once per session (close box here, EOF at Menu -> Exit), the first
+        # Monitor left through its close box, gfile and the second Monitor
+        # see EOF
         assert buf.count("gterm: leaving") >= 1, "gterm printed no exit line"
+        assert buf.count("gmon: leaving") == 1, \
+            f"expected exactly one 'gmon: leaving' on the console, got {buf.count('gmon: leaving')}"
         for line in ("gfile: desktop gone", "gmon: desktop gone"):
             assert buf.count(line) == 1, \
                 f"expected exactly one '{line}' on the console, got {buf.count(line)}"

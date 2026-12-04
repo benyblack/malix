@@ -544,7 +544,7 @@ int main(int argc, char **argv) {
         pfd.fd      = fd;
         pfd.events  = POLLIN;
         pfd.revents = 0;
-        int n = poll(&pfd, 1, 2000); /* block; wake at most every 2 s */
+        int n = poll(&pfd, 1, -1); /* until an event, or the desktop hangs up */
         if (n < 0) {
             if (n == -EINTR) {
                 continue;
@@ -552,15 +552,6 @@ int main(int argc, char **argv) {
             dprintf(STDERR_FILENO, "gfile: poll failed\n");
             gui_close(fd);
             return 1;
-        }
-        if (n == 0) {
-            /* A desktop that exited without closing the connection would
-             * leave this socket silent forever: probe with a zero-sized
-             * fill, whose send fails once the peer is gone */
-            if (gui_fill(fd, 0, 0, 0, 0, 0) < 0) {
-                break;
-            }
-            continue;
         }
         if (!(pfd.revents & POLLIN)) {
             break; /* POLLHUP/POLLERR: the desktop is gone */
@@ -588,6 +579,7 @@ int main(int argc, char **argv) {
             }
         }
         if (quit) {
+            dprintf(STDERR_FILENO, "gfile: leaving\n");
             gui_close(fd);
             return 0; /* the user closed the window */
         }

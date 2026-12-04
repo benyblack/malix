@@ -94,8 +94,8 @@ def parse_ppm(path):
 
 
 def rgb_of(color):
-    """Screendumps come back BGR-ordered relative to 0x00RRGGBB."""
-    return (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF)
+    """A screendump PPM stores each pixel as R, G, B."""
+    return ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF)
 
 
 def main():
@@ -122,6 +122,7 @@ def main():
 
     buf = ""
     fails = []
+    cmd_at = 0  # where in buf the last send() was made
 
     def check(name, cond, detail=""):
         print("[%s] %s%s" % ("PASS" if cond else "FAIL", name,
@@ -141,23 +142,29 @@ def main():
                 buf += chunk.decode("utf-8", errors="replace")
 
     def read_until(marker, timeout=60.0):
+        """Wait for the first marker after the command that was sent last
+        (or anywhere, before any command): the shell prints a prompt for a
+        background job at once, and that one must not pass for the prompt
+        that follows the next command's output."""
         nonlocal buf
         deadline = time.monotonic() + timeout
-        start = max(0, len(buf) - len(marker))
         while time.monotonic() < deadline:
+            if buf.find(marker, cmd_at) >= 0:
+                return buf
             r, _, _ = select.select([master], [], [], 0.2)
             if r:
                 chunk = os.read(master, 4096)
                 if not chunk:
                     break
                 buf += chunk.decode("utf-8", errors="replace")
-                if marker in buf[start:]:
-                    return buf
             elif proc.poll() is not None:
                 break
         raise RuntimeError("timeout waiting for %r; tail:\n%s" % (marker, buf[-3000:]))
 
     def send(line):
+        nonlocal cmd_at
+        drain(0.3)  # what was still in flight belongs to before this command
+        cmd_at = len(buf)
         for ch in (line + "\n").encode():
             os.write(master, bytes([ch]))
             time.sleep(0.002)
@@ -400,20 +407,26 @@ def main():
         check("26 key presses captured for the probe", len(pressed) >= 26,
               "pressed=%d" % len(pressed))
         print("[keymap] wrong or missing chars: %s" % bad, flush=True)
-        check("desktop char table types every letter (known Track C gap)",
-              len(bad) == 0)
+        check("desktop char table types every letter", len(bad) == 0)
 
-        # close boxes: the menu-launched pair must exit their processes
+        # close boxes: the menu-launched pair must exit their processes,
+        # each with its one exit line
         names = ps_run()
         check("before closes: 3x gfile 2x gmon 1x gterm",
               names.count("gfile") == 3 and names.count("gmon") == 2
               and names.count("gterm") == 1, names)
+        mark = len(buf)
         click(96 + 562 - 11, 106 + 11)         # gmon #4 close box (centre)
         drain(1.2)
+        check("gmon prints its exit line on the close box",
+              "gmon: leaving" in buf[mark:], buf[mark:][-300:])
         names = ps_run()
         check("close box exits gmon #4", names.count("gmon") == 1, names)
+        mark = len(buf)
         click(72 + 562 - 11, 82 + 11)          # gfile #3 close box (centre)
         drain(1.2)
+        check("gfile prints its exit line on the close box",
+              "gfile: leaving" in buf[mark:], buf[mark:][-300:])
         names = ps_run()
         check("close box exits gfile #3", names.count("gfile") == 2, names)
 
@@ -421,7 +434,7 @@ def main():
         click(23, 11); drain(0.6)
         mark = len(buf)
         click(50, 89)                          # Exit
-        drain(5.0)                             # gmon's tick, gfile's probe
+        drain(5.0)                             # the clients see the hang-up
         seg = buf[mark:]
         check("menu Exit closes the desktop",
               "menu close 'Exit'" in seg and "[desktop] exited" in seg)
