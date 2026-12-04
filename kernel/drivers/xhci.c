@@ -321,7 +321,16 @@ static void handle_transfer(uint64_t trb_pa, uint8_t slot_id, uint8_t ep_id,
         return;
     }
     struct xhci_slot *s = &xhc.slots[slot_id];
+    uint8_t report[XHCI_REPORT_MAX];
+    bool have = false;
+
+    /* xhci_poll runs on the timer tick and from process context on any CPU,
+     * so the state update and the endpoint re-arm happen under xhc.lock --
+     * two events popped back to back must not interleave their ring_put --
+     * and only the report delivery runs outside it. */
+    uint64_t daif = spin_lock_irqsave(&xhc.lock);
     if (!s->present) {
+        spin_unlock_irqrestore(&xhc.lock, daif);
         return;
     }
 
@@ -339,17 +348,18 @@ static void handle_transfer(uint64_t trb_pa, uint8_t slot_id, uint8_t ep_id,
                 s->ctl_got = (uint16_t)(s->ctl_len - rem);
             }
         }
+        spin_unlock_irqrestore(&xhc.lock, daif);
         return;
     }
 
     if (!s->in_armed || ep_id != s->in_ep_id) {
+        spin_unlock_irqrestore(&xhc.lock, daif);
         return;
     }
 
     uint32_t got = (remaining <= s->in_mps) ? (s->in_mps - remaining) : 0;
-    uint8_t report[XHCI_REPORT_MAX];
-    bool have = got > 0 && xhc.report_fn != NULL &&
-                (cc == XHCI_CC_SUCCESS || cc == XHCI_CC_SHORT_PACKET);
+    have = got > 0 && xhc.report_fn != NULL &&
+           (cc == XHCI_CC_SUCCESS || cc == XHCI_CC_SHORT_PACKET);
     if (have) {
         memcpy(report, s->in_buf, got);
     }
@@ -363,6 +373,7 @@ static void handle_transfer(uint64_t trb_pa, uint8_t slot_id, uint8_t ep_id,
     t.ctl = XHCI_TRB_TYPE(XHCI_TRB_NORMAL) | XHCI_TRB_IOC;
     ring_put(&s->in, &t);
     db_ring(slot_id, ep_id);
+    spin_unlock_irqrestore(&xhc.lock, daif);
 
     if (have) {
         /* Runs outside every lock: poll pops one event per critical section
@@ -424,7 +435,9 @@ static int submit_cmd(const struct xhci_trb *t) {
     uint64_t daif = spin_lock_irqsave(&xhc.lock);
     xhc.cmd_done = false;
     ring_put(&xhc.cmd, t);
+    kprintf("[usb] dbg: doorbell...\n");
     db_ring(0, 0); /* doorbell 0 targets the command ring */
+    kprintf("[usb] dbg: doorbell rung\n");
     spin_unlock_irqrestore(&xhc.lock, daif);
     if (!wait_flag(&xhc.cmd_done, XHCI_CMD_TICKS)) {
         return -EIO;
@@ -631,6 +644,7 @@ void xhci_set_report_handler(xhci_report_fn fn) {
 
 static void enumerate_port(uint8_t port, uint8_t speed) {
     uint8_t slot_id = 0;
+    kprintf("[usb] dbg: enable slot\n");
     if (cmd_enable_slot(&slot_id) < 0) {
         kprintf("[usb] xhci @ 0:%02x.%d: enable slot port %u failed (cc=%u)\n",
                 xhc.pci_dev, xhc.fn, port, xhc.cmd_cc);
@@ -680,6 +694,7 @@ static void enumerate_port(uint8_t port, uint8_t speed) {
     ep_ctx_fill(ep0, &s->ctl, XHCI_EP_CONTROL, s->mps0, 0);
     ctrl[1] = XHCI_ADD_SLOT | XHCI_ADD_CTX(1);
     ctrl[2] = XHCI_ICTX_CONFIG_1;
+    kprintf("[usb] dbg: address device (port %u speed %u mps0 %u)\n", port, speed, s->mps0);
     if (cmd_ctx_op(XHCI_TRB_ADDRESS_DEV, slot_id, VIRT_TO_PHYS(s->ictx)) < 0) {
         kprintf("[usb] xhci @ 0:%02x.%d: address device port %u failed (cc=%u)\n",
                 xhc.pci_dev, xhc.fn, port, xhc.cmd_cc);
