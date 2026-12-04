@@ -21,6 +21,7 @@ KERNEL_ELF   := $(BUILD_DIR)/malix.elf
 KERNEL_IMG   := $(BUILD_DIR)/malix.img
 INITRD_TAR   := $(BUILD_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
+SDCARD_IMG   := build/sdcard.img
 
 QEMU         := qemu-system-aarch64
 QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
@@ -130,9 +131,9 @@ USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
-.PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
+.PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-all \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -157,6 +158,9 @@ image: docker-ensure
 
 raspi4b: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=raspi4b build
+
+sdcard: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make sdcard
 
 applevz: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build
@@ -218,6 +222,9 @@ test-image: build
 test-raspi4: raspi4b
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-raspi4
 
+test-sdcard: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-sdcard
+
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
@@ -238,6 +245,11 @@ image: $(KERNEL_IMG)
 
 raspi4b:
 	$(MAKE) BOARD=raspi4b build
+
+# Boot card for the Raspberry Pi 4B: MBR with FAT32 boot partition (kernel8
+# .img + config.txt) at LBA 2048 and an ext2 partition for /disk.
+sdcard: raspi4b
+	python3 scripts/make_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
 applevz:
 	$(MAKE) BOARD=applevz build
@@ -304,7 +316,10 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-fdt test-image test-raspi4
+test-sdcard: sdcard
+	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
+
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
