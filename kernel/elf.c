@@ -565,11 +565,10 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
     p->tf->elr_el1  = entry_va;
     p->tf->spsr_el1 = 0;
 
-    /* vfork protocol: the blocked parent resumes once the new image runs */
+    /* vfork protocol: the blocked parent resumes once the new image runs
+     * (it sleeps on vfork_child, so that is the channel to wake) */
     if (p->vfork_parent) {
-        struct proc *parent = p->vfork_parent;
-        p->vfork_parent = NULL;
-        proc_wakeup(parent);
+        vfork_wake_parent(p);
     }
 }
 

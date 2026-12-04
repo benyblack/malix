@@ -1865,7 +1865,7 @@ static void notify_orphaned_pgrp_locked(struct proc *p, bool *woke_out) {
 /* vfork protocol: the blocked parent resumes when the child execs or dies.
  * Clears the parent's condition flag under proc_lock (serialized with the
  * parent's re-check loop), then wakes the parent's condition channel. */
-static void vfork_wake_parent(struct proc *child) {
+void vfork_wake_parent(struct proc *child) {
     struct proc *parent = child->vfork_parent;
     child->vfork_parent = NULL;
     if (parent) {
