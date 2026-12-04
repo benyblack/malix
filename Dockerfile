@@ -7,6 +7,8 @@ RUN apt-get update && \
         python3 \
         tar \
         e2fsprogs \
+        dosfstools \
+        mtools \
         busybox-static \
         curl \
         ca-certificates && \
