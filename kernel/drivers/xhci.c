@@ -721,12 +721,7 @@ uint32_t xhci_init(void) {
     uint32_t pci_dev = 0;
     uint8_t fn = 0;
     for (uint32_t d = 0; d < PCI_MAX_DEVICES && cfg == 0; d++) {
-        kprintf("[usb] dbg: scan dev %u\n", d);
         for (uint8_t f = 0; f < 8; f++) {
-            kprintf("[usb] dbg: scan dev %u fn %u\n", d, f);
-            if (d == 8) {
-                continue; /* dbg: skip dev 8 */
-            }
             uintptr_t c = ecam + PCI_ECAM_DEV_OFFSET(d) + ((uintptr_t)f << 12);
             if (pci_cfg_read16(c, PCI_REG_VENDOR_DEVICE) == 0xFFFFU) {
                 continue;
@@ -751,14 +746,30 @@ uint32_t xhci_init(void) {
     xhc.pci_dev = pci_dev;
     xhc.fn = fn;
 
+    /* Apple's Virtualization.framework exposes its own xHCI at 00:08.0
+     * (0x106b:0x1a06, class 0x0C0330).  Measured on macOS 27.0.1 (26A434):
+     * config reads and BAR writes work, but Address Device -- the first
+     * command that reaches the VZ USB device model -- terminates the whole
+     * VM ("Internal Virtualization error") regardless of speed or BSR,
+     * inside the doorbell write where VZ runs its device model
+     * synchronously.  Enumerating it would therefore boot-kill every native
+     * VM, so the controller is detected, logged, and left alone. */
+    if (vid == 0x106bU) {
+        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI): detected but not enumerated -- Address Device terminates the VM on this Virtualization.framework build\n",
+                pci_dev, fn, vid, did);
+        return 0;
+    }
+
     uint64_t bar_pa[6];
     uint64_t bar_sz[6];
     pci_assign_bars(cfg, bar_pa, bar_sz);
 
-    /* QEMU virt hands 64-bit BARs out of the 512 GiB MMIO64 window, which is
-     * outside the kernel's 39-bit direct map entirely.  Re-house any BAR the
-     * direct map cannot reach into the 32-bit MMIO window (mapped on every
-     * ECAM board); a 64-bit BAR decodes fine with a < 4 GiB address. */
+    /* QEMU virt hands 64-bit BARs out of the 512 GiB MMIO64 window, which
+     * is outside the kernel's 39-bit direct map entirely.  Re-house any BAR
+     * the direct map cannot reach into the 32-bit MMIO window the FDT
+     * advertises (the kernel is the firmware here): bounded to unreachable
+     * addresses only, from the shared window allocator, logged on the
+     * console, and never for BARs already in a reachable window. */
     for (uint32_t b = 0; b < 6U; b++) {
         uint64_t pa = bar_pa[b];
         if (pa == 0UL) {
@@ -775,7 +786,7 @@ uint32_t xhci_init(void) {
         pci_cfg_write32(cfg, off, (uint32_t)new_pa);
         bar_pa[b] = new_pa;
         if (((lo >> 1) & 3U) == 2U && b < 5U) {
-            pci_cfg_write32(cfg, off + 4U, 0U); /* upper word of 64-bit BAR */
+            pci_cfg_write32(cfg, off + 4U, 0U); /* 64-bit BAR upper word */
             b++;
         }
         kprintf("[usb] xhci @ 0:%02x.%d: BAR%u re-housed 0x%lx -> 0x%lx\n",
