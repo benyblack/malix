@@ -3,7 +3,8 @@
 
 /* socktest: exercises the readiness and terminal surface a Malix desktop
  * needs -- poll() (pipes, ptys), named AF_UNIX sockets (bind_path /
- * connect_path, accept, blocking send) and the tty ioctls -- plus
+ * connect_path, accept, blocking send), fcntl on those sockets
+ * (O_NONBLOCK, descriptor flags, F_DUPFD) and the tty ioctls -- plus
  * /proc/cmdline.  One [pass] line per check; exits non-zero on any
  * failure so test scripts and self-hosting runs notice.  Written in the
  * C subset of the project's own compiler (declarations at block top). */
@@ -361,6 +362,158 @@ static void test_named_sockets(void) {
     close(l3);
 }
 
+/* fcntl on a unix socket: the desktop sends its clients events and must
+ * never sleep on a client that stopped reading */
+static void test_fcntl(void) {
+    const char *path = "/tmp/sockfl";
+    int l, c, a, d, e, rc, fl, bad;
+    ssize_t n, total;
+    struct pollfd pf;
+    char buf[64];
+
+    if (fcntl(99, F_GETFL) == -EBADF && fcntl(0, 12345) == -EINVAL) {
+        ok("fcntl: a bad descriptor fails with EBADF, an unknown command with EINVAL");
+    } else {
+        fail("fcntl: bad descriptor or unknown command did not fail");
+    }
+
+    l = socket(AF_UNIX, SOCK_STREAM, 0);
+    c = -1;
+    a = -1;
+    d = -1;
+    e = -1;
+    if (l < 0 || bind_path(l, path) != 0 || listen(l, 2) != 0) {
+        fail("fcntl: listener setup failed");
+        goto out;
+    }
+    c = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (c < 0 || connect_path(c, path) != 0) {
+        fail("fcntl: client setup failed");
+        goto out;
+    }
+    a = accept(l, NULL, NULL);
+    if (a < 0) {
+        fail("fcntl: accept failed");
+        goto out;
+    }
+
+    fl = fcntl(a, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+        ok("fcntl: F_GETFL shows a socket blocking by default");
+    } else {
+        printf("[fail] fcntl: F_GETFL gave %d\n", fl);
+        failures++;
+    }
+
+    /* The client's ring is 8 KiB: fill it, then there is no room left */
+    memset(payload, 'B', sizeof(payload));
+    if (send(a, payload, sizeof(payload)) != (ssize_t)sizeof(payload)) {
+        fail("fcntl: filling the peer's ring failed");
+        goto out;
+    }
+    rc = fcntl(a, F_SETFL, fl | O_NONBLOCK);
+    n = send(a, "x", 1);
+    if (rc == 0 && n == -EAGAIN && (fcntl(a, F_GETFL) & O_NONBLOCK) != 0) {
+        ok("fcntl: F_SETFL O_NONBLOCK turns a send into a full ring into EAGAIN");
+    } else {
+        printf("[fail] fcntl: non-blocking send into a full ring: rc=%d n=%ld\n",
+               rc, (long)n);
+        failures++;
+    }
+    pf.fd = a;
+    pf.events = POLLOUT;
+    pf.revents = 0;
+    if (poll(&pf, 1, 50) == 0) {
+        ok("unix: a socket whose peer ring is full does not poll writable");
+    } else {
+        fail("unix: a full socket polled writable");
+    }
+
+    /* The client drains it: room again, writable again */
+    total = 0;
+    while (total < (ssize_t)sizeof(payload)) {
+        n = recv(c, buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        total += n;
+    }
+    pf.revents = 0;
+    if (total == (ssize_t)sizeof(payload) && poll(&pf, 1, 200) == 1 &&
+        (pf.revents & POLLOUT) && send(a, "x", 1) == 1 &&
+        recv(c, buf, sizeof(buf)) == 1 && buf[0] == 'x') {
+        ok("fcntl: a non-blocking send goes through once the peer made room");
+    } else {
+        fail("fcntl: send did not recover after the peer read");
+    }
+    if (recv(a, buf, sizeof(buf)) == -EAGAIN) {
+        ok("fcntl: a non-blocking recv on an empty socket gives EAGAIN");
+    } else {
+        fail("fcntl: non-blocking recv on an empty socket did not give EAGAIN");
+    }
+
+    rc = fcntl(a, F_SETFL, fcntl(a, F_GETFL) & ~O_NONBLOCK);
+    if (rc == 0 && (fcntl(a, F_GETFL) & O_NONBLOCK) == 0) {
+        ok("fcntl: F_SETFL clears O_NONBLOCK again");
+    } else {
+        fail("fcntl: clearing O_NONBLOCK failed");
+    }
+
+    /* F_DUPFD: the lowest free descriptor at or above the argument */
+    d = fcntl(a, F_DUPFD, 20);
+    if (d >= 20 && send(d, "y", 1) == 1 && recv(c, buf, sizeof(buf)) == 1 &&
+        buf[0] == 'y') {
+        ok("fcntl: F_DUPFD hands out the same socket under a new descriptor");
+    } else {
+        printf("[fail] fcntl: F_DUPFD gave %d\n", d);
+        failures++;
+    }
+    if (fcntl(a, F_DUPFD, -1) == -EINVAL &&
+        fcntl(a, F_DUPFD, 1000000) == -EINVAL) {
+        ok("fcntl: F_DUPFD rejects an out-of-range descriptor");
+    } else {
+        fail("fcntl: F_DUPFD took an out-of-range descriptor");
+    }
+
+    /* Descriptor flags belong to the descriptor, not the open file */
+    bad = 0;
+    if (fcntl(d, F_SETFD, FD_CLOEXEC) != 0 || fcntl(d, F_GETFD) != FD_CLOEXEC) {
+        bad = 1;
+    }
+    if (fcntl(a, F_GETFD) != 0) {
+        bad = 1; /* the other descriptor of the same open file */
+    }
+    e = fcntl(d, F_DUPFD, 20);
+    if (e < 20 || fcntl(e, F_GETFD) != 0) {
+        bad = 1; /* a duplicate starts without FD_CLOEXEC */
+    }
+    if (fcntl(d, F_SETFD, 0) == 0 && fcntl(d, F_GETFD) != 0) {
+        bad = 1;
+    }
+    if (!bad) {
+        ok("fcntl: F_SETFD and F_GETFD keep FD_CLOEXEC per descriptor");
+    } else {
+        fail("fcntl: FD_CLOEXEC did not stay with its descriptor");
+    }
+
+out:
+    if (e >= 0) {
+        close(e);
+    }
+    if (d >= 0) {
+        close(d);
+    }
+    if (a >= 0) {
+        close(a);
+    }
+    if (c >= 0) {
+        close(c);
+    }
+    if (l >= 0) {
+        close(l);
+    }
+}
+
 static void test_tty_ioctls(void) {
     int m, ptn;
     struct winsize ws, ws2;
@@ -449,6 +602,7 @@ int main(void) {
     test_poll_pty_master();
     test_named_sockets();
     test_blocking_send();
+    test_fcntl();
     test_tty_ioctls();
     test_proc_cmdline();
 

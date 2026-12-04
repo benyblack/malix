@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test for SYS_POLL, named unix sockets, tty ioctls and
+"""End-to-end test for SYS_POLL, named unix sockets, fcntl, tty ioctls and
 /proc/cmdline through the Malix ABI (the /bin/socktest program)."""
 
 import os
@@ -25,6 +25,16 @@ PASS_LINES = [
     "[pass] unix: the name is free again after close",
     "[pass] send: blocking unix send slept until the peer read",
     "[pass] send: peer received every byte both ways",
+    "[pass] fcntl: a bad descriptor fails with EBADF, an unknown command with EINVAL",
+    "[pass] fcntl: F_GETFL shows a socket blocking by default",
+    "[pass] fcntl: F_SETFL O_NONBLOCK turns a send into a full ring into EAGAIN",
+    "[pass] unix: a socket whose peer ring is full does not poll writable",
+    "[pass] fcntl: a non-blocking send goes through once the peer made room",
+    "[pass] fcntl: a non-blocking recv on an empty socket gives EAGAIN",
+    "[pass] fcntl: F_SETFL clears O_NONBLOCK again",
+    "[pass] fcntl: F_DUPFD hands out the same socket under a new descriptor",
+    "[pass] fcntl: F_DUPFD rejects an out-of-range descriptor",
+    "[pass] fcntl: F_SETFD and F_GETFD keep FD_CLOEXEC per descriptor",
     "[pass] ioctl: TIOCGPTN reports the pty number",
     "[pass] ioctl: TIOCSWINSZ then TIOCGWINSZ round-trip",
     "[pass] ioctl: TCGETS reads the terminal attributes",

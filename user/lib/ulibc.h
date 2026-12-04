@@ -29,6 +29,12 @@ int          chdir(const char *path);
 int          getcwd(char *buf, size_t size);
 int          dup2(int oldfd, int newfd);
 int          pipe(int fds[2]);
+/* Descriptor flags: cmd is one of F_DUPFD, F_GETFD, F_SETFD, F_GETFL,
+ * F_SETFL (<malix/types.h>); the commands that take an argument read it
+ * last.  F_SETFL changes O_APPEND and O_NONBLOCK: a unix socket set
+ * non-blocking fails a send with -EAGAIN when the peer's buffer is full
+ * instead of sleeping until the peer reads. */
+int          fcntl(int fd, int cmd, ...);
 
 void        *brk(void *addr);
 void        *sbrk(intptr_t inc);

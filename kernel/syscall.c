@@ -873,6 +873,66 @@ void syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
+    case SYS_FCNTL: {
+        /* fcntl(fd, cmd, arg): descriptor flags (F_GETFD/F_SETFD), file
+         * status flags (F_GETFL/F_SETFL: O_APPEND and O_NONBLOCK) and
+         * F_DUPFD, with the Linux commands and values.  The status flags
+         * live in the open file description, as dup'd descriptors share. */
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
+            ret = -EBADF;
+            break;
+        }
+        struct file *f = proc_get_file(p, fd);
+        switch ((int)a1) {
+        case F_DUPFD: {
+            int min = (int)a2;
+            if (min < 0 || min >= NOFILE) {
+                ret = -EINVAL;
+                break;
+            }
+            int newfd = -1;
+            for (int i = min; i < NOFILE; i++) {
+                if (!proc_get_file(p, i)) {
+                    newfd = i;
+                    break;
+                }
+            }
+            if (newfd < 0) {
+                ret = -EMFILE;
+                break;
+            }
+            proc_set_file(p, newfd, fs_file_dup(f));
+            p->fdtab->fd_cloexec &= ~(1ULL << newfd);
+            ret = newfd;
+            break;
+        }
+        case F_GETFD:
+            ret = (p->fdtab->fd_cloexec & (1ULL << fd)) ? FD_CLOEXEC : 0;
+            break;
+        case F_SETFD:
+            if (a2 & FD_CLOEXEC) {
+                p->fdtab->fd_cloexec |= (1ULL << fd);
+            } else {
+                p->fdtab->fd_cloexec &= ~(1ULL << fd);
+            }
+            ret = 0;
+            break;
+        case F_GETFL:
+            ret = f->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
+            break;
+        case F_SETFL:
+            f->flags = (f->flags & ~(uint32_t)(O_APPEND | O_NONBLOCK)) |
+                       (uint32_t)(a2 & (O_APPEND | O_NONBLOCK));
+            ret = 0;
+            break;
+        default:
+            ret = -EINVAL;
+            break;
+        }
+        break;
+    }
+
     case SYS_PING: {
         uint32_t rtt = 0;
         int rc = net_ping((uint32_t)a0, (uint16_t)a1, &rtt);
