@@ -2566,11 +2566,14 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         int status = 0;
         pid_t r = proc_waitpid((pid_t)a0, &status, (int)a2);
         if (r > 0 && a1 != 0) {
-            /* Convert Malix exit status to the Linux wait status encoding;
-             * stopped (0x7F00|sig) and continued (0xFFFF) already match. */
+            /* Convert the Malix wait status to the Linux one: exit code in
+             * bits 15..8, death signal in bits 6..0 (a stop is 0x7f there
+             * with the stop signal above it), continued 0xffff. */
             int wstatus;
-            if (WIFSTOPPED(status) || status == 0xFFFF) {
+            if (status == 0xFFFF) {
                 wstatus = status;
+            } else if (WIFSTOPPED(status)) {
+                wstatus = ((status & 0x7F) << 8) | 0x7F;
             } else if (status >= 128 && status < 160) {
                 wstatus = status - 128; /* killed by signal */
             } else {

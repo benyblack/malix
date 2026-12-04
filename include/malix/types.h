@@ -61,12 +61,13 @@ typedef uint32_t mode_t;
 /* waitpid options (values match Linux) */
 #define WNOHANG       1
 #define WUNTRACED     2
-#define WCONTINUED    4
+#define WCONTINUED    8
 
 /* waitpid status encoding (Malix ABI, Linux-compatible where possible):
  *   exited:            raw exit code 0..127
  *   killed by signal:  128 + sig
- *   stopped:           0x7F00 | sig  -> WIFSTOPPED (Linux wait status layout)
+ *   stopped:           0x7F00 | sig  (Malix layout; the Linux ABI layer
+ *                                   re-encodes it as sig << 8 | 0x7F)
  *   continued:         0xFFFF        -> WIFCONTINUED (Linux encoding)  */
 #define WIFEXITED(st)   (((st) & 0x7F) == 0 && ((st) & 0xFF00) == 0)
 #define WEXITSTATUS(st) ((st) & 0x7F)

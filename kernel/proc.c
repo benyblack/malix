@@ -57,6 +57,8 @@ static bool slot_live(const struct proc *q) {
            q->state != PSTATE_DEAD && q->state != PSTATE_EXITING;
 }
 
+static bool proc_wakeup_locked(void *chan);
+
 void proc_init(void) {
     spin_init(&proc_lock);
     memset(procs, 0, sizeof(procs));
@@ -670,18 +672,33 @@ static void group_signal_locked(struct proc *leader, int sig, bool *woke_out) {
 
 /* Resume every thread of a group that SIGCONT reaches */
 static void group_continue_locked(struct proc *leader, bool *woke_out) {
+    bool was_stopped = leader->group_stop_sig != 0;
     for (struct proc *t = leader; t; t = t->gnext) {
         if (t->state == PSTATE_STOPPED) {
             t->state = PSTATE_RUNNABLE;
+            was_stopped = true;
             *woke_out = true;
         }
         /* Stop signals are superseded by the continue */
         t->sig_pending &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU) |
                             (1ULL << SIGSTOP));
     }
-    leader->continued = true;
+    /* Only a group that was stopped reports a continue; the parent's
+     * waitpid(WCONTINUED) sleepers are woken like for a stop. */
+    leader->continued = was_stopped;
     leader->sig_pending_grp &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
     leader->group_stop_sig = 0; /* whole-group stop superseded */
+    if (was_stopped) {
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *q = &procs[i];
+            if (slot_live(q) && q->leader == q && q->tgid == leader->ppid) {
+                for (struct proc *t = q; t; t = t->gnext) {
+                    *woke_out |= proc_wakeup_locked(t);
+                }
+                break;
+            }
+        }
+    }
     struct sighand *sh = group_sighand_locked(leader);
     if (sh && sh->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_DFL &&
         sh->sig_handlers[SIGCONT] != (uint64_t)(uintptr_t)SIG_IGN) {
