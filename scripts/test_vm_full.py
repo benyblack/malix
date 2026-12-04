@@ -250,16 +250,15 @@ def main() -> int:
             assert "[virtio-blk] ready:" in boot1, boot1
             assert "[ext2] mounted /disk" in boot1, boot1
             assert "[net]  virtio-net ready" in boot1, boot1
-            # The launcher offers a 1024x768 scanout; the guest kernel still
-            # caps its own framebuffer at 640x480 (kernel/drivers/virtio_gpu.c).
-            # Tighten this to exactly (1024, 768) once that cap is lifted.
+            # The launcher offers a 1024x768 scanout and the guest kernel uses
+            # the host's mode (bounded by its 1280x800 DMA window).
             gpu_m = re.search(
                 r"\[gpu\]  virtio-gpu (\d+)x(\d+)x32 BGRA framebuffer ready \(/dev/fb0\)",
                 boot1,
             )
             assert gpu_m is not None, f"Missing virtio-gpu framebuffer line:\n{boot1}"
             gpu_res = (int(gpu_m.group(1)), int(gpu_m.group(2)))
-            assert gpu_res in ((1024, 768), (640, 480)), (
+            assert gpu_res == (1024, 768), (
                 f"Unexpected guest framebuffer {gpu_res[0]}x{gpu_res[1]}:\n{boot1}"
             )
             assert "[smp]  2 CPUs online" in boot1, boot1
@@ -316,8 +315,8 @@ def main() -> int:
             print(f"[pass] Boot 1: ext2 R/W, /disk/big.bin ({big_size} B indirect blocks), ELF exec (/disk/sh_copy {sh_size} B)")
 
             # 2. VirtIO-GPU PCI: /bin/gfx renders desktop + 3D raycaster to /dev/fb0
-            # at the framebuffer size the guest kernel negotiated (see the [gpu]
-            # check above: 640x480 today, 1024x768 once the kernel cap is lifted).
+            # at the framebuffer size the guest kernel negotiated (1024x768, see
+            # the [gpu] check above).
             gfx_out = sess1.run_cmd("gfx", [], timeout=15.0)
             gfx_m = re.search(
                 r"\[gfx\] rendered (\d+)x(\d+)x32 desktop \+ 3D raycaster to /dev/fb0",
