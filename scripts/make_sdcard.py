@@ -397,56 +397,71 @@ def main():
     # FAT12/16: the parent of /boot/docs is the fixed root area, so '..'
     # keeps first cluster 0 (the classic convention).
 
-    img = bytearray(total_sectors * SECTOR)
-
-    # --- MBR ---------------------------------------------------------------
-    mbr = bytearray(SECTOR)
-    struct.pack_into("<I", mbr, 440, 0x4D414C49)  # disk signature "MALI"
-    mbr[510:512] = b"\x55\xaa"
-    p1 = bytearray(16)
-    p1[0] = 0x00  # not bootable in the MBR sense (the Pi firmware reads
-                  # files from the FAT partition, it does not boot the MBR)
-    p1[4] = 0x0C  # FAT32 LBA
-    struct.pack_into("<II", p1, 8, PART1_LBA, boot_sectors)
-    mbr[0x1BE:0x1CE] = p1
-    ext2_lba = PART1_LBA + boot_sectors
-    ext2_sectors = total_sectors - ext2_lba
-    p2 = bytearray(16)
-    p2[4] = 0x83  # Linux
-    struct.pack_into("<II", p2, 8, ext2_lba, ext2_sectors)
-    mbr[0x1CE:0x1DE] = p2
-    img[0:SECTOR] = mbr
-
-    fat_img = fat.build(root_blob)
-    img[PART1_LBA * SECTOR:PART1_LBA * SECTOR + len(fat_img)] = fat_img
-
-    # --- ext2 partition ----------------------------------------------------
-    if not args.no_ext2:
-        fd, ext2_path = tempfile.mkstemp(suffix=".ext2")
-        os.close(fd)
-        try:
-            with open(ext2_path, "wb") as f:
-                f.truncate(ext2_sectors * SECTOR)
-            rootdir = tempfile.mkdtemp(prefix="ext2root")
-            os.makedirs(os.path.join(rootdir, "notes"))
-            with open(os.path.join(rootdir, "hello.txt"), "w") as f:
-                f.write("Hello from the Malix SD card ext2 partition.\n")
-            with open(os.path.join(rootdir, "notes", "readme.md"), "w") as f:
-                f.write("# /disk notes\n\nStored on partition 2 (ext2).\n")
-            subprocess.run(
-                ["mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q",
-                 "-d", rootdir, ext2_path],
-                check=True,
-            )
-            with open(ext2_path, "rb") as f:
-                data = f.read()
-            assert len(data) <= ext2_sectors * SECTOR
-            img[ext2_lba * SECTOR:ext2_lba * SECTOR + len(data)] = data
-        finally:
-            os.unlink(ext2_path)
-
+    # --- Write the image (sparse: seek to each piece, never a full buffer) -
     with open(args.out, "wb") as f:
-        f.write(img)
+        f.truncate(total_sectors * SECTOR)
+
+        # MBR
+        mbr = bytearray(SECTOR)
+        struct.pack_into("<I", mbr, 440, 0x4D414C49)  # disk signature "MALI"
+        mbr[510:512] = b"\x55\xaa"
+        p1 = bytearray(16)
+        p1[0] = 0x00  # not bootable in the MBR sense (the Pi firmware reads
+                      # files from the FAT partition, it does not boot the MBR)
+        p1[4] = 0x0C  # FAT32 LBA
+        struct.pack_into("<II", p1, 8, PART1_LBA, boot_sectors)
+        mbr[0x1BE:0x1CE] = p1
+        ext2_lba = PART1_LBA + boot_sectors
+        ext2_sectors = total_sectors - ext2_lba
+        p2 = bytearray(16)
+        p2[4] = 0x83  # Linux
+        struct.pack_into("<II", p2, 8, ext2_lba, ext2_sectors)
+        mbr[0x1CE:0x1DE] = p2
+        f.seek(0)
+        f.write(mbr)
+
+        # FAT partition
+        fat_img = fat.build(root_blob)
+        assert len(fat_img) == boot_sectors * SECTOR
+        f.seek(PART1_LBA * SECTOR)
+        f.write(fat_img)
+
+        # ext2 partition
+        if not args.no_ext2:
+            fd, ext2_path = tempfile.mkstemp(suffix=".ext2")
+            os.close(fd)
+            try:
+                with open(ext2_path, "wb") as ef:
+                    ef.truncate(ext2_sectors * SECTOR)
+                rootdir = tempfile.mkdtemp(prefix="ext2root")
+                os.makedirs(os.path.join(rootdir, "notes"))
+                with open(os.path.join(rootdir, "hello.txt"), "w") as hf:
+                    hf.write("Hello from the Malix SD card ext2 partition.\n")
+                with open(os.path.join(rootdir, "notes", "readme.md"), "w") as rf:
+                    rf.write("# /disk notes\n\nStored on partition 2 (ext2).\n")
+                subprocess.run(
+                    ["mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q",
+                     "-d", rootdir, ext2_path],
+                    check=True,
+                )
+                # Stream-copy, skipping all-zero chunks so large (SDHC-size)
+                # partitions keep the output file sparse.
+                f.seek(ext2_lba * SECTOR)
+                copied = 0
+                with open(ext2_path, "rb") as ef:
+                    while True:
+                        chunk = ef.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        if chunk.count(0) == len(chunk):
+                            copied += len(chunk)
+                            continue
+                        f.seek(ext2_lba * SECTOR + copied)
+                        f.write(chunk)
+                        copied += len(chunk)
+                assert copied <= ext2_sectors * SECTOR
+            finally:
+                os.unlink(ext2_path)
 
     print("sdcard: %s (%d MiB, p1 FAT%d %d MiB @ LBA %d, p2 ext2 %d MiB)"
           % (args.out, args.size_mib, fat_bits, args.boot_mib, PART1_LBA,
