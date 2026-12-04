@@ -344,8 +344,6 @@ static void handle_transfer(uint64_t trb_pa, uint8_t slot_id, uint8_t ep_id,
     }
 
     uint32_t got = (remaining <= s->in_mps) ? (s->in_mps - remaining) : 0;
-    kprintf("[usb] dbg: int event slot %u ep %u cc %u got %u\n",
-            slot_id, ep_id, cc, got);
     uint8_t report[XHCI_REPORT_MAX];
     bool have = got > 0 && xhc.report_fn != NULL &&
                 (cc == XHCI_CC_SUCCESS || cc == XHCI_CC_SHORT_PACKET);
