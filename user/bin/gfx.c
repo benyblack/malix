@@ -174,8 +174,8 @@ static int read_input_events(int count) {
 
 /* --blit: four coloured quadrants painted through FBIO_BLIT and shown
  * with FBIO_FLUSH_RECT per quadrant -- a whole-frame write is never used.
- * Pixel values are BGRA, so the swizzle puts the channels where the
- * screendump's RGB expects them. */
+ * The scanout is B8G8R8X8, whose little-endian words take a plain
+ * 0x00RRGGBB value (byte 0 becomes the blue channel). */
 static int blit_quadrants(void) {
     int fd = open("/dev/fb0", O_RDWR);
     if (fd < 0) {
@@ -208,9 +208,7 @@ static int blit_quadrants(void) {
     };
 
     for (uint32_t q = 0; q < 4; q++) {
-        uint32_t rgb = quad_rgb[q];
-        uint32_t px = ((rgb & 0x0000FFU) << 16) | (rgb & 0x00FF00U) |
-                      ((rgb & 0xFF0000U) >> 16);
+        uint32_t px = quad_rgb[q];
         for (uint32_t i = 0; i < (size_t)qw * qh; i++) {
             buf[i] = px;
         }
