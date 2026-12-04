@@ -128,9 +128,15 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp
+# The desktop's client library, and the bitmap font only the desktop draws with
+GUI_LIB_OBJS := \
+	$(BUILD_DIR)/obj/user/lib/gui.o \
+	$(BUILD_DIR)/obj/user/lib/font8x16.o
+
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp desktop gterm gfile gmon
+GUI_PROGS  := desktop gterm gfile gmon
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
-DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
+DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
@@ -384,6 +390,14 @@ $(BUILD_DIR)/obj/user/bin/%.o: user/bin/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(UCFLAGS) -c $< -o $@
 
+# Beyond ulibc, the desktop's clients link the client library and the desktop
+# links the font as well
+PROGRAM_LIBS = $(if $(filter $(notdir $@),$(GUI_PROGS)),$(BUILD_DIR)/obj/user/lib/gui.o )\
+               $(if $(filter $(notdir $@),desktop),$(BUILD_DIR)/obj/user/lib/font8x16.o )
+
+$(addprefix $(BUILD_DIR)/rootfs/bin/,$(GUI_PROGS)): $(BUILD_DIR)/obj/user/lib/gui.o
+$(BUILD_DIR)/rootfs/bin/desktop: $(BUILD_DIR)/obj/user/lib/font8x16.o
+
 $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/user.ld
 	@mkdir -p $(dir $@)
 	$(CC) -nostdlib -static -no-pie -T user/user.ld -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
@@ -391,6 +405,7 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 		$< \
 		$(BUILD_DIR)/obj/user/lib/syscall.o \
 		$(BUILD_DIR)/obj/user/lib/ulibc.o \
+		$(PROGRAM_LIBS) \
 		-o $@
 
 # --- Initrd ---
@@ -401,24 +416,31 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
 # --- Self-hosting payload: headers (sysroot), mcc runtime objects, sources ---
-# Guest layout:  /include/*.h  /include/malix/*.h  /lib/mcc/*.o  /src/*.c
+# Guest layout:  /include/*.h  /include/malix/*.h  /lib/mcc/*.o  /src/*.c  /src/lib/*.c
 MCC_SYSROOT := $(BUILD_DIR)/rootfs/include/stdint.h \
                $(BUILD_DIR)/rootfs/include/stddef.h \
                $(BUILD_DIR)/rootfs/include/stdbool.h \
                $(BUILD_DIR)/rootfs/include/ulibc.h \
+               $(BUILD_DIR)/rootfs/include/gui.h \
                $(BUILD_DIR)/rootfs/include/malix/types.h \
-               $(BUILD_DIR)/rootfs/include/malix/syscall.h
+               $(BUILD_DIR)/rootfs/include/malix/syscall.h \
+               $(BUILD_DIR)/rootfs/include/malix/fb.h \
+               $(BUILD_DIR)/rootfs/include/malix/input.h \
+               $(BUILD_DIR)/rootfs/include/malix/termios.h
 MCC_RUNTIME := $(BUILD_DIR)/rootfs/lib/mcc/crt0.o \
                $(BUILD_DIR)/rootfs/lib/mcc/syscall.o \
                $(BUILD_DIR)/rootfs/lib/mcc/ulibc.o
 MCC_SOURCES := $(patsubst user/bin/%.c,$(BUILD_DIR)/rootfs/src/%.c,$(wildcard user/bin/*.c)) \
-               $(BUILD_DIR)/rootfs/src/ulibc.c
+               $(BUILD_DIR)/rootfs/src/ulibc.c \
+               $(BUILD_DIR)/rootfs/src/lib/gui.c \
+               $(BUILD_DIR)/rootfs/src/lib/font8x16.c
 
 $(BUILD_DIR)/rootfs/include/%.h: sysroot/include/%.h
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(BUILD_DIR)/rootfs/include/ulibc.h: user/lib/ulibc.h
+$(BUILD_DIR)/rootfs/include/ulibc.h $(BUILD_DIR)/rootfs/include/gui.h: \
+    $(BUILD_DIR)/rootfs/include/%.h: user/lib/%.h
 	@mkdir -p $(dir $@)
 	cp $< $@
 
@@ -435,6 +457,10 @@ $(BUILD_DIR)/rootfs/src/%.c: user/bin/%.c
 	cp $< $@
 
 $(BUILD_DIR)/rootfs/src/ulibc.c: user/lib/ulibc.c
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/src/lib/%.c: user/lib/%.c
 	@mkdir -p $(dir $@)
 	cp $< $@
 

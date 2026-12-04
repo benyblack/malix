@@ -67,6 +67,12 @@ RUNS = [
     ("sh", ["<", "/tmp/s.txt"], "exact",
      "/bin/echo shell-ok > /tmp/s.txt ; /bin/echo cat /etc/hostname >> /tmp/s.txt",
      None),
+    # the desktop programs stop at their first step here: no display, no
+    # desktop to connect to
+    ("desktop", [], "exact", None, None),
+    ("gterm", [], "exact", None, None),
+    ("gfile", [], "exact", None, None),
+    ("gmon", [], "exact", None, None),
 ]
 RUN_PROGS = set(r[0] for r in RUNS)
 # every other userland program is compiled and linked, never run (the
@@ -74,6 +80,14 @@ RUN_PROGS = set(r[0] for r in RUNS)
 COMPILE_ONLY = sorted(p for p in
                       (os.path.basename(f)[:-2] for f in glob.glob("user/bin/*.c"))
                       if p not in RUN_PROGS and p != "mcc")
+# programs built from more than their own file: the desktop clients add the
+# client library, the desktop the font as well
+GUI_SOURCES = {
+    "desktop": ["/src/lib/gui.c", "/src/lib/font8x16.c"],
+    "gterm": ["/src/lib/gui.c"],
+    "gfile": ["/src/lib/gui.c"],
+    "gmon": ["/src/lib/gui.c"],
+}
 
 
 def build_disk(disk_path):
@@ -245,7 +259,8 @@ def main():
         progs = sorted(RUN_PROGS)
         t0 = time.monotonic()
         for prog in progs + COMPILE_ONLY:
-            sess.run_checked("mcc /src/%s.c -o /tmp/%s.mcc" % (prog, prog),
+            sources = GUI_SOURCES.get(prog, []) + ["/src/%s.c" % prog]
+            sess.run_checked("mcc %s -o /tmp/%s.mcc" % (" ".join(sources), prog),
                              timeout=900)
         timings["userland (%d programs)" % (len(progs) + len(COMPILE_ONLY))] = \
             time.monotonic() - t0
