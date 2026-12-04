@@ -9,6 +9,7 @@ import select
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import tty
 
@@ -122,6 +123,50 @@ def verify_image_header(img_path: str) -> None:
     assert magic == b"ARM\x64", f"bad Image magic: {magic!r}"
     assert (r2, r3, r4, r5) == (0, 0, 0, 0), "non-zero reserved header fields"
     print(f"[pass] ARM64 Image header verified (size=0x{len(data):x}, image_size=0x{img_sz:x}, flags=0x{flags:x})")
+
+
+def verify_inject_dry_run(launcher: str) -> None:
+    """--inject-dry-run parses an input script and prints the timed schedule."""
+    script = (
+        "# timed input rehearsal\n"
+        "wait 0.5\n"
+        "key uname -a\\n\n"
+        "move 512 384\n"
+        "click\n"
+        "wait 1\n"
+        "down\n"
+        "# pause between down and up\n"
+        "up\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="malix_inject_") as tmp:
+        path = os.path.join(tmp, "inject.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(script)
+        res = subprocess.run(
+            [launcher, "--inject-dry-run", path], capture_output=True, text=True
+        )
+        expected = [
+            "0.000 wait 0.500",
+            "0.500 key uname -a\\n",
+            "0.500 move 512 384",
+            "0.500 click",
+            "1.500 down",
+            "1.500 up",
+        ]
+        got = [ln for ln in res.stdout.splitlines() if ln]
+        assert res.returncode == 0, f"--inject-dry-run failed: {res.returncode}\n{res.stderr}"
+        assert got == expected, f"unexpected --inject-dry-run output:\n{res.stdout}"
+        print("[pass] --inject-dry-run schedule (6 actions, absolute times)")
+
+        bad = os.path.join(tmp, "bad.txt")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("wobble 3\n")
+        bad_res = subprocess.run(
+            [launcher, "--inject-dry-run", bad], capture_output=True, text=True
+        )
+        assert bad_res.returncode != 0, "unknown action must fail the dry run"
+        assert "unknown action 'wobble'" in bad_res.stderr, bad_res.stderr
+        print("[pass] --inject-dry-run rejects an unknown action with exit 2")
 
 
 def run_2cpu_suite(launcher: str, kernel_img: str) -> None:
@@ -261,6 +306,7 @@ def main() -> int:
         return 2
 
     verify_image_header(kernel_img)
+    verify_inject_dry_run(launcher)
     run_2cpu_suite(launcher, kernel_img)
     run_4cpu_smp_check(launcher, kernel_img)
 
