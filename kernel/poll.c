@@ -8,6 +8,8 @@
 #include "timer.h"
 #include "uart.h"
 
+#include <malix/syscall.h>
+
 /* True-blocking readiness engine.
  *
  * Pollers (poll/ppoll/pselect/epoll) snapshot the generation, scan their
@@ -68,6 +70,11 @@ uint32_t poll_file_events(struct fdtable *ft, int fd) {
             if (uart_rx_available() > 0) {
                 ev |= POLLIN | POLLRDNORM;
             }
+            ev |= POLLOUT | POLLWRNORM;
+        } else if (f->inode && f->inode->dev && f->inode->dev->poll) {
+            /* The device knows its own readiness (e.g. /dev/input); a
+             * callback runs with no locks held and must not sleep */
+            ev |= f->inode->dev->poll(f->inode->dev->priv);
             ev |= POLLOUT | POLLWRNORM;
         } else {
             ev |= POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
@@ -145,4 +152,37 @@ int poll_block(uint64_t deadline_tick, uint64_t *gen0_inout) {
     /* The caller re-scans; only EINTR is reported specially. */
     *gen0_inout = poll_gen_snapshot();
     return sig_actionable_mask(p) != 0 ? -EINTR : 0;
+}
+
+/* Shared scan+block core of poll(2)/ppoll/pselect for both ABIs (the Linux
+ * and Malix struct pollfd have the same layout: int32 fd, int16 events,
+ * int16 revents).  pfds is a KERNEL-side array.  deadline_tick is an
+ * absolute tick deadline, 0 = wait forever.  Returns the number of
+ * descriptors with a non-zero revents, 0 on timeout, -EINTR when a signal
+ * is actionable.  Like Linux, POLLERR/POLLHUP/POLLNVAL are reported even
+ * when not asked for (a hung-up pty master wakes a poll() watching POLLIN
+ * only). */
+int poll_wait(struct proc *p, struct pollfd *pfds, int nfds, uint64_t deadline_tick) {
+    struct fdtable *ft = p->fdtab;
+    uint64_t gen = poll_gen_snapshot();
+    for (;;) {
+        int ready = 0;
+        for (int i = 0; i < nfds; i++) {
+            uint32_t ev = poll_file_events(ft, pfds[i].fd);
+            pfds[i].revents = (int16_t)(ev & (pfds[i].events | POLL_ALWAYS));
+            if (pfds[i].revents != 0) {
+                ready++;
+            }
+        }
+        if (ready > 0) {
+            return ready;
+        }
+        if (deadline_tick != 0 && timer_ticks() >= deadline_tick) {
+            return 0;
+        }
+        int rc = poll_block(deadline_tick, &gen);
+        if (rc == -EINTR && sig_actionable_mask(p) != 0) {
+            return -EINTR;
+        }
+    }
 }

@@ -1,18 +1,12 @@
 #ifndef MALIX_VIRTIO_GPU_H
 #define MALIX_VIRTIO_GPU_H
 
+#include <malix/fb.h>
 #include <malix/types.h>
 
-/* ioctl numbers for /dev/fb0 */
-#define FBIO_GET_INFO 0x4600U
-#define FBIO_FLUSH    0x4601U
-
-struct fb_info {
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint32_t bpp;
-};
+/* The framebuffer ioctl numbers and the fb_info/fb_blit/fb_rect structs
+ * come from the shared <malix/fb.h> header (also in the guest sysroot for
+ * MCC-compiled programs). */
 
 int      virtio_gpu_init(void);
 bool     virtio_gpu_present(void);

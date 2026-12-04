@@ -6,6 +6,13 @@
 #define AF_INET      2
 #define SOCK_STREAM  1
 #define SOCK_DGRAM   2
+#ifndef AF_UNIX
+#define AF_UNIX      1
+#endif
+/* Kernel-internal kind of an AF_UNIX socket (its rx ring is the pipe) */
+#define SOCK_UNIX    3
+/* Longest name a unix socket can hold (sun_path minus its NUL) */
+#define UNIX_PATH_MAX 108
 
 /* Host-order IPv4 helper */
 #define IPV4_ADDR(a, b, c, d) \
@@ -41,8 +48,16 @@ uint32_t       sock_poll_events(struct socket *s);
 int            sock_netlink_bind(struct socket *s, uint32_t pid, uint32_t fallback_pid);
 uint32_t       sock_netlink_pid(const struct socket *s);
 
-/* AF_UNIX SOCK_STREAM socketpair (no path sockets): two connected ends */
+/* AF_UNIX SOCK_STREAM socketpair: two connected ends */
 int            sock_pair_create(struct socket **a_out, struct socket **b_out);
+/* AF_UNIX stream sockets under a name (a kernel-internal socket table, not
+ * the file system).  bind claims a name of at most UNIX_PATH_MAX-1
+ * characters (-EADDRINUSE while a live socket holds it), connect reaches
+ * the socket listening on it (-ECONNREFUSED when nobody does or the accept
+ * queue is full, -EISCONN when already connected).  listen/accept/send/
+ * recv/close work on named sockets unchanged; close releases the name. */
+int            sock_bind_unix(struct socket *s, const char *path);
+int            sock_connect_unix(struct socket *s, const char *path);
 /* Wake the poll engine after a socket state change (data, space, connect,
  * accept queue, hangup).  Called by the net rx path and socket syscalls. */
 void           sock_notify_poll(void);

@@ -128,6 +128,8 @@ typedef void (*sighandler_t)(int);
 #define ELOOP      40
 #define ENOTSOCK   88
 #define ENOTCONN   107
+#define EISCONN    106
+#define EADDRINUSE 98
 #define EAFNOSUPPORT 47
 #define ENETUNREACH 101
 #define ECONNREFUSED 111
