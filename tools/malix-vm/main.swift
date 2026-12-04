@@ -33,10 +33,11 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
       --mem <MiB>         Guest memory size in MiB (default: 128)
       --net               Attach a NAT virtio-net device
       --gpu               Attach a virtio-gpu device with a 640x480 scanout
-                          (works in headless mode for automated tests)
+                          (works in headless mode for automated tests), plus
+                          the USB keyboard + pointing input devices
       --gui               Open a native macOS window showing the Malix
-                          virtio-gpu framebuffer (implies --gpu; also attaches
-                          USB keyboard + pointing input devices)
+                          virtio-gpu framebuffer (implies --gpu; the window
+                          sends keyboard and pointer events to the VM)
       -h, --help          Show this help message and exit
     """
     if let data = (usage + "\n").data(using: .utf8) {
@@ -240,8 +241,10 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
         config.networkDevices = [networkDevice]
     }
 
-    // GUI mode attaches USB keyboard + pointing device for VZVirtualMachineView input.
-    if options.enableGui {
+    // USB keyboard + pointing device: VZVirtualMachineView drives them in
+    // --gui mode.  They are attached with --gpu too, so headless runs see
+    // the same USB devices the guest's USB host controller driver enumerates.
+    if options.enableGpu {
         config.keyboards = [VZUSBKeyboardConfiguration()]
         config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
     }
