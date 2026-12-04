@@ -219,8 +219,6 @@ static int sighand_copy_from(struct proc *child, struct proc *parent) {
            sizeof(child->sighand->sig_act_flags));
     memcpy(child->sighand->sig_sa_mask, parent->sighand->sig_sa_mask,
            sizeof(child->sighand->sig_sa_mask));
-    memcpy(child->sighand->sig_restorer, parent->sighand->sig_restorer,
-           sizeof(child->sighand->sig_restorer));
     spin_unlock_irqrestore(&parent->sighand->lock, daif);
     return 0;
 }
@@ -1587,13 +1585,18 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     mc->pc     = tf->elr_el1;
     mc->pstate = tf->spsr_el1 & 0xF0000000UL;
 
-    uint64_t deliver_mask = p->sig_blocked | p->sighand->sig_sa_mask[sig];
+    /* The handler runs with sa_mask and the signal itself blocked (unless
+     * SA_NODEFER); the frame keeps the interrupted mask for sigreturn */
+    uint64_t saved_mask = p->sig_blocked;
+    uint64_t deliver_mask = saved_mask | p->sighand->sig_sa_mask[sig] |
+                            (flags & SA_NODEFER ? 0 : (1ULL << (uint32_t)sig));
     sig_set_blocked(p, deliver_mask, 2);
-    frame->uc.uc_sigmask[0] = p->sig_blocked;
+    frame->uc.uc_sigmask[0] = saved_mask;
     frame->uc.uc_sigmask[1] = 0;
 
-    /* retcode: rt_sigreturn trampoline inside the frame (used when the
-     * installer did not provide SA_RESTORER) */
+    /* retcode: rt_sigreturn trampoline kept inside the frame for layout
+     * compatibility (the stack is not executable; returns go through the
+     * shared sigtramp page) */
     frame->retcode[0] = 0xD2801168UL; /* movz x8, #139 (rt_sigreturn) */
     frame->retcode[1] = 0xD4000001UL; /* svc #0 */
 
@@ -1617,11 +1620,10 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     tf->x[0]    = (uint64_t)sig;
     tf->x[1]    = new_sp + offsetof(struct linux_rt_sigframe_k, si);
     tf->x[2]    = new_sp + offsetof(struct linux_rt_sigframe_k, uc);
-    /* Return path: SA_RESTORER stub when provided; otherwise the shared
-     * RO+X sigtramp page (svc #27 = SYS_SIGRETURN).  The in-frame retcode is
-     * written for layout compatibility, but the user stack is not +X. */
-    tf->x[30]   = (flags & SA_RESTORER) ? p->sighand->sig_restorer[sig]
-                                        : USER_SIGTRAMP_VA;
+    /* Return path: the shared RO+X sigtramp page (svc #27 = SYS_SIGRETURN).
+     * The in-frame retcode is written for layout compatibility, but the
+     * user stack is not +X. */
+    tf->x[30]   = USER_SIGTRAMP_VA;
     tf->elr_el1 = handler;
 
     /* SA_RESTART: the interrupted syscall returned -EINTR; rewind the SAVED
@@ -1660,7 +1662,7 @@ static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
     tf->x[0]    = (uint64_t)sig;
     tf->x[1]    = 0;
     tf->x[2]    = 0;
-    tf->x[30]   = (flags & SA_RESTORER) ? p->sighand->sig_restorer[sig] : USER_SIGTRAMP_VA;
+    tf->x[30]   = USER_SIGTRAMP_VA;
     tf->elr_el1 = handler;
 
     /* Handler runs with the signal's own mask additionally blocked */

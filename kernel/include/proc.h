@@ -32,7 +32,9 @@
 #define SA_SIGINFO      0x00000004UL
 #define SA_ONSTACK      0x08000000UL
 #define SA_RESTART      0x10000000UL
-#define SA_RESTORER     0x04000000UL
+#define SA_NODEFER      0x40000000UL
+#define SA_RESTORER     0x04000000UL /* x86-only: accepted and ignored here
+                                        * (handlers return via the sigtramp page) */
 
 /* Linux clone(2) flag bits (aarch64) */
 #define CLONE_SIGNAL_MASK   0x000000FFUL /* CSIGNAL: exit signal in low byte */
@@ -119,7 +121,6 @@ struct sighand {
     uint64_t           sig_handlers[NSIG];
     uint64_t           sig_act_flags[NSIG];
     uint64_t           sig_sa_mask[NSIG]; /* mask added while handler runs */
-    uint64_t           sig_restorer[NSIG];
     int                refcnt;
     struct spinlock    lock;
 };

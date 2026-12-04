@@ -2316,8 +2316,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (a2 != 0) {
             struct linux_sigaction old_sa;
             old_sa.sa_handler  = p->sighand->sig_handlers[sig];
-            old_sa.sa_flags    = p->sighand->sig_act_flags[sig] | SA_RESTORER;
-            old_sa.sa_restorer = (void *)(uintptr_t)p->sighand->sig_restorer[sig];
+            old_sa.sa_flags    = p->sighand->sig_act_flags[sig];
+            old_sa.sa_restorer = NULL;
             old_sa.sa_mask     = p->sighand->sig_sa_mask[sig];
             if (copy_to_user(p, a2, &old_sa, sizeof(old_sa)) < 0) {
                 ret = -EFAULT;
@@ -2331,9 +2331,11 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 break;
             }
             p->sighand->sig_handlers[sig] = new_sa.sa_handler;
-            p->sighand->sig_act_flags[sig] = new_sa.sa_flags;
+            /* Like Linux before arm64 5.10: SA_RESTORER is ignored (and never
+             * reported back, so a program restoring a saved action cannot
+             * resurrect a stale restorer pointer). */
+            p->sighand->sig_act_flags[sig] = new_sa.sa_flags & ~(uint64_t)SA_RESTORER;
             p->sighand->sig_sa_mask[sig]   = new_sa.sa_mask;
-            p->sighand->sig_restorer[sig]  = (uint64_t)(uintptr_t)new_sa.sa_restorer;
         }
         ret = 0;
         break;

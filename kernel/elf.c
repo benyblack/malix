@@ -485,7 +485,6 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
         memcpy(nsh->sig_handlers, sh->sig_handlers, sizeof(nsh->sig_handlers));
         memcpy(nsh->sig_act_flags, sh->sig_act_flags, sizeof(nsh->sig_act_flags));
         memcpy(nsh->sig_sa_mask, sh->sig_sa_mask, sizeof(nsh->sig_sa_mask));
-        memcpy(nsh->sig_restorer, sh->sig_restorer, sizeof(nsh->sig_restorer));
         spin_unlock_irqrestore(&sh->lock, daif);
         p->sighand = nsh;
         sighand_release(sh); /* drops our ref; frees at zero */
@@ -497,7 +496,6 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
             }
             p->sighand->sig_act_flags[s] = 0;
             p->sighand->sig_sa_mask[s]   = 0;
-            p->sighand->sig_restorer[s]  = 0;
         }
         spin_unlock_irqrestore(&p->sighand->lock, daif);
     }
