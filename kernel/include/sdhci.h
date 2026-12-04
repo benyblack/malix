@@ -80,10 +80,8 @@
 #define SDHCI_PWR_V33          (0x5 << 1) /* bus voltage select: 3.3 V */
 #define SDHCI_POWER_ON         0x01
 #define SDHCI_CLOCK_INT_EN     0x0001
-#define SDHCI_CLOCK_INT_STABLE 0x0002
+#define SDHCI_CLOCK_INT_STABLE 0x0002  /* read-only */
 #define SDHCI_CLOCK_SDCLK_EN   0x0004
-#define SDHCI_CLOCK_ALL        (SDHCI_CLOCK_INT_EN | SDHCI_CLOCK_INT_STABLE | \
-                                SDHCI_CLOCK_SDCLK_EN)
 #define SDHCI_RESET_ALL        0x01
 #define SDHCI_RESET_CMD        0x02
 #define SDHCI_RESET_DATA       0x04

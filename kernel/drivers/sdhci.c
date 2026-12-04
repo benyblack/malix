@@ -23,6 +23,8 @@
  *    transfer state by itself; a failed transfer is aborted with CMD12.
  *  - SDSC cards use byte addressing plus CMD16 block length; SDHC cards
  *    (CCS set in the ACMD41 OCR) use 512-byte block addressing.
+ *  - Per the SD physical layer spec the bus runs at <= 400 kHz while the
+ *    card is identified and at <= 25 MHz (default speed) for data.
  *
  * Boot must stay resilient: an absent controller, absent card or timeout
  * never hangs; every step is bounded.
@@ -42,6 +44,14 @@
 #define POLL_MAX_ITERS   2000000u
 #define ACMD41_ATTEMPTS  100u
 #define XFER_MAX_BLOCKS  128u /* per blkdev chunk (blkcnt register is 16-bit) */
+
+/* Bus speeds: f_OD (identification) and f_PP (default speed) of the SD
+ * physical layer spec, in kHz. */
+#define SD_CLK_IDENT_KHZ 400u
+#define SD_CLK_DATA_KHZ  25000u
+/* Base clock when the capabilities register reports 0 ("not supported");
+ * BCM2711 EMMC2 is clocked at a fixed 50 MHz. */
+#define SDHCI_BASE_KHZ_FALLBACK 50000u
 
 /* --- Register access ---------------------------------------------------- */
 
@@ -210,6 +220,31 @@ static void sd_abort_transfer(struct sdhci_host *h) {
 
 /* --- Controller bring-up ------------------------------------------------ */
 
+/* Base clock in kHz from the capabilities register (bits 15:8 are MHz; 0
+ * means "not supported"). */
+static uint32_t sdhci_base_khz(const struct sdhci_host *h) {
+    uint32_t mhz = (uint32_t)((h->capareg >> 8) & 0xFFu);
+    return mhz != 0u ? mhz * 1000u : SDHCI_BASE_KHZ_FALLBACK;
+}
+
+/* Run the SD bus at or below khz_max.  SDHCI 3.00 divider: 0 = base clock,
+ * otherwise base / (2 * div); the 10 bits sit in [15:8] with the top two in
+ * [7:6].  The card clock is stopped while the divider changes. */
+static void sdhci_set_sdclk(struct sdhci_host *h, uint32_t khz_max) {
+    uint32_t base = sdhci_base_khz(h);
+    uint32_t div  = (base + 2u * khz_max - 1u) / (2u * khz_max);
+    if (div == 0u || div > 1023u) {
+        div = 1u;
+    }
+    uint16_t clk =
+        (uint16_t)(sdhci_rd16(h, SDHCI_REG_CLKCON) & ~SDHCI_CLOCK_SDCLK_EN);
+    clk = (uint16_t)((clk & ~0xFFC0u) | (uint16_t)((div & 0xFFu) << 8) |
+                     (uint16_t)((div >> 8) << 6));
+    sdhci_wr16(h, SDHCI_REG_CLKCON, clk);
+    sdhci_wr16(h, SDHCI_REG_CLKCON, clk | SDHCI_CLOCK_SDCLK_EN);
+    sdhci_delay_ms(1);
+}
+
 /* Reset, power, clock and interrupt-status enables.  Returns 0 when the
  * controller registers read back plausibly. */
 static int sdhci_controller_reset(struct sdhci_host *h) {
@@ -235,7 +270,8 @@ static int sdhci_controller_reset(struct sdhci_host *h) {
             break;
         }
     }
-    sdhci_wr16(h, SDHCI_REG_CLKCON, SDHCI_CLOCK_ALL);
+    /* Identification speed until the card is in transfer state. */
+    sdhci_set_sdclk(h, SD_CLK_IDENT_KHZ);
     /* Bus voltage 3.3 V + power on (capareg supports V33/V18 windows). */
     sdhci_wr8(h, SDHCI_REG_PWRCON, SDHCI_PWR_V33 | SDHCI_POWER_ON);
     /* Completion status enables; SDHCI_EISEN_CMDTIMEOUT flags timeouts, and
@@ -375,6 +411,9 @@ static int sd_card_identify(struct sdhci_host *h) {
             return rc;
         }
     }
+
+    /* The card is in transfer state: default speed is allowed from here. */
+    sdhci_set_sdclk(h, SD_CLK_DATA_KHZ);
     h->present = true;
     return 0;
 }
