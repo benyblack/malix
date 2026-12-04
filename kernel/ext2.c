@@ -1616,7 +1616,8 @@ static const struct vfs_ops ext2_ops = {
  * type 0x83 partition wins over a magic-detected one), then whole disks
  * (the legacy raw-ext2 layout of every pre-existing test disk). */
 static struct blkdev *ext2_pick_device(void) {
-    uint8_t sb_buf[BLKDEV_SECTOR_SIZE * 2];
+    /* Boot-time only; static to keep the 1 KiB superblock off the stack. */
+    static uint8_t sb_buf[BLKDEV_SECTOR_SIZE * 2];
 
     for (int pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0; i < blkdev_count(); i++) {
