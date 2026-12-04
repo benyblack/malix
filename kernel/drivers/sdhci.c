@@ -7,8 +7,15 @@
  * Protocol notes (matched against QEMU v10 hw/sd/sd.c and hw/sd/sdhci.c):
  *  - The model never sets Command-Inhibit on issue, so command completion
  *    is polled through the Normal Interrupt Status Command-Complete bit.
+ *  - Error bits latch in the Error Interrupt Status register (0x32): a
+ *    write of 1 there clears them.  Writing the Normal Interrupt Status
+ *    register does not, and its Error Interrupt bit (bit 15) stays raised
+ *    while any error bit is set, so a missed clear poisons every later
+ *    command.
  *  - The controllers have pending-insert-quirk; a card present at reset
- *    already shows in PRNSTS, so presence is polled there.
+ *    already shows in PRNSTS.  Card detection is advisory only: the Pi 4
+ *    slot has no card-detect switch, so identification is attempted even
+ *    when the bit is clear (an empty controller fails with a timeout).
  *  - capareg 0x52134b4 advertises no SDMA/ADMA: all data moves through the
  *    Buffer Data Port as sequential 32-bit accesses.
  *  - Multi-block transfers are bracketed with CMD23 (SET_BLOCK_COUNT,
@@ -27,6 +34,7 @@
 #include "kstring.h"
 #include "sdhci.h"
 #include "spinlock.h"
+#include "timer.h"
 
 #define SDHCI_ETIMEDOUT 110
 
@@ -78,6 +86,21 @@ static int sdhci_wait_idle(const struct sdhci_host *h) {
     return -SDHCI_ETIMEDOUT;
 }
 
+/* Busy-wait ms milliseconds on the monotonic counter (bring-up only). */
+static void sdhci_delay_ms(uint32_t ms) {
+    uint64_t deadline = timer_mono_ns() + (uint64_t)ms * 1000000ull;
+    while (timer_mono_ns() < deadline) {
+        /* wait */
+    }
+}
+
+/* Drop every latched status bit so a stale one cannot be mistaken for the
+ * completion of the next command. */
+static void sdhci_clear_status(const struct sdhci_host *h) {
+    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFFu);
+    sdhci_wr16(h, SDHCI_REG_ERRINTSTS, 0xFFFFu);
+}
+
 /* Wait until a normal-interrupt-status bit (or an error) latches, then
  * write 1 to clear it.  *err_out receives the error status when -EIO. */
 static int sdhci_wait_nis(const struct sdhci_host *h, uint16_t bit,
@@ -85,10 +108,14 @@ static int sdhci_wait_nis(const struct sdhci_host *h, uint16_t bit,
     for (uint32_t i = 0; i < POLL_MAX_ITERS; i++) {
         uint32_t sts = sdhci_rd(h, SDHCI_REG_NORINTSTS);
         if (sts & SDHCI_NIS_ERR) {
-            if (err_out) {
-                *err_out = (uint16_t)(sts >> 16);
+            uint16_t errs = (uint16_t)(sts >> 16);
+            if (errs == 0u) {
+                errs = 0xFFFFu; /* raised without a cause: clear everything */
             }
-            sdhci_wr16(h, SDHCI_REG_NORINTSTS, SDHCI_NIS_ERR);
+            if (err_out) {
+                *err_out = errs;
+            }
+            sdhci_wr16(h, SDHCI_REG_ERRINTSTS, errs);
             return -EIO;
         }
         if (sts & bit) {
@@ -99,11 +126,8 @@ static int sdhci_wait_nis(const struct sdhci_host *h, uint16_t bit,
     return -SDHCI_ETIMEDOUT;
 }
 
-bool sdhci_card_present(const struct sdhci_host *h) {
-    uint32_t prnsts = sdhci_rd(h, SDHCI_REG_PRNSTS);
-    /* QEMU models Card-Inserted at PRNSTS bit 16 (0x10000); the SDHCI
-     * specification has it at bit 12.  Accept either. */
-    return (prnsts & (SDHCI_CARD_PRESENT | SDHCI_CARD_INSERTED)) != 0;
+bool sdhci_card_inserted(const struct sdhci_host *h) {
+    return (sdhci_rd(h, SDHCI_REG_PRNSTS) & SDHCI_CARD_INSERTED) != 0u;
 }
 
 /* --- Command layer ------------------------------------------------------ */
@@ -124,7 +148,7 @@ static int sd_cmd(struct sdhci_host *h, uint8_t idx, uint32_t arg,
     if (sdhci_wait_idle(h) < 0) {
         return -SDHCI_ETIMEDOUT;
     }
-    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF); /* clear stale status */
+    sdhci_clear_status(h);
     sdhci_wr(h, SDHCI_REG_ARGUMENT, arg);
     uint32_t cmdreg = ((uint32_t)idx << SDHCI_CMD_IDX_SHIFT) | rsp |
                       (data ? SDHCI_CMD_DATA_PRESENT : 0u);
@@ -146,7 +170,7 @@ static int sd_cmd_r2(struct sdhci_host *h, uint8_t idx, uint32_t arg,
     if (sdhci_wait_idle(h) < 0) {
         return -SDHCI_ETIMEDOUT;
     }
-    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF);
+    sdhci_clear_status(h);
     sdhci_wr(h, SDHCI_REG_ARGUMENT, arg);
     uint32_t cmdreg = ((uint32_t)idx << SDHCI_CMD_IDX_SHIFT) | RSP_136;
     sdhci_wr(h, SDHCI_REG_TRNMOD, cmdreg << 16);
@@ -219,7 +243,10 @@ static int sdhci_controller_reset(struct sdhci_host *h) {
     sdhci_wr(h, SDHCI_REG_NORINTSTSEN,
              SDHCI_NISEN_CMDCMP | SDHCI_NISEN_TRSCMP | SDHCI_NISEN_RBUFRDY |
                  SDHCI_NISEN_INSERT | ((uint32_t)SDHCI_EISEN_CMDTIMEOUT << 16));
-    sdhci_wr16(h, SDHCI_REG_NORINTSTS, 0xFFFF);
+    sdhci_clear_status(h);
+    /* SD physical layer: the card needs 1 ms after power-up and at least 74
+     * clock cycles before the first command. */
+    sdhci_delay_ms(2);
     return 0;
 }
 
@@ -278,8 +305,7 @@ static int sd_card_identify(struct sdhci_host *h) {
     for (uint32_t attempt = 0; attempt < ACMD41_ATTEMPTS; attempt++) {
         rc = sd_cmd(h, 55, 0, RSP_48, false, 0, NULL);
         if (rc < 0) {
-            kprintf("[sdhci] %s: CMD55 failed (%d)\n", h->name, rc);
-            return rc;
+            return rc; /* no card: the caller reports the outcome */
         }
         uint32_t acmd41_arg = 0x00FF8000u; /* voltage window 3.2-3.4 V + */
         if (card_v2) {
@@ -486,15 +512,25 @@ int sdhci_probe_controller(struct sdhci_host *h, uint64_t base_pa,
     if (rc < 0) {
         return rc;
     }
-    if (!sdhci_card_present(h)) {
-        kprintf("[sdhci] %s at 0x%llx (irq %u): no card present\n", name,
-                (unsigned long long)base_pa, irq);
-        return -ENODEV;
-    }
+    bool card_inserted = sdhci_card_inserted(h);
 
     rc = sd_card_identify(h);
     if (rc < 0) {
-        kprintf("[sdhci] %s: card identification failed (%d)\n", name, rc);
+        if (!card_inserted) {
+            kprintf("[sdhci] %s at 0x%llx (irq %u): no card present\n", name,
+                    (unsigned long long)base_pa, irq);
+        } else {
+            kprintf("[sdhci] %s: card identification failed (%d)\n", h->name,
+                    rc);
+        }
+        /* Nothing latched may survive a failed sequence: Error Interrupt
+         * Status bit 15 masks every later completion. */
+        uint16_t errs = sdhci_rd16(h, SDHCI_REG_ERRINTSTS);
+        if (errs != 0u) {
+            kprintf("[sdhci] %s: error status left latched (0x%04x)\n",
+                    h->name, errs);
+            sdhci_wr16(h, SDHCI_REG_ERRINTSTS, 0xFFFFu);
+        }
         return rc;
     }
 
@@ -538,12 +574,4 @@ void sdhci_early_probe(void) {
 #else
     /* Not a BCM2711 board: nothing to probe. */
 #endif
-}
-
-uint64_t sdhci_capacity_sectors(const struct sdhci_host *h) {
-    return h ? h->capacity_sectors : 0;
-}
-
-bool sdhci_card_is_sdhc(const struct sdhci_host *h) {
-    return h ? h->sdhc : false;
 }

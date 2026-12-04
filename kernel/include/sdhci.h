@@ -2,19 +2,18 @@
 #define MALIX_SDHCI_H
 
 /*
- * SDHCI (Standard Host Controller) front-end for the BCM2711 SD/MMC
- * controllers: the Arasan "EMMC" SDHCI at 0xFE300000 (VC 0x7E300000) and
- * EMMC2 at 0xFE340000, both TYPE_SYSBUS_SDHCI in QEMU's raspi4b machine.
+ * SDHCI (Standard Host Controller) front-end and SD card protocol core for
+ * the BCM2711 SD/MMC controllers: the Arasan "EMMC" SDHCI at 0xFE300000 (VC
+ * 0x7E300000) and EMMC2 at 0xFE340000, both TYPE_SYSBUS_SDHCI in QEMU's
+ * raspi4b machine.
  *
  * The driver is PIO-only (the QEMU controllers advertise no SDMA/ADMA in
  * capareg 0x52134b4) with polling loops and bounded timeouts; GIC interrupts
- * are not required.  Card protocol commands run through the generic SD core
- * (kernel/sd.c).
+ * are not required.  The card identification and data commands live in the
+ * same file (kernel/drivers/sdhci.c), above the host layer.
  *
- * Register offsets and bit layouts follow the QEMU v10 hw/sd/sdhci.c model
- * (which itself follows the SD Host Controller Standard Specification):
- * note QEMU's SDHC_CARD_PRESENT (0x10000) deviates from the spec's
- * Card-Inserted bit 12, so both are accepted when probing for a card.
+ * Register offsets and bit layouts follow the SD Host Controller Standard
+ * Specification (which QEMU's hw/sd/sdhci.c model implements).
  */
 
 #include <malix/types.h>
@@ -37,6 +36,8 @@
 #define SDHCI_REG_TIMEOUTCON   0x2E
 #define SDHCI_REG_SWRST        0x2F
 #define SDHCI_REG_NORINTSTS    0x30 /* [15:0] normal, [31:16] error status */
+#define SDHCI_REG_ERRINTSTS    0x32 /* error interrupt status, write 1 to clear
+                                       (0x3E is Host Control 2, not this) */
 #define SDHCI_REG_NORINTSTSEN  0x34 /* status enable (err enable in [31:16]) */
 #define SDHCI_REG_NORINTSIGEN  0x38 /* signal enable (interrupt mask) */
 #define SDHCI_REG_CAPAB        0x40 /* 64-bit */
@@ -67,9 +68,10 @@
 #define SDHCI_DOING_READ       0x00000200u
 #define SDHCI_SPACE_AVAILABLE  0x00000400u
 #define SDHCI_DATA_AVAILABLE   0x00000800u
-/* Card Inserted: SDHCI spec bit 12; QEMU models it at bit 16 (0x10000). */
-#define SDHCI_CARD_INSERTED    0x00001000u
-#define SDHCI_CARD_PRESENT     0x00010000u /* QEMU layout */
+/* Card Inserted (PRNSTS bit 16).  Advisory only: the Pi 4 card slot has no
+ * card-detect switch (its DTB says broken-cd), so a clear bit does not mean
+ * the slot is empty. */
+#define SDHCI_CARD_INSERTED    0x00010000u
 #define SDHCI_WRITE_PROTECT    0x00080000u
 
 /* --- Host control / power / clock --- */
@@ -126,15 +128,8 @@ int sdhci_probe_controller(struct sdhci_host *h, uint64_t base_pa,
  * card on whichever has one.  Never hangs; safe with no card attached. */
 void sdhci_early_probe(void);
 
-/* Block I/O on an identified card (512-byte sectors, translated to byte
- * addresses for SDSC cards internally). */
-int sdhci_blk_read(struct sdhci_host *h, uint64_t sector, uint32_t count,
-                   void *buf);
-int sdhci_blk_write(struct sdhci_host *h, uint64_t sector, uint32_t count,
-                    const void *buf);
-
-uint64_t sdhci_capacity_sectors(const struct sdhci_host *h);
-bool     sdhci_card_is_sdhc(const struct sdhci_host *h);
-bool     sdhci_card_present(const struct sdhci_host *h);
+/* True when the controller's Card Inserted bit is set (see the caveat on
+ * SDHCI_CARD_INSERTED). */
+bool sdhci_card_inserted(const struct sdhci_host *h);
 
 #endif /* MALIX_SDHCI_H */
