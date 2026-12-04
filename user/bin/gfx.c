@@ -1,20 +1,6 @@
 #include "ulibc.h"
-
-#define FBIO_GET_INFO 0x4600U
-#define FBIO_FLUSH    0x4601U
-
-struct fb_info {
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint32_t bpp;
-};
-
-struct input_event {
-    uint16_t type;
-    uint16_t code;
-    uint32_t value;
-} __attribute__((packed));
+#include <malix/fb.h>
+#include <malix/input.h>
 
 /* 8x8 map for the fixed-point Wolfenstein/DOOM-style 3D raycaster */
 static const uint8_t world_map[8][8] = {
@@ -165,26 +151,115 @@ static void render_raycast(uint32_t *fb, uint32_t w, uint32_t h,
     }
 }
 
-static int read_one_input(void) {
+/* --input [n]: read n events (default 1), one line per event */
+static int read_input_events(int count) {
     int fd = open("/dev/input", O_RDONLY);
     if (fd < 0) {
         dprintf(STDERR_FILENO, "gfx: cannot open /dev/input\n");
         return 1;
     }
-    struct input_event ev;
-    ssize_t n = read(fd, &ev, sizeof(ev));
+    for (int i = 0; i < count; i++) {
+        struct input_event ev;
+        ssize_t n = read(fd, &ev, sizeof(ev));
+        if (n != (ssize_t)sizeof(ev)) {
+            dprintf(STDERR_FILENO, "gfx: input read failed (%ld)\n", n);
+            close(fd);
+            return 1;
+        }
+        printf("[input] type=%u code=%u value=%u\n", ev.type, ev.code, ev.value);
+    }
     close(fd);
-    if (n != (ssize_t)sizeof(ev)) {
-        dprintf(STDERR_FILENO, "gfx: input read failed (%ld)\n", n);
+    return 0;
+}
+
+/* --blit: four coloured quadrants painted through FBIO_BLIT and shown
+ * with FBIO_FLUSH_RECT per quadrant -- a whole-frame write is never used.
+ * Pixel values are BGRA, so the swizzle puts the channels where the
+ * screendump's RGB expects them. */
+static int blit_quadrants(void) {
+    int fd = open("/dev/fb0", O_RDWR);
+    if (fd < 0) {
+        dprintf(STDERR_FILENO, "gfx: /dev/fb0 not available\n");
         return 1;
     }
-    printf("[input] type=%u code=%u value=%u\n", ev.type, ev.code, ev.value);
+    struct fb_info info;
+    if (ioctl(fd, FBIO_GET_INFO, (uint64_t)(uintptr_t)&info) < 0) {
+        dprintf(STDERR_FILENO, "gfx: FBIO_GET_INFO failed\n");
+        close(fd);
+        return 1;
+    }
+
+    uint32_t qw = info.width / 2;
+    uint32_t qh = info.height / 2;
+    size_t bufsz = (size_t)qw * (size_t)qh * 4UL;
+    uint32_t *buf = (uint32_t *)mmap(NULL, bufsz, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS);
+    if (buf == MAP_FAILED) {
+        dprintf(STDERR_FILENO, "gfx: mmap failed\n");
+        close(fd);
+        return 1;
+    }
+
+    static const uint32_t quad_rgb[4] = {
+        0x00DC2626, /* red    (top left)     */
+        0x0022C55E, /* green  (top right)    */
+        0x003B82F6, /* blue   (bottom left)  */
+        0x00F5F5F5, /* white  (bottom right) */
+    };
+
+    for (uint32_t q = 0; q < 4; q++) {
+        uint32_t rgb = quad_rgb[q];
+        uint32_t px = ((rgb & 0x0000FFU) << 16) | (rgb & 0x00FF00U) |
+                      ((rgb & 0xFF0000U) >> 16);
+        for (uint32_t i = 0; i < (size_t)qw * qh; i++) {
+            buf[i] = px;
+        }
+        struct fb_blit bl;
+        bl.data   = buf;
+        bl.stride = qw * 4U;
+        bl.x      = (int32_t)((q & 1U) * qw);
+        bl.y      = (int32_t)((q >> 1) * qh);
+        bl.w      = (int32_t)qw;
+        bl.h      = (int32_t)qh;
+        if (ioctl(fd, FBIO_BLIT, (uint64_t)(uintptr_t)&bl) < 0) {
+            dprintf(STDERR_FILENO, "gfx: FBIO_BLIT failed\n");
+            munmap(buf, bufsz);
+            close(fd);
+            return 1;
+        }
+        struct fb_rect rc;
+        rc.x = bl.x;
+        rc.y = bl.y;
+        rc.w = bl.w;
+        rc.h = bl.h;
+        if (ioctl(fd, FBIO_FLUSH_RECT, (uint64_t)(uintptr_t)&rc) < 0) {
+            dprintf(STDERR_FILENO, "gfx: FBIO_FLUSH_RECT failed\n");
+            munmap(buf, bufsz);
+            close(fd);
+            return 1;
+        }
+    }
+
+    munmap(buf, bufsz);
+    close(fd);
+    printf("[gfx] blitted 2x2 quadrants over %ux%u via FBIO_BLIT\n",
+           info.width, info.height);
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--input") == 0) {
-        return read_one_input();
+        int count = 1;
+        if (argc > 2) {
+            count = atoi(argv[2]);
+            if (count < 1) {
+                count = 1;
+            }
+        }
+        return read_input_events(count);
+    }
+    if (argc > 1 && strcmp(argv[1], "--blit") == 0) {
+        return blit_quadrants();
     }
 
     int fd = open("/dev/fb0", O_RDWR);
