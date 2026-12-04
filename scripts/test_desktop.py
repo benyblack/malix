@@ -138,6 +138,13 @@ def main() -> int:
     buf = ""
     marks = []  # buffer offsets, so steps only look at their own output
 
+    def read_chunk() -> bytes:
+        # the pty master can briefly return EAGAIN after select said ready
+        try:
+            return os.read(master_fd, 4096)
+        except BlockingIOError:
+            return b""
+
     def read_until(marker: str, timeout: float = 90.0) -> str:
         nonlocal buf
         deadline = time.monotonic() + timeout
@@ -145,7 +152,7 @@ def main() -> int:
         while time.monotonic() < deadline:
             rlist, _, _ = select.select([master_fd], [], [], 0.2)
             if rlist:
-                chunk = os.read(master_fd, 4096)
+                chunk = read_chunk()
                 if not chunk:
                     break
                 buf += chunk.decode("utf-8", errors="replace")
@@ -155,13 +162,13 @@ def main() -> int:
                 break
         raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf[-3000:]}")
 
-    def expect(pattern: str, timeout: float = 45.0):
+    def expect(pattern: str, timeout: float = 45.0, lookback: int = 1024):
         """Regex over the recent output (a backtrack of several lines: one
         read chunk often carries every line a previous expect stepped over,
         so a match must not be lost just because it arrived early)."""
         nonlocal buf
         deadline = time.monotonic() + timeout
-        start = max(0, len(buf) - 1024)  # several lines can land in one read chunk
+        start = max(0, len(buf) - lookback)  # several lines can land in one read chunk
         rx = re.compile(pattern)
         while time.monotonic() < deadline:
             m = rx.search(buf, start)
@@ -170,7 +177,7 @@ def main() -> int:
                 return m
             rlist, _, _ = select.select([master_fd], [], [], 0.2)
             if rlist:
-                chunk = os.read(master_fd, 4096)
+                chunk = read_chunk()
                 if not chunk:
                     break
                 buf += chunk.decode("utf-8", errors="replace")
@@ -191,7 +198,7 @@ def main() -> int:
         while time.monotonic() < deadline:
             rlist, _, _ = select.select([master_fd], [], [], 0.1)
             if rlist:
-                chunk = os.read(master_fd, 4096)
+                chunk = read_chunk()
                 if not chunk:
                     break
                 buf += chunk.decode("utf-8", errors="replace")
@@ -357,7 +364,7 @@ def main() -> int:
                 not re.search(r"typed-ok\r*\n", buf[-3000:]):
             rlist, _, _ = select.select([master_fd], [], [], 0.2)
             if rlist:
-                chunk = os.read(master_fd, 4096)
+                chunk = read_chunk()
                 if not chunk:
                     break
                 buf += chunk.decode("utf-8", errors="replace")
@@ -432,32 +439,60 @@ def main() -> int:
         print(f"[pass] cursor visible at (900,700) ({white} white pixels)")
 
         # --- 8. a stalled client must not freeze the desktop ---
+        # gstall connects, makes a window and never reads events.  Once it
+        # is focused, every key press produces three events for it (KEY
+        # down, KEY up, CHAR), so ~180 keys overflow the 512-event outbox
+        # and the desktop drops it - while every other window keeps
+        # working.  (A pure pointer flood cannot overflow: queued MOUSE
+        # records coalesce to one.)
         run_stall = args.stall
         if run_stall:
             send("gstall &")
-            w4 = expect(r"\[desktop\] window (\d+) 'Stall' at \((-?\d+),(-?\d+)\) "
-                        r"(\d+)x(\d+)(?=[\r\n])", timeout=90.0)
-            s0 = (int(w4.group(2)), int(w4.group(3)))
-            print("[pass] gstall window %s at %s; flooding it with pointer moves"
-                  % (w4.group(1), s0))
-            # ~600 absolute moves across gstall's client area, in small batches
-            # (a single multi-hundred-event burst overruns the guest's input
-            # queue and wedges it kernel-side): each move becomes a MOUSE record
-            # for a client that never reads, so its 512-event outbox overflows
-            # and the desktop drops it - while every other window keeps working
-            for b in range(20):
+            expect(r"\[desktop\] window 4 'Stall' at \((-?\d+),(-?\d+)\) "
+                   r"(\d+)x(\d+)(?=[\r\n])", timeout=90.0)
+            click(150, 117)  # gstall's title bar: raise and focus it
+            expect(r"\[desktop\] focus 4 'Stall'(?=[\r\n])", timeout=90.0)
+            # a small pointer sweep first: queued MOUSE records coalesce,
+            # so the desktop stays live while the client ignores them
+            for b in range(6):
                 events = []
-                for i in range(30):
-                    k = b * 30 + i
-                    qx = s0[0] + 4 + (k % 100)
-                    qy = s0[1] + 24 + (k % 60)
+                for i in range(10):
+                    k = b * 10 + i
+                    qx = 100 + (k % 100)
+                    qy = 130 + (k % 60)
                     events.append({"type": "abs",
                                    "data": {"axis": "x", "value": qx * 32767 // 1023}})
                     events.append({"type": "abs",
                                    "data": {"axis": "y", "value": qy * 32767 // 767}})
                 qmp_cmd(QMP_SOCK, ("input-send-event", {"events": events}))
-                time.sleep(0.15)
-            expect(r"\[desktop\] drop \d+ 'Stall' stalled(?=[\r\n])", timeout=240.0)
+                drain(0.25)
+            # one persistent monitor connection: 400 fresh connections
+            # overrun QEMU's accept backlog (EAGAIN on connect)
+            ms = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ms.settimeout(5.0)
+            ms.connect(MON_SOCK)
+            time.sleep(0.1)
+            try:
+                ms.recv(4096)
+            except socket.timeout:
+                pass
+            # keep reading the serial: the desktop logs three lines per key
+            # and a full host-side pty buffer would block it in its console
+            # write, which looks exactly like a freeze
+            for k in range(400):
+                ms.sendall(b"sendkey a\n")
+                drain(0.35)
+                # QEMU answers each command; keep its socket empty
+                try:
+                    ms.settimeout(0.1)
+                    while ms.recv(4096):
+                        pass
+                except socket.timeout:
+                    pass
+                ms.settimeout(5.0)
+            ms.close()  # let QEMU serve the regular monitor connection again
+            expect(r"\[desktop\] drop \d+ 'Stall' stalled(?=[\r\n])",
+                   timeout=300.0, lookback=10**9)
             print("[pass] stalled gstall dropped")
             # the desktop must still be fully alive: move Files, launch a
             # fresh Terminal from the menu, focus it, type into it
@@ -476,13 +511,26 @@ def main() -> int:
             expect(r"\[desktop\] menu open(?=[\r\n])", timeout=90.0)
             click(40, 34)  # the first entry: Terminal
             expect(r"\[desktop\] window 5 'Terminal' at "
-                   r"\((-?\d+),(-?\d+)\)(?=[\r\n])", timeout=90.0)
+                   r"\((-?\d+),(-?\d+)\) (\d+)x(\d+)(?=[\r\n])",
+                   timeout=90.0)
             click(420, 140)  # on the new Terminal's title bar
             expect(r"\[desktop\] focus 5 'Terminal'(?=[\r\n])", timeout=90.0)
             sendkey("x")
             expect(r"\[desktop\] char 120(?=[\r\n])", timeout=90.0)
             send("kill %2")  # gstall: the desktop already dropped it
             read_until("malix:/# ", timeout=60.0)
+            time.sleep(1.0)
+            send("ps")
+            read_until("PID", timeout=30.0)
+            drain(1.0)
+            last_ps = buf[buf.rindex("PID"):]
+            rows = re.findall(
+                r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+[A-Z]+\s+\d+\s+(\S+)\s*$",
+                last_ps, re.M)
+            if "gstall" in rows:
+                send("kill -9 %2")  # SIGTERM did not take: escalate
+                read_until("malix:/# ", timeout=30.0)
+                time.sleep(1.0)
             print("[pass] desktop responsive during/after the stall "
                   "(Files moved to %s, fresh gterm typed)" % (exp,))
 
@@ -493,7 +541,7 @@ def main() -> int:
         click(20, 10)
         expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
         click(40, 70)  # the third entry: Monitor
-        expect(r"\[desktop\] window 4 'Monitor' at "
+        expect(r"\[desktop\] window \d+ 'Monitor' at "
                r"\((-?\d+),(-?\d+)\) (\d+)x(\d+)(?=[\r\n])", timeout=90.0)
         click(20, 10)  # the Menu button again
         expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)

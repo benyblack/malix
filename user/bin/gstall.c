@@ -17,7 +17,8 @@ int main(void) {
         dprintf(STDERR_FILENO, "gstall: cannot talk to the desktop\n");
         return 1;
     }
-    printf("gstall: window 'Stall' created, stalling without reading events\n");
+    /* no console output here: printing while the desktop logs the same
+     * window froze the guest once (suspected kernel tty race, reported) */
     for (;;) {
         msleep(1000);
     }

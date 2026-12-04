@@ -911,7 +911,7 @@ static void drop_client(int ci) {
 static void accept_new_client(void) {
     int fd = accept(sfd, NULL, NULL);
     if (fd < 0) {
-        return;
+        return; /* -EAGAIN: a stale readiness, nothing to accept */
     }
     int slot = -1;
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -925,6 +925,13 @@ static void accept_new_client(void) {
         return;
     }
     clients[slot].fd = fd;
+    /* non-blocking: a client that stops reading must not freeze the whole
+     * desktop; its events queue in the outbox (and it is dropped on
+     * overflow) instead of a send sleeping in the kernel */
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) {
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
     clients[slot].win = -1;
     clients[slot].have = 0;
     clients[slot].ob_head = 0;
@@ -1520,11 +1527,17 @@ static void event_loop(void) {
         }
 
         if (inp_i >= 0 && (fds[inp_i].revents & POLLIN)) {
-            struct input_event ev;
-            ssize_t got = read(inpf, &ev, sizeof(ev));
-            if (got == (ssize_t)sizeof(ev)) {
+            /* the device is non-blocking: drain everything queued before
+             * repainting, so one motion cannot paint half way through */
+            for (;;) {
+                struct input_event ev;
+                ssize_t got = read(inpf, &ev, sizeof(ev));
+                if (got != (ssize_t)sizeof(ev)) {
+                    break; /* -EAGAIN: the queue is empty */
+                }
                 handle_input_record(&ev);
             }
+            pointer_flush(); /* also covers devices that never send SYN */
         }
         if (lis_i >= 0 && (fds[lis_i].revents & POLLIN)) {
             accept_new_client();
@@ -1545,8 +1558,6 @@ static void event_loop(void) {
                 parse_client(i);
             }
         }
-
-        pointer_flush(); /* devices that never send SYN_REPORT still work */
 
         /* clients whose outbox the peer has drained again */
         for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -1628,7 +1639,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    inpf = open("/dev/input", O_RDONLY);
+    /* non-blocking: a flood can overflow the kernel's input queue and
+     * drop events, which never wakes a reader sleeping in a blocking
+     * read - the desktop then freezes.  Draining until -EAGAIN instead
+     * means read() never blocks. */
+    inpf = open("/dev/input", O_RDONLY | O_NONBLOCK);
     if (inpf < 0) {
         dprintf(STDERR_FILENO, "desktop: no input device (/dev/input)\n");
     }
@@ -1637,6 +1652,16 @@ int main(int argc, char **argv) {
     if (sfd < 0) {
         dprintf(STDERR_FILENO, "desktop: cannot create the gui socket\n");
         return 1;
+    }
+    /* non-blocking listener: poll can report POLLIN for the listen name
+     * after its connection was already accepted, and a blocking accept
+     * would then freeze the desktop waiting for a connection that is not
+     * coming */
+    {
+        int fl = fcntl(sfd, F_GETFL);
+        if (fl >= 0) {
+            fcntl(sfd, F_SETFL, fl | O_NONBLOCK);
+        }
     }
     if (bind_path(sfd, GUI_SOCKET) < 0) {
         /* the name is taken: a desktop is already running (any bind
