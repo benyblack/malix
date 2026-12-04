@@ -119,7 +119,7 @@ assert body == b"outbound-http-ok\\n", body
 print("outbound-ok", r.status)
 """
 
-INBOUND_PY = """import subprocess, time, urllib.request, sys
+INBOUND_PY = """import os, subprocess, time, urllib.request, sys
 proc = subprocess.Popen(["/disk/usr/bin/python3.13", "-B", "-m", "http.server", "8000",
                          "--directory", "/disk/www"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -139,7 +139,12 @@ try:
     for i in range(3):
         r = urllib.request.urlopen("http://127.0.0.1:8000/index.html", timeout=10)
         assert r.read() == b"<h1>malix-python-inbound</h1>\\n"
-    print("inbound-ok 3-requests")
+    print("inbound-ok 3-requests", flush=True)
+    # Keep serving until the harness has fetched through QEMU's host
+    # forwarding and touched the stop file from the shell
+    while not os.path.exists("/tmp/inbound_stop"):
+        time.sleep(0.5)
+    print("inbound-stopped", flush=True)
 finally:
     proc.terminate()
 """
@@ -244,7 +249,10 @@ class QemuSession:
             "-cpu", "cortex-a53",
             "-m", f"{mem_mb}M",
             "-smp", str(ncpus),
-            "-nic", f"user,model=virtio-net-device,hostfwd=tcp:127.0.0.1:18000-:8000",
+            # -nic's shorthand creates no virtio-mmio peer on virt: the
+            # device has to be spelled out (as scripts/test_net.py does)
+            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:18000-:8000",
+            "-device", "virtio-net-device,netdev=net0",
             "-nographic",
             "-monitor", "none",
             "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
@@ -422,6 +430,7 @@ def main() -> int:
               f"on /disk (image {IMAGE_MB} MiB)...", flush=True)
         boot = vm.read_until("malix:/# ", timeout=120.0)
         assert "[ext2]" in boot, boot
+        assert "[net]  virtio-net ready" in boot, boot
         print("[pass] boot with python3 staged on ext2")
 
         PY = "/disk/usr/bin/python3.13"
@@ -469,12 +478,16 @@ def main() -> int:
 
         # 5b. inbound: python -m http.server (ThreadingHTTPServer + threads),
         #     fetched from the guest AND from the host via QEMU hostfwd
-        vm.send(f"{PY} /disk/py_tests/t_inbound.py")
+        vm.send(f"{PY} -B /disk/py_tests/t_inbound.py &")
         out = vm.read_until("inbound-ok 3-requests", timeout=600.0)
         assert "[KERNEL PANIC]" not in out
-        vm.read_until("malix:/# ", timeout=120.0)
         host_body = fetch_host_forwarded("/index.html")
         assert host_body == b"<h1>malix-python-inbound</h1>\n", host_body
+        vm.send("touch /tmp/inbound_stop")
+        vm.read_until("inbound-stopped", timeout=120.0)
+        # The shell printed its prompt right after the touch; a finished
+        # background job gets no second one
+        vm.read_quiet(quiet_s=2.0, max_s=10.0)
         print("[pass] 5b. inbound http.server (guest fetch + host via hostfwd)")
 
         # 6. subprocess (posix_spawn/vfork clone path)
