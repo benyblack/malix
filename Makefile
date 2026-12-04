@@ -116,7 +116,7 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
@@ -338,7 +338,45 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 # libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
 LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
-$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname
+# --- Self-hosting payload: headers (sysroot), mcc runtime objects, sources ---
+# Guest layout:  /include/*.h  /include/malix/*.h  /lib/mcc/*.o  /src/*.c
+MCC_SYSROOT := $(BUILD_DIR)/rootfs/include/stdint.h \
+               $(BUILD_DIR)/rootfs/include/stddef.h \
+               $(BUILD_DIR)/rootfs/include/stdbool.h \
+               $(BUILD_DIR)/rootfs/include/ulibc.h \
+               $(BUILD_DIR)/rootfs/include/malix/types.h \
+               $(BUILD_DIR)/rootfs/include/malix/syscall.h
+MCC_RUNTIME := $(BUILD_DIR)/rootfs/lib/mcc/crt0.o \
+               $(BUILD_DIR)/rootfs/lib/mcc/syscall.o \
+               $(BUILD_DIR)/rootfs/lib/mcc/ulibc.o
+MCC_SOURCES := $(patsubst user/bin/%.c,$(BUILD_DIR)/rootfs/src/%.c,$(wildcard user/bin/*.c)) \
+               $(BUILD_DIR)/rootfs/src/ulibc.c
+
+$(BUILD_DIR)/rootfs/include/%.h: sysroot/include/%.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/include/ulibc.h: user/lib/ulibc.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/include/malix/%.h: include/malix/%.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/lib/mcc/%.o: $(BUILD_DIR)/obj/user/lib/%.o
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/src/%.c: user/bin/%.c
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/src/ulibc.c: user/lib/ulibc.c
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $(MCC_RUNTIME) $(MCC_SOURCES)
 	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
 	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
 	cp rootfs/etc/hostname $(BUILD_DIR)/rootfs/etc/hostname
