@@ -13,8 +13,6 @@
  * observable behaviour; the log lines on stderr are a contract with the
  * test, keep their formats. */
 
-extern const uint8_t font8x16[95][16];
-
 #define PANEL_H   22
 #define TITLE_H   20
 #define CLOSE_BOX 12
@@ -191,6 +189,10 @@ static void outline_px(uint32_t *buf, int bw, int bh, int x, int y, int w, int h
 static void text_px(uint32_t *buf, int bw, int bh, int x, int y,
                     const char *s, int n, uint32_t px_color,
                     const struct rect *clip) {
+    /* declared here, not at file scope: mcc turns a file-scope `extern`
+     * array into a definition and the multi-source link then fails with
+     * "duplicate symbol" (block-scope externs are fine) */
+    extern const uint8_t font8x16[95][16];
     for (int i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c < 0x20u || c > 0x7Eu) {
