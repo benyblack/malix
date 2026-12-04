@@ -721,7 +721,12 @@ uint32_t xhci_init(void) {
     uint32_t pci_dev = 0;
     uint8_t fn = 0;
     for (uint32_t d = 0; d < PCI_MAX_DEVICES && cfg == 0; d++) {
+        kprintf("[usb] dbg: scan dev %u\n", d);
         for (uint8_t f = 0; f < 8; f++) {
+            kprintf("[usb] dbg: scan dev %u fn %u\n", d, f);
+            if (d == 8) {
+                continue; /* dbg: skip dev 8 */
+            }
             uintptr_t c = ecam + PCI_ECAM_DEV_OFFSET(d) + ((uintptr_t)f << 12);
             if (pci_cfg_read16(c, PCI_REG_VENDOR_DEVICE) == 0xFFFFU) {
                 continue;

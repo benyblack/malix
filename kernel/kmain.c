@@ -145,7 +145,9 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     virtio_input_init();
     /* USB input (xHCI + HID) after the VirtIO input producer: PCI is probed
      * by then; boards without PCIe make this a no-op */
+    kprintf("[usb] dbg: before xhci_init\n");
     xhci_init();
+    kprintf("[usb] dbg: after xhci_init\n");
     usbhid_init();
 
     smp_init(num_cpus);
