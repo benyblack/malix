@@ -430,9 +430,21 @@ int memcmp(const void *a, const void *b, size_t n) {
 
 /* --- Memory & string helpers --- */
 
+/* Word-at-a-time when both ends are 8-byte aligned (the common case for
+ * struct copies and allocator blocks); byte loop for the rest. */
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if ((((uintptr_t)d | (uintptr_t)s) & 7) == 0) {
+        uint64_t *dw = (uint64_t *)d;
+        const uint64_t *sw = (const uint64_t *)s;
+        while (n >= 8) {
+            *dw++ = *sw++;
+            n -= 8;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
     while (n--) {
         *d++ = *s++;
     }
@@ -443,10 +455,17 @@ void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (d < s) {
-        while (n--) {
-            *d++ = *s++;
-        }
+        memcpy(d, s, n);
     } else if (d > s) {
+        if ((((uintptr_t)d | (uintptr_t)s) & 7) == 0) {
+            uint64_t *dw = (uint64_t *)(d + n) - 1;
+            const uint64_t *sw = (const uint64_t *)(s + n) - 1;
+            while (n >= 8) {
+                *dw-- = *sw--;
+                n -= 8;
+            }
+            /* the bytes still to move are the first n of the original range */
+        }
         d += n;
         s += n;
         while (n--) {
@@ -458,6 +477,18 @@ void *memmove(void *dst, const void *src, size_t n) {
 
 void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
+    uint64_t word = (uint64_t)(uint8_t)c;
+    word |= word << 8;
+    word |= word << 16;
+    word |= word << 32;
+    if (((uintptr_t)d & 7) == 0) {
+        uint64_t *dw = (uint64_t *)d;
+        while (n >= 8) {
+            *dw++ = word;
+            n -= 8;
+        }
+        d = (uint8_t *)dw;
+    }
     while (n--) {
         *d++ = (uint8_t)c;
     }
@@ -490,6 +521,16 @@ int strncmp(const char *a, const char *b, size_t n) {
         return 0;
     }
     return (int)(uint8_t)*a - (int)(uint8_t)*b;
+}
+
+char *strcat(char *dst, const char *src) {
+    char *ret = dst;
+    while (*dst) {
+        dst++;
+    }
+    while ((*dst++ = *src++) != '\0') {
+    }
+    return ret;
 }
 
 char *strcpy(char *dst, const char *src) {

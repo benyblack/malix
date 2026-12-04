@@ -21,6 +21,7 @@ KERNEL_ELF   := $(BUILD_DIR)/malix.elf
 KERNEL_IMG   := $(BUILD_DIR)/malix.img
 INITRD_TAR   := $(BUILD_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
+MCC_HOST     := $(BUILD_DIR)/mcc-host
 SDCARD_IMG   := build/sdcard.img
 
 QEMU         := qemu-system-aarch64
@@ -126,14 +127,15 @@ USER_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/syscall.o \
 	$(BUILD_DIR)/obj/user/lib/ulibc.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-all \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
+        mcc-host test-mcc-native test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -209,6 +211,15 @@ test-dyn: build
 
 test-python: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-python
+
+test-bootstrap: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-bootstrap
+
+mcc-host: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make mcc-host
+
+test-mcc-native: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc-native
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -303,6 +314,32 @@ test-python: $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF) --smp4
 
+# Self-hosting: boot the system and rebuild the compiler on it
+test-bootstrap: $(KERNEL_ELF) $(MCC_HOST)
+	python3 scripts/test_bootstrap.py $(KERNEL_ELF) $(MCC_HOST)
+
+# mcc-host: the same compiler as a native Linux binary, a cross-compiler for
+# the Malix target (tools/mcc-host is the freestanding runtime it runs on)
+mcc-host: $(MCC_HOST)
+
+$(BUILD_DIR)/obj/host/rt_linux.o: tools/mcc-host/rt_linux.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -mgeneral-regs-only \
+		-fno-stack-protector -c $< -o $@
+
+$(BUILD_DIR)/obj/host/crt0_linux.o: tools/mcc-host/crt0_linux.S
+	@mkdir -p $(dir $@)
+	$(CC) -c $< -o $@
+
+$(MCC_HOST): $(BUILD_DIR)/obj/user/bin/mcc.o $(BUILD_DIR)/obj/host/rt_linux.o $(BUILD_DIR)/obj/host/crt0_linux.o
+	@mkdir -p $(dir $@)
+	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-z,noexecstack -o $@ $^
+	@ls -lh $@
+
+# Every tests/mcc/*.c built by mcc-host and by gcc, run natively: same output
+test-mcc-native: $(MCC_HOST)
+	python3 scripts/test_mcc_native.py --mcc $(MCC_HOST)
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -319,7 +356,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -362,7 +399,45 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 # libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
 LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
-$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname
+# --- Self-hosting payload: headers (sysroot), mcc runtime objects, sources ---
+# Guest layout:  /include/*.h  /include/malix/*.h  /lib/mcc/*.o  /src/*.c
+MCC_SYSROOT := $(BUILD_DIR)/rootfs/include/stdint.h \
+               $(BUILD_DIR)/rootfs/include/stddef.h \
+               $(BUILD_DIR)/rootfs/include/stdbool.h \
+               $(BUILD_DIR)/rootfs/include/ulibc.h \
+               $(BUILD_DIR)/rootfs/include/malix/types.h \
+               $(BUILD_DIR)/rootfs/include/malix/syscall.h
+MCC_RUNTIME := $(BUILD_DIR)/rootfs/lib/mcc/crt0.o \
+               $(BUILD_DIR)/rootfs/lib/mcc/syscall.o \
+               $(BUILD_DIR)/rootfs/lib/mcc/ulibc.o
+MCC_SOURCES := $(patsubst user/bin/%.c,$(BUILD_DIR)/rootfs/src/%.c,$(wildcard user/bin/*.c)) \
+               $(BUILD_DIR)/rootfs/src/ulibc.c
+
+$(BUILD_DIR)/rootfs/include/%.h: sysroot/include/%.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/include/ulibc.h: user/lib/ulibc.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/include/malix/%.h: include/malix/%.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/lib/mcc/%.o: $(BUILD_DIR)/obj/user/lib/%.o
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/src/%.c: user/bin/%.c
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/rootfs/src/ulibc.c: user/lib/ulibc.c
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $(MCC_RUNTIME) $(MCC_SOURCES)
 	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
 	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
 	cp rootfs/etc/hostname $(BUILD_DIR)/rootfs/etc/hostname
