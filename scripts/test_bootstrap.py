@@ -87,6 +87,7 @@ GUI_SOURCES = {
     "gterm": ["/src/lib/gui.c"],
     "gfile": ["/src/lib/gui.c"],
     "gmon": ["/src/lib/gui.c"],
+    "gstall": ["/src/lib/gui.c"],
 }
 
 
