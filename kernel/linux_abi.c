@@ -127,6 +127,7 @@
 #define LNR_GETRANDOM       278
 #define LNR_STATX           291
 #define LNR_RSEQ            293
+#define LNR_SENDMMSG       269
 #define LNR_FACCESSAT2      439
 #define LNR_BIND            200
 #define LNR_LISTEN          201
@@ -1194,6 +1195,9 @@ static int64_t do_getsockopt(struct proc *p, int fd, int level, int opt,
     }
     if (opt == 3 /* SO_TYPE */) {
         val = sock_get_type(f->sock) == SOCK_DGRAM ? 2 : 1;
+        if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
+            val = 3; /* SOCK_RAW */
+        }
     } else if (opt == 4 /* SO_ERROR */) {
         val = 0;
     }
@@ -1429,6 +1433,22 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         struct file *f = proc_get_file(p, fd);
+        /* FIONBIO applies to any kind of file on Linux, sockets above all:
+         * Python's setblocking()/settimeout() use it instead of fcntl */
+        if (req == LINUX_FIONBIO) {
+            int on = 0;
+            if (copy_from_user(p, &on, a2, sizeof(on)) < 0) {
+                ret = -EFAULT;
+            } else {
+                if (on) {
+                    f->flags |= O_NONBLOCK;
+                } else {
+                    f->flags &= ~(uint32_t)O_NONBLOCK;
+                }
+                ret = 0;
+            }
+            break;
+        }
         if (f->type == FT_TTY) {
             if (req == LINUX_TIOCGPGRP) {
                 pid_t pg = tty_tcgetpgrp(p, fd);
@@ -1489,18 +1509,6 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = -LINUX_ENOTTY;
         } else if (req == LINUX_TIOCNOTTY || req == LINUX_TIOCEXCL || req == LINUX_TIOCNXCL) {
             ret = 0;
-        } else if (req == LINUX_FIONBIO) {
-            int on = 0;
-            if (copy_from_user(p, &on, a2, sizeof(on)) < 0) {
-                ret = -EFAULT;
-            } else {
-                if (on) {
-                    f->flags |= O_NONBLOCK;
-                } else {
-                    f->flags &= ~(uint32_t)O_NONBLOCK;
-                }
-                ret = 0;
-            }
         } else if (req == LINUX_FIONREAD) {
             int avail = 0;
             if (f->type == FT_DEV) {
@@ -2624,10 +2632,11 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_SOCKET: {
         int domain = (int)a0;
-        if (domain == 2 /* AF_INET */) {
-            ret = sock_create_and_install(p, domain, (int)a1, (int)a2,
-                                          (uint32_t)a2 >> 16);
-            /* SOCK_CLOEXEC/SOCK_NONBLOCK travel in type's high bits */
+        if (domain == 2 /* AF_INET */ || domain == 16 /* AF_NETLINK */) {
+            /* SOCK_CLOEXEC (0x80000) / SOCK_NONBLOCK (0x800) travel in the
+             * type argument's high bits (Linux); the kind is the low nibble */
+            ret = sock_create_and_install(p, domain, (int)(a1 & 0xFU), (int)a2,
+                                          (uint32_t)(a1 & (0x800U | 0x80000U)));
         } else if (domain == 1 /* AF_UNIX */ || domain == 10 /* AF_INET6: no */) {
             if (domain == 10) {
                 ret = -EAFNOSUPPORT;
@@ -2834,6 +2843,16 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_BIND: {
         struct file *f = sock_file_of(p, (int)a0);
         if (!f) { ret = -ENOTSOCK; break; }
+        if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
+            /* sockaddr_nl { family, pad, pid, groups }: 12 bytes */
+            uint8_t nl[12];
+            if (a2 < sizeof(nl)) { ret = -EINVAL; break; }
+            if (copy_from_user(p, nl, a1, sizeof(nl)) < 0) { ret = -EFAULT; break; }
+            uint32_t pid = (uint32_t)nl[4] | ((uint32_t)nl[5] << 8) |
+                           ((uint32_t)nl[6] << 16) | ((uint32_t)nl[7] << 24);
+            ret = sock_netlink_bind(f->sock, pid, (uint32_t)p->pid);
+            break;
+        }
         /* sockaddr_in { family, port(be16), ip(be32) } */
         uint8_t sa[8];
         if (copy_from_user(p, sa, a1, sizeof(sa)) < 0) { ret = -EFAULT; break; }
@@ -2860,9 +2879,42 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case LNR_SENDTO:
-    case LNR_SENDMSG: {
+    case LNR_SENDMSG:
+    case LNR_SENDMMSG: {
         int fd = (int)a0;
         if (!sock_file_of(p, fd)) { ret = -ENOTSOCK; break; }
+        if (num == LNR_SENDMMSG) {
+            /* sendmmsg(fd, struct mmsghdr[], vlen, flags): several sendmsg()
+             * calls; returns how many went out.  (glibc's resolver uses it
+             * even for a single query.)  struct mmsghdr = msghdr + len. */
+            uint32_t vlen = (uint32_t)a2;
+            if (vlen == 0 || vlen > 64) { ret = -EINVAL; break; }
+            uint32_t sent = 0;
+            while (sent < vlen) {
+                struct linux_msghdr mh;
+                uint64_t hdr_va = a1 + (uint64_t)sent * (sizeof(mh) + 8U);
+                if (copy_from_user(p, &mh, hdr_va, sizeof(mh)) < 0) {
+                    ret = sent > 0 ? (int64_t)sent : -EFAULT;
+                    break;
+                }
+                if (mh.msg_controllen != 0) {
+                    ret = sent > 0 ? (int64_t)sent : -EOPNOTSUPP;
+                    break;
+                }
+                int64_t n = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
+                if (n < 0) {
+                    ret = sent > 0 ? (int64_t)sent : n;
+                    break;
+                }
+                uint32_t len32 = (uint32_t)n;
+                copy_to_user(p, hdr_va + sizeof(mh), &len32, sizeof(len32));
+                sent++;
+            }
+            if (sent == vlen) {
+                ret = (int64_t)sent;
+            }
+            break;
+        }
         if (num == LNR_SENDMSG) {
             struct linux_msghdr mh;
             if (copy_from_user(p, &mh, a1, sizeof(mh)) < 0) { ret = -EFAULT; break; }
@@ -2906,6 +2958,20 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_GETSOCKNAME: {
         struct file *f = sock_file_of(p, (int)a0);
         if (!f) { ret = -ENOTSOCK; break; }
+        if (sock_get_type(f->sock) == 4 /* SOCK_NETLINK */) {
+            uint8_t nl[12];
+            memset(nl, 0, sizeof(nl));
+            nl[0] = 16; /* AF_NETLINK */
+            uint32_t pid = sock_netlink_pid(f->sock);
+            nl[4] = (uint8_t)pid; nl[5] = (uint8_t)(pid >> 8);
+            nl[6] = (uint8_t)(pid >> 16); nl[7] = (uint8_t)(pid >> 24);
+            ret = copy_to_user(p, a1, nl, sizeof(nl)) < 0 ? -EFAULT : 0;
+            if (ret == 0 && a2) {
+                uint32_t sl = sizeof(nl);
+                copy_to_user(p, a2, &sl, sizeof(sl));
+            }
+            break;
+        }
         struct linux_sockaddr sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_family = 2;
@@ -2927,16 +2993,24 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     }
 
     case LNR_CONNECT: {
-        int fd = (int)a0;
-        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) || proc_get_file(p, fd)->type != FT_SOCK) {
-            ret = -EBADF;
-            break;
-        }
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
         if (!net_has_link()) {
             ret = -ENETUNREACH; /* fail fast: bash probes sockets at startup */
             break;
         }
-        ret = sock_connect(proc_get_file(p, fd)->sock, (uint32_t)a1, (uint16_t)a2);
+        /* connect(fd, const struct sockaddr *, socklen_t): the Malix-ABI
+         * syscall takes (ip, port) instead, which is what this case used to
+         * forward -- the pointer as an address, the length as a port */
+        if (a2 < 8) { ret = -EINVAL; break; }
+        uint8_t sa[8]; /* sockaddr_in { family, port(be16), ip(be32) } */
+        if (copy_from_user(p, sa, a1, sizeof(sa)) < 0) { ret = -EFAULT; break; }
+        uint16_t family = (uint16_t)(sa[0] | ((uint16_t)sa[1] << 8));
+        if (family != 2) { ret = -EAFNOSUPPORT; break; }
+        uint16_t port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
+        uint32_t ip = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) |
+                      ((uint32_t)sa[6] << 8) | sa[7];
+        ret = sock_connect(f->sock, ip, port);
         break;
     }
 
