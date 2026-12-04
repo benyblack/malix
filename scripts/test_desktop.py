@@ -221,6 +221,18 @@ def main() -> int:
 
         return pixel
 
+    def wait_frame(check, timeout=8.0):
+        """The desktop uploads a frame rectangle by rectangle, so a screendump
+        taken right after its log line can show half of it.  Wait until
+        check(pixel) holds and return that frame; the caller still asserts,
+        so a picture that never arrives fails with its own message."""
+        deadline = time.monotonic() + timeout
+        pixel = dump()
+        while not check(pixel) and time.monotonic() < deadline:
+            time.sleep(0.25)
+            pixel = dump()
+        return pixel
+
     def to_abs(x: int, y: int) -> tuple[int, int]:
         # the absolute pointer is normalised to 0..32767 on both axes;
         # the desktop scales back with px = v*(size-1)/32767
@@ -295,7 +307,14 @@ def main() -> int:
         t2 = tuple(int(w2.group(i)) for i in (2, 3, 4, 5))
         print(f"[pass] two windows: Terminal at {t1}, Monitor at {t2}")
 
-        pixel = dump()
+        def startup_frame(p):
+            return (p(500, 10) == panel_c and p(900, 700) == wall_c and
+                    p(t1[0] + 100, t1[1] + 10) == focus_c and
+                    p(t2[0] + 30, t2[1] + 10) == unfocus_c and
+                    p(300, 10) == unfocus_c)
+
+        # the windows' log lines come before the frame is on screen
+        pixel = wait_frame(startup_frame)
         assert pixel(500, 10) == panel_c, \
             f"panel pixel {pixel(500, 10)} != {panel_c}"
         assert pixel(900, 700) == wall_c, \
