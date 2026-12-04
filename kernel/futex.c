@@ -1,6 +1,7 @@
 #include "futex.h"
 #include "arch.h"
 #include "kstring.h"
+#include "kprintf.h"
 #include "mmu.h"
 #include "proc.h"
 #include "smp.h"
@@ -16,11 +17,17 @@
 #define EFAULT 14
 #endif
 
-/* Real futex(2): waiters are keyed by the PHYSICAL address of the uaddr word
- * (shared mappers agree), queued in a spinlock-protected hash table.  The
- * value is re-checked under the futex lock after enqueueing and immediately
- * before sleeping, so a concurrent FUTEX_WAKE (which takes the same lock
- * after changing userspace memory) can never be lost.
+/* Real futex(2): waiters are queued in a spinlock-protected hash table
+ * under a key chosen like Linux's get_futex_key():
+ *   - FUTEX_PRIVATE_FLAG (pthread locks, condvars, the GIL): (mm, uaddr).
+ *     Immune to the page moving under a copy-on-write break, and no page
+ *     walk is needed; the word itself is translated when it is read.
+ *   - shared futexes: the PHYSICAL address of the uaddr word (shared
+ *     mappers agree), resolved against a writable (COW-broken) mapping
+ *     like FOLL_WRITE.
+ * The value is checked under the futex lock before enqueueing, so a
+ * concurrent FUTEX_WAKE (which takes the same lock after changing
+ * userspace memory) can never be lost.
  *
  * Wake protocol (no lost wakeups on SMP):
  *   waker:  lock futex_lk -> unlink matching waiters, mark on_list=false,
@@ -57,32 +64,79 @@ static uint32_t futex_hash_of(uint64_t key) {
     return (uint32_t)(h >> 32) & FUTEX_HASH_MASK;
 }
 
-/* Translate uaddr through p's page tables and return the physical address of
- * the 4-byte word, or 0 on failure.  ALWAYS resolved against a writable
- * (COW-broken) mapping, like Linux FOLL_WRITE: a FUTEX_WAIT on a not-yet-
- * written private page must key on the private copy the first write will
- * produce, otherwise the post-COW FUTEX_WAKE resolves a different page. */
-static uint64_t futex_key_for(struct proc *p, uint64_t uaddr, bool write) {
-    (void)write;
-    if ((uaddr & 3UL) != 0) {
-        return 0;
-    }
+/* Private keys carry this tag so they cannot alias a physical key */
+#define FUTEX_KEY_MM (1ULL << 63)
+
+/* Shared futex key: the physical address of the 4-byte word, or 0 on
+ * failure.  A lazily-read (zero page) or not-yet-written private file page is
+ * broken first, like Linux FOLL_WRITE: the key must be the private copy the
+ * first write will produce, otherwise a later FUTEX_WAKE resolves a
+ * different page. */
+static uint64_t futex_pa_key(struct proc *p, uint64_t uaddr) {
     if (vm_ensure_mapped(p, uaddr, true) < 0) {
         return 0;
     }
     uint64_t pa = mmu_lookup_pa_write(p->mm->pagetable, uaddr);
     if (!pa) {
+        if (vm_handle_fault(p, uaddr, true, false) < 0) {
+            return 0;
+        }
+        pa = mmu_lookup_pa_write(p->mm->pagetable, uaddr);
+        if (!pa) {
+            return 0;
+        }
+    }
+    return (pa & PAGE_MASK) | (uaddr & (PAGE_SIZE - 1UL));
+}
+
+static uint64_t futex_key_for(struct proc *p, uint64_t uaddr, bool shared) {
+    if ((uaddr & 3UL) != 0 || !p || !p->mm) {
         return 0;
     }
-    return (pa & ~PAGE_MASK) | (uaddr & (PAGE_SIZE - 1UL));
+    if (shared) {
+        return futex_pa_key(p, uaddr);
+    }
+    uint64_t h = (uint64_t)(uintptr_t)p->mm ^ (uaddr * 0x9E3779B97F4A7C15UL);
+    h ^= h >> 29;
+    h *= 0xBF58476D1CE4E5B9UL;
+    h ^= h >> 32;
+    return FUTEX_KEY_MM | (h & ~FUTEX_KEY_MM) | 1UL;
 }
 
-static uint32_t futex_read_key(uint64_t key) {
-    return *(volatile uint32_t *)PHYS_TO_VIRT(key & ~PAGE_MASK);
+/* Kernel VA of the futex word.  A private key is translated through p's page
+ * tables at use time (the page may have been copy-on-write broken since the
+ * key was taken); returns 0 when the word is not reachable. */
+static volatile uint32_t *futex_word(struct proc *p, uint64_t key, uint64_t uaddr,
+                                     bool write) {
+    if (!(key & FUTEX_KEY_MM)) {
+        return (volatile uint32_t *)PHYS_TO_VIRT(key);
+    }
+    uint64_t pa = write ? mmu_lookup_pa_write(p->mm->pagetable, uaddr)
+                        : mmu_lookup_pa(p->mm->pagetable, uaddr);
+    if (!pa) {
+        if (vm_handle_fault(p, uaddr, write, false) < 0) {
+            return NULL;
+        }
+        pa = write ? mmu_lookup_pa_write(p->mm->pagetable, uaddr)
+                   : mmu_lookup_pa(p->mm->pagetable, uaddr);
+        if (!pa) {
+            return NULL;
+        }
+    }
+    return (volatile uint32_t *)PHYS_TO_VIRT(pa);
 }
 
-static void futex_write_key(uint64_t key, uint32_t val) {
-    *(volatile uint32_t *)PHYS_TO_VIRT(key & ~PAGE_MASK) = val;
+static uint32_t futex_read_key(struct proc *p, uint64_t key, uint64_t uaddr) {
+    volatile uint32_t *w = futex_word(p, key, uaddr, false);
+    return w ? *w : 0;
+}
+
+static void futex_write_key(struct proc *p, uint64_t key, uint64_t uaddr,
+                            uint32_t val) {
+    volatile uint32_t *w = futex_word(p, key, uaddr, true);
+    if (w) {
+        *w = val;
+    }
 }
 
 /* Remove p from its hash chain (futex_lk held) */
@@ -153,6 +207,8 @@ int64_t futex_wake_addr(struct proc *p, uint64_t uaddr, int nr, uint32_t bits) {
     if (!p || !p->mm) {
         return -EINVAL;
     }
+    /* clear_child_tid is woken like Linux mm_release(): with a shared key,
+     * since pthread_join() waits on pd->tid with a shared futex op */
     uint64_t key = futex_key_for(p, uaddr, true);
     if (!key) {
         return -EFAULT;
@@ -198,7 +254,7 @@ static uint64_t futex_deadline_ticks(struct proc *p, uint64_t ts_va,
  * absolute one; 0 means wait forever. */
 static int64_t futex_do_wait(struct proc *p, uint64_t uaddr, uint32_t val,
                              uint64_t ts_va, bool is_abs, bool realtime,
-                             uint32_t bits) {
+                             uint32_t bits, bool shared) {
     uint64_t deadline_ticks = 0;
     if (ts_va != 0) {
         int err = 0;
@@ -207,13 +263,13 @@ static int64_t futex_do_wait(struct proc *p, uint64_t uaddr, uint32_t val,
             return err;
         }
     }
-    uint64_t key = futex_key_for(p, uaddr, true);
+    uint64_t key = futex_key_for(p, uaddr, shared);
     if (!key) {
         return -EFAULT;
     }
     uint64_t start = timer_ticks();
     uint64_t daif = spin_lock_irqsave(&futex_lk);
-    if (futex_read_key(key) != val) {
+    if (futex_read_key(p, key, uaddr) != val) {
         spin_unlock_irqrestore(&futex_lk, daif);
         return -EAGAIN;
     }
@@ -294,8 +350,8 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
                       uint32_t val3) {
     uint32_t op = op_full & 0x7FU;
     bool realtime = (op_full & FUTEX_CLOCK_REALTIME) != 0;
-    /* FUTEX_PRIVATE_FLAG only affects key sharing scope; our physical keying
-     * behaves correctly for both private and shared futexes */
+    /* FUTEX_PRIVATE_FLAG selects the (mm, uaddr) key scope */
+    bool shared = (op_full & FUTEX_PRIVATE_FLAG) == 0;
 
     if ((uaddr & 3UL) != 0) {
         return -EINVAL;
@@ -303,20 +359,21 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
     switch (op) {
     case FUTEX_WAIT:
         return futex_do_wait(p, uaddr, val, ts_or_val2, false, realtime,
-                             FUTEX_BITSET_MATCH_ANY);
+                             FUTEX_BITSET_MATCH_ANY, shared);
 
     case FUTEX_WAIT_BITSET:
         if (val3 == 0) {
             return -EINVAL;
         }
-        return futex_do_wait(p, uaddr, val, ts_or_val2, true, realtime, val3);
+        return futex_do_wait(p, uaddr, val, ts_or_val2, true, realtime, val3,
+                             shared);
 
     case FUTEX_WAKE:
     case FUTEX_WAKE_BITSET: {
         if ((uaddr & 3UL) != 0) {
             return -EINVAL;
         }
-        uint64_t key = futex_key_for(p, uaddr, true);
+        uint64_t key = futex_key_for(p, uaddr, shared);
         if (!key) {
             return -EFAULT;
         }
@@ -332,14 +389,14 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         if (nr_wake < 0 || nr_requeue < 0 || (uaddr2 & 3UL) != 0) {
             return -EINVAL;
         }
-        uint64_t key1 = futex_key_for(p, uaddr, true);
-        uint64_t key2 = futex_key_for(p, uaddr2, true);
+        uint64_t key1 = futex_key_for(p, uaddr, shared);
+        uint64_t key2 = futex_key_for(p, uaddr2, shared);
         if (!key1 || !key2) {
             return -EFAULT;
         }
         if (op == FUTEX_CMP_REQUEUE) {
             uint64_t daif = spin_lock_irqsave(&futex_lk);
-            uint32_t cur = futex_read_key(key1);
+            uint32_t cur = futex_read_key(p, key1, uaddr);
             spin_unlock_irqrestore(&futex_lk, daif);
             if (cur != val3) {
                 return -EAGAIN;
@@ -362,8 +419,8 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
             (uaddr2 & 3UL) != 0) {
             return -EINVAL;
         }
-        uint64_t key1 = futex_key_for(p, uaddr, true);
-        uint64_t key2 = futex_key_for(p, uaddr2, true);
+        uint64_t key1 = futex_key_for(p, uaddr, shared);
+        uint64_t key2 = futex_key_for(p, uaddr2, shared);
         if (!key1 || !key2) {
             return -EFAULT;
         }
@@ -375,7 +432,7 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         struct proc *batch2[NPROC];
         int n2 = 0;
         uint64_t daif = spin_lock_irqsave(&futex_lk);
-        uint32_t oldval = futex_read_key(key2);
+        uint32_t oldval = futex_read_key(p, key2, uaddr2);
         uint32_t newval = oldval;
         switch (aop) {
         case 0: newval = (uint32_t)op_ext; break;                        /* SET */
@@ -384,7 +441,7 @@ int64_t futex_syscall(struct proc *p, uint64_t uaddr, uint32_t op_full,
         case 3: newval = oldval & ~(uint32_t)op_ext; break;              /* ANDN */
         case 4: newval = oldval ^ (uint32_t)op_ext; break;               /* XOR */
         }
-        futex_write_key(key2, newval);
+        futex_write_key(p, key2, uaddr2, newval);
         int n1 = futex_collect_locked(key1, nr_wake, FUTEX_BITSET_MATCH_ANY,
                                       batch1, NPROC);
         int64_t o = (int32_t)oldval;
