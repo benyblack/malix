@@ -22,6 +22,8 @@
 #include "smp.h"
 #include "timer.h"
 #include "uart.h"
+#include "usbhid.h"
+#include "xhci.h"
 #include "virtio.h"
 #include "virtio_blk.h"
 #include "virtio_gpu.h"
@@ -141,6 +143,10 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     net_init();
     virtio_gpu_init();
     virtio_input_init();
+    /* USB input (xHCI + HID) after the VirtIO input producer: PCI is probed
+     * by then; boards without PCIe make this a no-op */
+    xhci_init();
+    usbhid_init();
 
     smp_init(num_cpus);
 
