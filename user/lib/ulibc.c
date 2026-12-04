@@ -81,6 +81,19 @@ int dup2(int oldfd, int newfd) {
     return (int)__malix_syscall(SYS_DUP2, (uint64_t)oldfd, (uint64_t)newfd, 0, 0);
 }
 
+int fcntl(int fd, int cmd, ...) {
+    /* Only F_DUPFD and the two SET commands read the third argument */
+    int arg = 0;
+    if (cmd == F_DUPFD || cmd == F_SETFD || cmd == F_SETFL) {
+        va_list ap;
+        va_start(ap, cmd);
+        arg = va_arg(ap, int);
+        va_end(ap);
+    }
+    return (int)__malix_syscall(SYS_FCNTL, (uint64_t)(int64_t)fd,
+                                (uint64_t)(int64_t)cmd, (uint64_t)(int64_t)arg, 0);
+}
+
 int pipe(int fds[2]) {
     return (int)__malix_syscall(SYS_PIPE, (uint64_t)fds, 0, 0, 0);
 }
