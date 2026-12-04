@@ -242,6 +242,10 @@ def assert_raspi4_boot(boot: str, expect_live_fdt: bool) -> None:
         f"Missing honest no-SD-card message:\n{boot}"
     assert "[sdhci] emmc2 at 0xfe340000 (irq 94): no card present" in boot, \
         f"Missing honest no-EMMC2-card message:\n{boot}"
+    # Both card-less controllers run (and fail) card identification: that
+    # path must leave no error status latched behind.
+    assert "error status left latched" not in boot, \
+        f"SDHCI error status survived card identification:\n{boot}"
     assert "[ext2] no block device with an ext2 filesystem" in boot, \
         f"Missing graceful no-ext2 message:\n{boot}"
     assert "[fat] no FAT partition found" in boot, \

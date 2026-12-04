@@ -17,11 +17,12 @@ into place, so run it inside the build container (`make sdcard` does).
 Usage:
   python3 scripts/make_sdcard.py <out.img> <kernel8.img>
       [--size-mib N] [--type fat32|fat16|fat12] [--boot-mib N]
-      [--firmware-dir DIR] [--no-ext2]
+      [--firmware-dir DIR] [--extra-dir DIR] [--no-ext2]
 """
 
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -375,6 +376,9 @@ def main():
                          "the FAT partition")
     ap.add_argument("--no-ext2", action="store_true",
                     help="leave partition 2 unformatted (no mke2fs)")
+    ap.add_argument("--extra-dir", default=None,
+                    help="optional directory tree copied into the ext2 "
+                         "partition (modes preserved), e.g. bin/busybox")
     args = ap.parse_args()
 
     total_sectors = args.size_mib * 1024 * 1024 // SECTOR
@@ -432,10 +436,11 @@ def main():
         mbr[0x1BE:0x1CE] = p1
         ext2_lba = PART1_LBA + boot_sectors
         ext2_sectors = total_sectors - ext2_lba
-        p2 = bytearray(16)
-        p2[4] = 0x83  # Linux
-        struct.pack_into("<II", p2, 8, ext2_lba, ext2_sectors)
-        mbr[0x1CE:0x1DE] = p2
+        if not args.no_ext2:
+            p2 = bytearray(16)
+            p2[4] = 0x83  # Linux
+            struct.pack_into("<II", p2, 8, ext2_lba, ext2_sectors)
+            mbr[0x1CE:0x1DE] = p2
         f.seek(0)
         f.write(mbr)
 
@@ -458,6 +463,16 @@ def main():
                     hf.write("Hello from the Malix SD card ext2 partition.\n")
                 with open(os.path.join(rootdir, "notes", "readme.md"), "w") as rf:
                     rf.write("# /disk notes\n\nStored on partition 2 (ext2).\n")
+                if args.extra_dir:
+                    for base, _dirs, names in os.walk(args.extra_dir):
+                        for name in names:
+                            src = os.path.join(base, name)
+                            if not os.path.isfile(src):
+                                continue
+                            rel = os.path.relpath(src, args.extra_dir)
+                            dst = os.path.join(rootdir, rel)
+                            os.makedirs(os.path.dirname(dst), exist_ok=True)
+                            shutil.copy2(src, dst)
                 env = dict(os.environ)
                 # Deterministic ext2: fixed UUID, hash seed and mkfs time.
                 env["E2FSPROGS_FAKE_TIME"] = "1234567890"
@@ -487,6 +502,7 @@ def main():
                 assert copied <= ext2_sectors * SECTOR
             finally:
                 os.unlink(ext2_path)
+                shutil.rmtree(rootdir, ignore_errors=True)
 
     print("sdcard: %s (%d MiB, p1 FAT%d %d MiB @ LBA %d, p2 ext2 %d MiB)"
           % (args.out, args.size_mib, fat_bits, args.boot_mib, PART1_LBA,
