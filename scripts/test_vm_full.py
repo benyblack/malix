@@ -250,7 +250,18 @@ def main() -> int:
             assert "[virtio-blk] ready:" in boot1, boot1
             assert "[ext2] mounted /disk" in boot1, boot1
             assert "[net]  virtio-net ready" in boot1, boot1
-            assert "[gpu]  virtio-gpu 640x480x32 BGRA framebuffer ready (/dev/fb0)" in boot1, boot1
+            # The launcher offers a 1024x768 scanout; the guest kernel still
+            # caps its own framebuffer at 640x480 (kernel/drivers/virtio_gpu.c).
+            # Tighten this to exactly (1024, 768) once that cap is lifted.
+            gpu_m = re.search(
+                r"\[gpu\]  virtio-gpu (\d+)x(\d+)x32 BGRA framebuffer ready \(/dev/fb0\)",
+                boot1,
+            )
+            assert gpu_m is not None, f"Missing virtio-gpu framebuffer line:\n{boot1}"
+            gpu_res = (int(gpu_m.group(1)), int(gpu_m.group(2)))
+            assert gpu_res in ((1024, 768), (640, 480)), (
+                f"Unexpected guest framebuffer {gpu_res[0]}x{gpu_res[1]}:\n{boot1}"
+            )
             assert "[smp]  2 CPUs online" in boot1, boot1
 
             for ln in boot1.splitlines():
@@ -263,7 +274,7 @@ def main() -> int:
             )
             assert dhcp_m is not None, f"Expected DHCP lease on Apple VZ NAT:\n{boot1}"
             guest_ip, netmask, gw_ip = dhcp_m.group(1), dhcp_m.group(2), dhcp_m.group(3)
-            print(f"[pass] Boot 1: VirtIO-PCI blk + net (DHCP {guest_ip}/{netmask} gw {gw_ip}) + gpu (640x480)")
+            print(f"[pass] Boot 1: VirtIO-PCI blk + net (DHCP {guest_ip}/{netmask} gw {gw_ip}) + gpu ({gpu_res[0]}x{gpu_res[1]})")
 
             free_b1_before = parse_free_pages(sess1.run_cmd("free", ["Mem:", "Pages(4K):"]))
 
@@ -305,12 +316,20 @@ def main() -> int:
             print(f"[pass] Boot 1: ext2 R/W, /disk/big.bin ({big_size} B indirect blocks), ELF exec (/disk/sh_copy {sh_size} B)")
 
             # 2. VirtIO-GPU PCI: /bin/gfx renders desktop + 3D raycaster to /dev/fb0
-            sess1.run_cmd(
-                "gfx",
-                ["[gfx] rendered 640x480x32 desktop + 3D raycaster to /dev/fb0"],
-                timeout=15.0,
+            # at the framebuffer size the guest kernel negotiated (see the [gpu]
+            # check above: 640x480 today, 1024x768 once the kernel cap is lifted).
+            gfx_out = sess1.run_cmd("gfx", [], timeout=15.0)
+            gfx_m = re.search(
+                r"\[gfx\] rendered (\d+)x(\d+)x32 desktop \+ 3D raycaster to /dev/fb0",
+                gfx_out,
             )
-            print("[pass] Boot 1: VirtIO-GPU PCI /bin/gfx rendered 640x480x32 frame cleanly")
+            assert gfx_m is not None, f"Missing [gfx] rendered line:\n{gfx_out}"
+            gfx_res = (int(gfx_m.group(1)), int(gfx_m.group(2)))
+            assert gfx_res == gpu_res, (
+                f"[gfx] rendered {gfx_res[0]}x{gfx_res[1]}, framebuffer is "
+                f"{gpu_res[0]}x{gpu_res[1]}"
+            )
+            print(f"[pass] Boot 1: VirtIO-GPU PCI /bin/gfx rendered {gfx_res[0]}x{gfx_res[1]}x32 frame cleanly")
 
             # 3. VirtIO-Net PCI: ICMP ping macOS NAT gateway
             sess1.run_cmd(

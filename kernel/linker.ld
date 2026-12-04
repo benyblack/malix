@@ -58,3 +58,9 @@ SECTIONS
         *(.note.gnu.build-id)
     }
 }
+
+/* boot.S copies the first page of the image down and runs its forward
+ * relocation loop from there (the destination grows over the code at the
+ * load address when the image is larger than the load/link gap) */
+ASSERT(__reloc_code_end - __kernel_start <= 4096,
+       "boot: the relocation code does not fit in the first page of the image")
