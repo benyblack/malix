@@ -143,16 +143,36 @@ _start_entry:
     b.eq .Lreloc_done
     b.lo .Lcopy_backward
 
-    /* dst < src: copy forward */
-    mov x1, x20
-    mov x2, x22
-    mov x3, x23
-.Lcopy_fwd:
-    cbz x3, .Lcopy_done
+    /* dst < src: copy forward, so that every source byte is read before the
+     * destination reaches its address.  The destination runs into load_pa,
+     * this code, as soon as the image outgrows the gap between load_pa and
+     * link_pa (QEMU loads the raspi Image at 0x200000 for a 0x80000 link
+     * address), so the loop must not run from here: the first page of the
+     * image, this code included, is copied down first and the loop goes on
+     * from its relocated copy, below everything it still has to write.
+     * (load_pa and link_pa are page-aligned: the gap is 0 or >= one page.) */
+    mov x1, x20                  /* src = load_pa */
+    mov x2, x22                  /* dst = link_pa */
+    mov x3, #4096
+    cmp x3, x23
+    csel x3, x23, x3, hi         /* an image under a page: all of it */
+.Lcopy_first_page:
     ldr x4, [x1], #8
     str x4, [x2], #8
-    sub x3, x3, #8
-    b .Lcopy_fwd
+    subs x3, x3, #8
+    b.ne .Lcopy_first_page
+    dsb sy
+    ic iallu
+    dsb sy
+    isb
+    /* x1 and x2 now sit on what is left; continue at link_pa */
+    sub x3, x23, #4096
+    cmp x23, #4096
+    csel x3, xzr, x3, lo
+    adr x4, .Lcopy_fwd
+    sub x4, x4, x20
+    add x4, x4, x22
+    br  x4
 
 .Lcopy_backward:
     /* dst > src: copy backward */
@@ -177,6 +197,24 @@ _start_entry:
     add x1, x1, x22
     br  x1
 
+/* Forward loop, running at link_pa: x1 source, x2 destination, x3 bytes */
+.Lcopy_fwd:
+    cbz x3, .Lcopy_fwd_done
+    ldr x4, [x1], #8
+    str x4, [x2], #8
+    sub x3, x3, #8
+    b .Lcopy_fwd
+
+.Lcopy_fwd_done:
+    dsb sy
+    ic iallu
+    dsb sy
+    isb
+    b   .Lreloc_done
+
+/* End of the code that has to be in the image's first page (linker.ld) */
+    .global __reloc_code_end
+__reloc_code_end:
 .Lreloc_done:
     /* Compute physical addresses of early L1 page tables via PC-relative adrp */
     adrp x0, early_ttbr0_l1
