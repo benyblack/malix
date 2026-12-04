@@ -8,11 +8,11 @@
 /* Input core (see input.h): one ring between the drivers and /dev/input.
  *
  * Locking: producers take input_lock with interrupts masked (they run from
- * interrupt handlers), the reader takes it with spin_lock and sleeps on it
- * through proc_sleep_unlock, which hands it over raw.  A producer's wake is
- * issued under the lock, so a reader that found the ring empty and is about
- * to sleep either registered first (and is woken) or rescans the ring after
- * the producer released it. */
+ * interrupt handlers), the reader takes it with spin_lock, which masks them
+ * too, and sleeps on it through proc_sleep_unlock, which hands it over raw.
+ * A producer's wake is issued under the lock, so
+ * a reader that found the ring empty and is about to sleep either registered
+ * first (and is woken) or rescans the ring after the producer released it. */
 
 #define INPUT_RING_CAP 256U
 
@@ -24,8 +24,7 @@ static uint32_t          input_dropped;
 static int               input_wait_chan;
 static bool              input_node;
 static void             (*input_drain)(void);
-
-static ssize_t input_read(void *dst, size_t len);
+static void input_run_drain(void);
 
 void input_init(void) {
     spin_init(&input_lock);
@@ -36,10 +35,57 @@ void input_init(void) {
     input_drain = NULL;
 }
 
+/* /dev/input read: as many whole events as fit.  Blocking until one
+ * arrives, -EAGAIN at once when there is none and nonblock, -EINTR when a
+ * signal is pending */
+static ssize_t input_read(void *dst, size_t len, bool nonblock) {
+    if (!input_node || len < sizeof(struct input_event)) {
+        return -EINVAL;
+    }
+
+    size_t max_ev = len / sizeof(struct input_event);
+    size_t count = 0;
+    struct input_event *out = (struct input_event *)dst;
+
+    for (;;) {
+        /* Without the lock: the drain pushes events, and takes the lock */
+        input_run_drain();
+
+        spin_lock(&input_lock);
+        while (count < max_ev && input_tail != input_head) {
+            out[count++] = input_ring[input_tail];
+            input_tail = (input_tail + 1U) % INPUT_RING_CAP;
+        }
+        if (count > 0) {
+            spin_unlock(&input_lock);
+            break;
+        }
+        if (nonblock) {
+            spin_unlock(&input_lock);
+            return -EAGAIN;
+        }
+        struct proc *p = proc_current();
+        if (p && sig_actionable_mask(p) != 0) {
+            spin_unlock(&input_lock);
+            return -EINTR;
+        }
+        proc_sleep_unlock(&input_wait_chan, &input_lock);
+        spin_unlock(&input_lock);
+    }
+
+    return (ssize_t)(count * sizeof(struct input_event));
+}
+
 static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
     (void)priv;
     (void)off;
-    return input_read(dst, len);
+    return input_read(dst, len, false);
+}
+
+static ssize_t input_dev_read_nb(void *priv, uint32_t off, void *dst, size_t len) {
+    (void)priv;
+    (void)off;
+    return input_read(dst, len, true);
 }
 
 static uint32_t input_dev_poll(void *priv) {
@@ -51,6 +97,7 @@ void input_register(const char *name) {
     (void)name;
     if (!input_node) {
         vfs_register_dev("input", input_dev_read, NULL, NULL, NULL);
+        vfs_dev_set_read_nb("input", input_dev_read_nb);
         /* poll()/select() on /dev/input reports only real events; the
          * callback also services poll-driven producers on every scan */
         vfs_dev_set_poll("input", input_dev_poll);
@@ -113,40 +160,4 @@ uint32_t input_poll_events(void) {
         return POLLIN | POLLRDNORM;
     }
     return 0;
-}
-
-/* /dev/input read: as many whole events as fit, blocking until one arrives;
- * -EINTR when a signal is pending */
-static ssize_t input_read(void *dst, size_t len) {
-    if (!input_node || len < sizeof(struct input_event)) {
-        return -EINVAL;
-    }
-
-    size_t max_ev = len / sizeof(struct input_event);
-    size_t count = 0;
-    struct input_event *out = (struct input_event *)dst;
-
-    for (;;) {
-        /* Without the lock: the drain pushes events, and takes the lock */
-        input_run_drain();
-
-        spin_lock(&input_lock);
-        while (count < max_ev && input_tail != input_head) {
-            out[count++] = input_ring[input_tail];
-            input_tail = (input_tail + 1U) % INPUT_RING_CAP;
-        }
-        if (count > 0) {
-            spin_unlock(&input_lock);
-            break;
-        }
-        struct proc *p = proc_current();
-        if (p && sig_actionable_mask(p) != 0) {
-            spin_unlock(&input_lock);
-            return -EINTR;
-        }
-        proc_sleep_unlock(&input_wait_chan, &input_lock);
-        spin_unlock(&input_lock);
-    }
-
-    return (ssize_t)(count * sizeof(struct input_event));
 }

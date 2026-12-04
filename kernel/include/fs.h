@@ -24,6 +24,7 @@ struct vfs_dev {
     dev_write_fn write;
     dev_ioctl_fn ioctl;
     dev_poll_fn  poll; /* optional: without it the device reports always-ready */
+    dev_read_fn  read_nb; /* optional: read() on a descriptor with O_NONBLOCK */
     void        *priv;
 };
 
@@ -97,6 +98,9 @@ int           vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_
                                dev_ioctl_fn ioctl_fn, void *priv);
 /* Attach a poll readiness callback to a registered /dev/<name> device */
 void          vfs_dev_set_poll(const char *name, dev_poll_fn poll_fn);
+/* Attach the read a /dev/<name> device gets on an O_NONBLOCK descriptor
+ * (without it the device is read the blocking way regardless) */
+void          vfs_dev_set_read_nb(const char *name, dev_read_fn read_fn);
 /* Register a character device under dev/<path> (one level) with an st_rdev */
 int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor);
 

@@ -770,6 +770,19 @@ void vfs_dev_set_poll(const char *name, dev_poll_fn poll_fn) {
     spin_unlock(&fs_lock);
 }
 
+void vfs_dev_set_read_nb(const char *name, dev_read_fn read_fn) {
+    if (!name || !*name) {
+        return;
+    }
+    spin_lock(&fs_lock);
+    struct inode *dev_dir = find_child(fs_root(), "dev");
+    struct inode *in = dev_dir ? find_child(dev_dir, name) : NULL;
+    if (in && in->type == FT_DEV && in->dev) {
+        in->dev->read_nb = read_fn;
+    }
+    spin_unlock(&fs_lock);
+}
+
 /* Built-in character devices: /dev/console, /dev/null, /dev/zero */
 
 static ssize_t console_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
@@ -1512,7 +1525,10 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         if (!f->inode || !f->inode->dev || !f->inode->dev->read) {
             return -EIO;
         }
-        ssize_t n = f->inode->dev->read(f->inode->dev->priv, f->offset, buf, count);
+        struct vfs_dev *dev = f->inode->dev;
+        ssize_t n = ((f->flags & O_NONBLOCK) && dev->read_nb)
+                        ? dev->read_nb(dev->priv, f->offset, buf, count)
+                        : dev->read(dev->priv, f->offset, buf, count);
         if (n > 0) {
             f->offset += (uint32_t)n;
         }
