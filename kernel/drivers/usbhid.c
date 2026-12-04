@@ -145,7 +145,14 @@ static const uint16_t kbd_mod_codes[8] = {
 
 static uint16_t hid_kbd_code(uint8_t u) {
     if (u >= 0x04U && u <= 0x1DU) {
-        return (uint16_t)(KEY_A + (u - 0x04U)); /* a..z */
+        /* a..z: evdev numbers the letters in the AT keyboard's scancode
+         * order, not alphabetically, so they need the table */
+        static const uint16_t letters[26] = {
+            KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I,
+            KEY_J, KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R,
+            KEY_S, KEY_T, KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
+        };
+        return letters[u - 0x04U];
     }
     if (u >= 0x1EU && u <= 0x27U) {
         return (uint16_t)(KEY_1 + (u - 0x1EU)); /* 1..9, 0 */

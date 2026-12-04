@@ -209,6 +209,20 @@ def main() -> int:
             f"expected KEY_A release in {evs}"
         print("[pass] usb-kbd EV_KEY KEY_A press + release (type=1 code=30)")
 
+        # evdev numbers the letters in the AT keyboard's scancode order
+        # (a=30, e=18, z=44, ...): a driver that assumes a..z are consecutive
+        # gets only 'a' right, so press letters whose numbers break that idea
+        for key, code in (("e", 18), ("c", 46), ("z", 44), ("q", 16), ("m", 50), ("n", 49)):
+            monitor_cmd(mon_sock, f"sendkey {key}")
+            time.sleep(0.4)
+            evs = read_events(4)
+            assert f"[input] type=1 code={code} value=1" in evs, \
+                f"expected the press of '{key}' as code {code} in {evs}"
+            assert f"[input] type=1 code={code} value=0" in evs, \
+                f"expected the release of '{key}' as code {code} in {evs}"
+        print("[pass] usb-kbd letters carry their AT scancode numbers "
+              "(e=18, c=46, z=44, q=16, m=50, n=49)")
+
         # Absolute pointer: QMP abs events are 0..32767, the tablet's logical
         # range is 0..0x7FFF, so they round-trip 1:1 (small tolerance for
         # QEMU rounding through the screen size)
