@@ -761,54 +761,89 @@ uint32_t xhci_init(void) {
      * VM ("Internal Virtualization error") regardless of speed or BSR,
      * inside the doorbell write where VZ runs its device model
      * synchronously.  Enumerating it would therefore boot-kill every native
-     * VM, so the controller is detected, logged, and left alone. */
-    if (vid == 0x106bU) {
-        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI): detected but not enumerated -- Address Device terminates the VM on this Virtualization.framework build\n",
+     * VM, so the controller is detected, logged, and left alone.  A
+     * "usbforce" kernel command-line token overrides the gate. */
+    bool apple_vz = (vid == 0x106bU);
+    bool usbforce = false;
+    for (const char *p = g_board.cmdline;
+         p != NULL && !usbforce; p = strchr(p, ' ')) {
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        usbforce = (*p == 'u' && strncmp(p, "usbforce", 8) == 0 &&
+                    (p[8] == '\0' || p[8] == ' '));
+    }
+    if (apple_vz && !usbforce) {
+        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI): detected but not enumerated -- Address Device terminates the VM on this Virtualization.framework build (cmdline usbforce overrides)\n",
                 pci_dev, fn, vid, did);
         return 0;
     }
 
     uint64_t bar_pa[6];
     uint64_t bar_sz[6];
-    pci_assign_bars(cfg, bar_pa, bar_sz);
-
-    /* QEMU virt hands 64-bit BARs out of the 512 GiB MMIO64 window, which
-     * is outside the kernel's 39-bit direct map entirely.  Re-house any BAR
-     * the direct map cannot reach into the 32-bit MMIO window the FDT
-     * advertises (the kernel is the firmware here): bounded to unreachable
-     * addresses only, from the shared window allocator, logged on the
-     * console, and never for BARs already in a reachable window. */
-    for (uint32_t b = 0; b < 6U; b++) {
-        uint64_t pa = bar_pa[b];
-        if (pa == 0UL) {
-            continue;
-        }
-        bool mapped = pa < 0x140000000UL ||
-                      (pa >= 0x4000000000UL && pa < 0x4400000000UL);
-        if (mapped) {
-            continue;
-        }
-        uint32_t off = PCI_REG_BAR0 + b * 4U;
-        uint32_t lo = pci_cfg_read32(cfg, off);
-        uint64_t new_pa = pci_mmio32_alloc(bar_sz[b]);
-        pci_cfg_write32(cfg, off, (uint32_t)new_pa);
-        bar_pa[b] = new_pa;
-        if (((lo >> 1) & 3U) == 2U && b < 5U) {
-            pci_cfg_write32(cfg, off + 4U, 0U); /* 64-bit BAR upper word */
-            b++;
-        }
-        kprintf("[usb] xhci @ 0:%02x.%d: BAR%u re-housed 0x%lx -> 0x%lx\n",
-                pci_dev, fn, b, pa, new_pa);
-    }
-
-    uint64_t bar0 = bar_pa[0];
-    uint64_t bar0_sz = bar_sz[0];
-    if (bar0 == 0UL || bar0_sz < 0x1000UL) {
-        kprintf("[usb] xhci @ 0:%02x.%d: no usable BAR0 (%04x:%04x)\n",
+    uint64_t bar0;
+    uint64_t bar0_sz;
+    if (apple_vz) {
+        /* Forced path: VZ owns this device's config space -- 32-bit writes
+         * to the command/status register terminate the VM -- so the BARs
+         * are programmed by hand (32-bit BAR0 from the MMIO32 window) and
+         * decode is enabled with a narrow 16-bit command write. */
+        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI): usbforce given, enumerating anyway\n",
                 pci_dev, fn, vid, did);
-        return 0;
+        memset(bar_pa, 0, sizeof(bar_pa));
+        memset(bar_sz, 0, sizeof(bar_sz));
+        bar0 = pci_mmio32_alloc(0x1000);
+        bar0_sz = 0x1000;
+        bar_pa[0] = bar0;
+        bar_sz[0] = bar0_sz;
+        mmio_write32(cfg + PCI_REG_BAR0, (uint32_t)bar0);
+        mmio_write16(cfg + PCI_REG_COMMAND, PCI_CMD_MEM_ENABLE |
+                                             PCI_CMD_BUS_MASTER);
+    } else {
+        pci_assign_bars(cfg, bar_pa, bar_sz);
+
+        /* QEMU virt hands 64-bit BARs out of the 512 GiB MMIO64 window,
+         * which is outside the kernel's 39-bit direct map entirely.
+         * Re-house any BAR the direct map cannot reach into the 32-bit MMIO
+         * window the FDT advertises (the kernel is the firmware here):
+         * bounded to unreachable addresses only, from the shared window
+         * allocator, logged on the console, and never for BARs already in
+         * a reachable window. */
+        for (uint32_t b = 0; b < 6U; b++) {
+            uint64_t pa = bar_pa[b];
+            if (pa == 0UL) {
+                continue;
+            }
+            bool mapped = pa < 0x140000000UL ||
+                          (pa >= 0x4000000000UL && pa < 0x4400000000UL);
+            if (mapped) {
+                continue;
+            }
+            uint32_t off = PCI_REG_BAR0 + b * 4U;
+            uint32_t lo = pci_cfg_read32(cfg, off);
+            uint64_t new_pa = pci_mmio32_alloc(bar_sz[b]);
+            pci_cfg_write32(cfg, off, (uint32_t)new_pa);
+            bar_pa[b] = new_pa;
+            if (((lo >> 1) & 3U) == 2U && b < 5U) {
+                pci_cfg_write32(cfg, off + 4U, 0U); /* 64-bit BAR upper */
+                b++;
+            }
+            kprintf("[usb] xhci @ 0:%02x.%d: BAR%u re-housed 0x%lx -> 0x%lx\n",
+                    pci_dev, fn, b, pa, new_pa);
+        }
+
+        bar0 = bar_pa[0];
+        bar0_sz = bar_sz[0];
+        if (bar0 == 0UL || bar0_sz < 0x1000UL) {
+            kprintf("[usb] xhci @ 0:%02x.%d: no usable BAR0 (%04x:%04x)\n",
+                    pci_dev, fn, vid, did);
+            return 0;
+        }
+        pci_enable_mem_busmaster(cfg);
     }
-    pci_enable_mem_busmaster(cfg);
 
     uintptr_t cap = PHYS_TO_VIRT(bar0);
     uint8_t caplen = mmio_read8(cap + XHCI_CAP_CAPLENGTH);
