@@ -69,6 +69,13 @@ KERNEL_ASM_SRCS := \
 	kernel/arch/aarch64/vectors.S \
 	kernel/arch/aarch64/swtch.S
 
+# The BCM2711 SDHCI/SD-card driver only exists on the Raspberry Pi 4B board.
+ifeq ($(BOARD),raspi4b)
+KERNEL_SD_SRCS := kernel/drivers/sdhci.c
+else
+KERNEL_SD_SRCS :=
+endif
+
 KERNEL_C_SRCS := \
 	kernel/arch/aarch64/mmu.c \
 	kernel/arch/aarch64/psci.c \
@@ -77,7 +84,6 @@ KERNEL_C_SRCS := \
 		kernel/drivers/virtio_console.c \
 	kernel/drivers/gic.c \
 	kernel/drivers/timer.c \
-	kernel/drivers/sdhci.c \
 	kernel/drivers/virtio.c \
 	kernel/drivers/virtio_blk.c \
 	kernel/drivers/virtio_net.c \
@@ -110,7 +116,7 @@ KERNEL_C_SRCS := \
 
 KERNEL_OBJS := \
 	$(patsubst %.S,$(BUILD_DIR)/obj/%.o,$(KERNEL_ASM_SRCS)) \
-	$(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(KERNEL_C_SRCS)) \
+	$(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(KERNEL_C_SRCS) $(KERNEL_SD_SRCS)) \
 	$(BUILD_DIR)/obj/kernel/initrd.o
 
 USER_LIB_OBJS := \
