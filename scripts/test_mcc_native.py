@@ -7,6 +7,9 @@ by gcc, both objects are linked with the same freestanding Linux runtime
 and exit status must be identical.  The tests stay inside the C subset mcc
 implements and compile warning-free under gcc -Wall -Wextra -Werror.
 
+A test can bring a second translation unit: tests/mcc/extra/<same file name>
+is compiled with gcc and linked to both binaries.
+
 Runs inside the build container:  make test-mcc-native
   or directly:  python3 scripts/test_mcc_native.py [--mcc BINARY] [--filter S] [-j N]
 """
@@ -98,9 +101,21 @@ class CC:
         if code != 0:
             return None, None, "gcc reference compile failed:\n" + err.strip()
 
+        # A test may bring a second translation unit along,
+        # tests/mcc/extra/<same name>, compiled with gcc and linked to both
+        # binaries: it shows what the object under test looks like to a linker
+        extra = os.path.join(TESTS_DIR, "extra", name)
+        more = []
+        if os.path.exists(extra):
+            exo = stem + ".extra.o"
+            code, _, err = run(["gcc", "-c"] + GCC_CFLAGS + [extra, "-o", exo])
+            if code != 0:
+                return None, None, "extra translation unit failed to compile:\n" + err.strip()
+            more = [exo]
+
         for obj, out in ((mco, mcc_bin), (gno, gnu_bin)):
-            code, _, err = run(["gcc"] + LINKFLAGS + [self.crt, obj, self.rt,
-                                                      "-o", out])
+            code, _, err = run(["gcc"] + LINKFLAGS + [self.crt, obj] + more
+                               + [self.rt, "-o", out])
             if code != 0:
                 return None, None, "link failed (%s):\n%s" % (out, err.strip())
         return mcc_bin, gnu_bin, None
