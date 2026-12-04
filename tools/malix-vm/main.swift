@@ -47,6 +47,20 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
                           sends keyboard and pointer events to the VM; unless
                           --cmdline is given, the kernel command line gains
                           " desktop" so init starts the desktop)
+      --inject <file>     Replay <file> as timed input into the VM (implies
+                          --gpu; the window stays off screen unless --gui is
+                          given, and the VM keeps running when the script
+                          ends).  One action per line, # starts a comment:
+                            wait <seconds>      pause before the next action
+                            key <characters>    type text; \\n Return, \\b
+                                                Backspace, \\e Escape, \\t Tab
+                            move <x> <y>        pointer position, pixels from
+                                                the top-left of the screen
+                            down | up | click   left mouse button
+      --inject-dry-run <file>
+                          Parse an --inject script, print one line per action
+                          with its absolute time in seconds, and exit without
+                          booting a VM
       -h, --help          Show this help message and exit
     """
     if let data = (usage + "\n").data(using: .utf8) {
@@ -67,6 +81,8 @@ private struct Options {
     var enableNet: Bool = false
     var enableGpu: Bool = false
     var enableGui: Bool = false
+    var injectScriptPath: String?
+    var injectDryRunPath: String?
 }
 
 private func parseArguments(_ args: [String]) -> Options {
@@ -115,10 +131,19 @@ private func parseArguments(_ args: [String]) -> Options {
         case "--gui":
             options.enableGui = true
             options.enableGpu = true
+        case "--inject":
+            options.injectScriptPath = requireValue(for: arg)
+            options.enableGpu = true   // replay needs the USB input devices
+        case "--inject-dry-run":
+            options.injectDryRunPath = requireValue(for: arg)
         default:
             fail("unknown option: '\(arg)' (use --help for usage)", exitCode: 2)
         }
         index += 1
+    }
+
+    if options.injectScriptPath != nil, options.injectDryRunPath != nil {
+        fail("--inject and --inject-dry-run cannot be combined", exitCode: 2)
     }
 
     // --gui asks the guest for the desktop: init reads /proc/cmdline and
@@ -141,6 +166,211 @@ private func validateFileURL(path: String, label: String) -> URL {
         fail("\(label) is a directory, expected a file: \(path)")
     }
     return url
+}
+
+// MARK: - Input Injection
+
+// One parsed line of an --inject script.  `time` is absolute: seconds from
+// the start of the replay, accumulated over the preceding `wait` actions.
+private struct InjectAction {
+    enum Kind {
+        case wait(seconds: Double)
+        case key(text: String)             // escapes already decoded
+        case move(x: Double, y: Double)    // guest screen pixels, top-left origin
+        case mouseDown
+        case mouseUp
+        case click
+    }
+
+    let time: Double
+    let kind: Kind
+
+    // One stable line for --inject-dry-run: the absolute time plus the action
+    // as it will be performed (escapes re-encoded so the output stays one line).
+    var dryRunLine: String {
+        let clock = String(format: "%.3f", time)
+        switch kind {
+        case .wait(let seconds):
+            return "\(clock) wait \(String(format: "%.3f", seconds))"
+        case .key(let text):
+            return "\(clock) key \(escapeKeyText(text))"
+        case .move(let x, let y):
+            return "\(clock) move \(injectNumberText(x)) \(injectNumberText(y))"
+        case .mouseDown:
+            return "\(clock) down"
+        case .mouseUp:
+            return "\(clock) up"
+        case .click:
+            return "\(clock) click"
+        }
+    }
+}
+
+private func injectNumberText(_ value: Double) -> String {
+    value == value.rounded() ? String(Int(value)) : String(format: "%g", value)
+}
+
+private func injectError(_ path: String, _ lineNo: Int, _ why: String) -> Never {
+    fail("\(path):\(lineNo): \(why)", exitCode: 2)
+}
+
+// The `key` action takes literal text with the escapes \n (Return), \b
+// (Backspace), \e (Escape), \t (Tab) and \\ (a literal backslash).
+private func decodeKeyEscapes(_ text: String, path: String, lineNo: Int) -> String {
+    var decoded = ""
+    let chars = Array(text)
+    var i = 0
+    while i < chars.count {
+        if chars[i] != "\\" {
+            decoded.append(chars[i])
+            i += 1
+            continue
+        }
+        guard i + 1 < chars.count else {
+            injectError(path, lineNo, "trailing '\\' (supported escapes: \\n \\b \\e \\t \\\\)")
+        }
+        switch chars[i + 1] {
+        case "n": decoded.append("\n")
+        case "b": decoded.append("\u{7F}")   // Backspace, as a real key event reports it
+        case "e": decoded.append("\u{1B}")
+        case "t": decoded.append("\t")
+        case "\\": decoded.append("\\")
+        default:
+            injectError(path, lineNo, "unknown escape '\\\(chars[i + 1])' (supported: \\n \\b \\e \\t \\\\)")
+        }
+        i += 2
+    }
+    return decoded
+}
+
+private func escapeKeyText(_ text: String) -> String {
+    var encoded = ""
+    for ch in text {
+        switch ch {
+        case "\n": encoded += "\\n"
+        case "\u{7F}": encoded += "\\b"
+        case "\u{1B}": encoded += "\\e"
+        case "\t": encoded += "\\t"
+        case "\\": encoded += "\\\\"
+        default: encoded.append(ch)
+        }
+    }
+    return encoded
+}
+
+// macOS virtual key codes (kVK_ANSI) for a US keyboard, so that each typed
+// character becomes the right USB HID usage code on the VM's keyboard instead
+// of "whatever key code 0 is".
+private let unshiftedVirtualKeyCodes: [Character: UInt16] = [
+    "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05,
+    "z": 0x06, "x": 0x07, "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C,
+    "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10, "t": 0x11, "1": 0x12,
+    "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "=": 0x18,
+    "9": 0x19, "7": 0x1A, "-": 0x1B, "8": 0x1C, "0": 0x1D, "]": 0x1E,
+    "o": 0x1F, "u": 0x20, "[": 0x21, "i": 0x22, "p": 0x23, "\n": 0x24,
+    "l": 0x25, "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29, "\\": 0x2A,
+    ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E, ".": 0x2F, "\t": 0x30,
+    " ": 0x31, "`": 0x32, "\u{7F}": 0x33, "\u{1B}": 0x35,
+]
+
+private let shiftedVirtualKeyCodes: [Character: UInt16] = [
+    "!": 0x12, "@": 0x13, "#": 0x14, "$": 0x15, "%": 0x17, "^": 0x16,
+    "&": 0x1A, "*": 0x1C, "(": 0x19, ")": 0x1D, "_": 0x1B, "+": 0x18,
+    "{": 0x21, "}": 0x1E, "|": 0x2A, ":": 0x29, "\"": 0x27, "<": 0x2B,
+    ">": 0x2F, "?": 0x2C, "~": 0x32,
+]
+
+// Which physical key (and shift state) types `character`, or nil when there
+// is no key for it on the mapped keyboard.
+private func keyPlan(for character: Character) -> (keyCode: UInt16, needsShift: Bool)? {
+    if let code = unshiftedVirtualKeyCodes[character] {
+        return (code, false)
+    }
+    if let code = shiftedVirtualKeyCodes[character] {
+        return (code, true)
+    }
+    if character.isASCII, character.isLetter,
+       let lower = character.lowercased().first,
+       let code = unshiftedVirtualKeyCodes[lower] {
+        return (code, true)
+    }
+    return nil
+}
+
+private func parseInjectScript(at path: String) -> [InjectAction] {
+    guard let data = FileManager.default.contents(atPath: path) else {
+        fail("inject script not found: \(path)")
+    }
+    let text = String(decoding: data, as: UTF8.self)
+
+    var actions: [InjectAction] = []
+    var time: Double = 0
+
+    for (offset, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+        let lineNo = offset + 1
+        var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // "#" starts a comment: strip it and everything after it.
+        if let hash = line.firstIndex(of: "#") {
+            line = String(line[line.startIndex..<hash]).trimmingCharacters(in: .whitespaces)
+        }
+        if line.isEmpty { continue }
+
+        // Everything after the first space is the command's argument; for
+        // `key` that argument is typed verbatim, spaces included.
+        let parts = line.split(separator: " ", maxSplits: 1)
+        let command = String(parts[0])
+        let argument = parts.count > 1 ? String(parts[1]) : ""
+
+        switch command {
+        case "wait":
+            guard let seconds = Double(argument), seconds.isFinite, seconds >= 0 else {
+                injectError(path, lineNo, "invalid wait duration '\(argument)' (expected non-negative seconds)")
+            }
+            time += seconds
+            actions.append(InjectAction(time: time, kind: .wait(seconds: seconds)))
+        case "key":
+            guard !argument.isEmpty else {
+                injectError(path, lineNo, "key needs characters (e.g. 'key ls -l\\n')")
+            }
+            let decoded = decodeKeyEscapes(argument, path: path, lineNo: lineNo)
+            for ch in decoded where keyPlan(for: ch) == nil {
+                injectError(path, lineNo, "cannot type '\(ch)' (no key for it on the mapped US keyboard)")
+            }
+            actions.append(InjectAction(time: time, kind: .key(text: decoded)))
+        case "move":
+            let coords = argument.split(separator: " ").map(String.init)
+            guard coords.count == 2,
+                  let x = Double(coords[0]), let y = Double(coords[1]),
+                  x.isFinite, y.isFinite,
+                  x >= 0, y >= 0,
+                  x < Double(guestScreenWidth), y < Double(guestScreenHeight)
+            else {
+                injectError(path, lineNo, "invalid move '\(argument)' (expected 'move <x> <y>' within 0..<\(guestScreenWidth), 0..<\(guestScreenHeight))")
+            }
+            actions.append(InjectAction(time: time, kind: .move(x: x, y: y)))
+        case "down" where argument.isEmpty:
+            actions.append(InjectAction(time: time, kind: .mouseDown))
+        case "up" where argument.isEmpty:
+            actions.append(InjectAction(time: time, kind: .mouseUp))
+        case "click" where argument.isEmpty:
+            actions.append(InjectAction(time: time, kind: .click))
+        case "down", "up", "click":
+            injectError(path, lineNo, "unexpected '\(argument)' after \(command)")
+        default:
+            injectError(path, lineNo, "unknown action '\(command)' (expected wait, key, move, down, up or click)")
+        }
+    }
+
+    return actions
+}
+
+// --inject-dry-run: parse the script and echo the schedule without booting a
+// VM, so the parser and its timing arithmetic can be pinned by unit tests.
+private func dryRunInjectScript(at path: String) {
+    for action in parseInjectScript(at: path) {
+        print(action.dryRunLine)
+    }
 }
 
 // MARK: - Terminal Raw Mode
@@ -273,13 +503,16 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
 
 // MARK: - GUI Window
 
-private func runGuiWindow(vm: VZVirtualMachine) -> Never {
+// One AppKit window around the scanout: visible for --gui, kept off screen
+// for --inject, whose synthesized events still need a view living in a
+// window to be delivered through.
+private func runAppWindow(vm: VZVirtualMachine, options: Options, injectActions: [InjectAction]) -> Never {
     MainActor.assumeIsolated {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(options.enableGui ? .regular : .accessory)
 
         let view = VZVirtualMachineView()
-        view.capturesSystemKeys = true
+        view.capturesSystemKeys = options.enableGui
         view.virtualMachine = vm
 
         let window = NSWindow(
@@ -290,13 +523,187 @@ private func runGuiWindow(vm: VZVirtualMachine) -> Never {
         )
         window.title = "Malix"
         window.contentView = view
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        app.activate(ignoringOtherApps: true)
+
+        if options.enableGui {
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+        }
+
+        if !injectActions.isEmpty {
+            startInputReplay(view: view, window: window, actions: injectActions)
+        }
 
         app.run()
     }
     exit(0)
+}
+
+// MARK: - Input Replay
+
+private final class InputReplayState {
+    var mouseLocation: NSPoint = .zero    // view coordinates
+    var mouseButtonIsDown = false
+}
+
+// Deliver the parsed --inject actions the way a user's input arrives: AppKit
+// events handed straight to VZVirtualMachineView, which turns keyDown /
+// mouseDown / ... into USB HID reports for the VM's keyboard and pointer.
+// The actions run on the main queue at their absolute times; when the script
+// ends the VM keeps running as a normal headless guest.
+private func startInputReplay(view: VZVirtualMachineView, window: NSWindow, actions: [InjectAction]) {
+    guard !actions.isEmpty else { return }
+
+    let state = InputReplayState()
+    state.mouseLocation = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+
+    writeStderr("malix-vm: replaying \(actions.count) input action(s)\n")
+    let start = DispatchTime.now()
+    for action in actions {
+        DispatchQueue.main.asyncAfter(deadline: start + action.time) {
+            perform(action, view: view, window: window, state: state)
+        }
+    }
+}
+
+private func perform(_ action: InjectAction, view: VZVirtualMachineView, window: NSWindow, state: InputReplayState) {
+    switch action.kind {
+    case .wait:
+        break   // pacing only; nothing to deliver
+    case .key(let text):
+        for character in text {
+            typeCharacter(character, view: view, window: window)
+        }
+    case .move(let x, let y):
+        state.mouseLocation = viewLocation(x: x, y: y, in: view)
+        let drag = state.mouseButtonIsDown
+        guard let event = mouseEvent(
+            drag ? .leftMouseDragged : .mouseMoved,
+            at: state.mouseLocation,
+            clickCount: 0,
+            pressure: 0,
+            window: window
+        ) else { return }
+        if drag {
+            view.mouseDragged(with: event)
+        } else {
+            view.mouseMoved(with: event)
+        }
+    case .mouseDown:
+        state.mouseButtonIsDown = true
+        sendMouseButton(.leftMouseDown, at: state.mouseLocation, view: view, window: window)
+    case .mouseUp:
+        state.mouseButtonIsDown = false
+        sendMouseButton(.leftMouseUp, at: state.mouseLocation, view: view, window: window)
+    case .click:
+        // A click is one action: button down then up in the same turn.
+        state.mouseButtonIsDown = true
+        sendMouseButton(.leftMouseDown, at: state.mouseLocation, view: view, window: window)
+        state.mouseButtonIsDown = false
+        sendMouseButton(.leftMouseUp, at: state.mouseLocation, view: view, window: window)
+    }
+}
+
+private func typeCharacter(_ character: Character, view: VZVirtualMachineView, window: NSWindow) {
+    guard let plan = keyPlan(for: character) else { return }   // parser rejects unknown characters
+    let modifiers: NSEvent.ModifierFlags = plan.needsShift ? .shift : []
+
+    if plan.needsShift {
+        // kVK_Shift, so the guest sees the modifier the way a real keyboard
+        // reports it: its own down/up around the character.
+        sendKeyEvent(.keyDown, keyCode: 0x38, characters: "", ignoringModifiers: "",
+                     modifiers: .shift, view: view, window: window)
+    }
+    sendKeyEvent(.keyDown, keyCode: plan.keyCode,
+                 characters: eventText(for: character),
+                 ignoringModifiers: unshiftedText(for: character),
+                 modifiers: modifiers, view: view, window: window)
+    sendKeyEvent(.keyUp, keyCode: plan.keyCode,
+                 characters: eventText(for: character),
+                 ignoringModifiers: unshiftedText(for: character),
+                 modifiers: modifiers, view: view, window: window)
+    if plan.needsShift {
+        sendKeyEvent(.keyUp, keyCode: 0x38, characters: "", ignoringModifiers: "",
+                     modifiers: [], view: view, window: window)
+    }
+}
+
+// What a real key event carries in `characters`: Return reports "\r", the
+// rest report themselves.  The key code stays the routing signal; these only
+// keep the event faithful.
+private func eventText(for character: Character) -> String {
+    character == "\n" ? "\r" : String(character)
+}
+
+private func unshiftedText(for character: Character) -> String {
+    if let lower = character.lowercased().first, lower != character {
+        return String(lower)
+    }
+    return String(character)
+}
+
+private func sendKeyEvent(_ type: NSEvent.EventType, keyCode: UInt16, characters: String,
+                          ignoringModifiers: String, modifiers: NSEvent.ModifierFlags,
+                          view: VZVirtualMachineView, window: NSWindow) {
+    let event = NSEvent.keyEvent(
+        with: type,
+        location: .zero,
+        modifierFlags: modifiers,
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber,
+        context: nil,
+        characters: characters,
+        charactersIgnoringModifiers: ignoringModifiers,
+        isARepeat: false,
+        keyCode: keyCode
+    )
+    guard let event else {
+        writeStderr("malix-vm: warning: could not synthesize a \(type) event\n")
+        return
+    }
+    if type == .keyDown {
+        view.keyDown(with: event)
+    } else {
+        view.keyUp(with: event)
+    }
+}
+
+// The script's pixels count from the top-left corner of the guest screen;
+// NSView coordinates count from the bottom-left unless the view is flipped.
+private func viewLocation(x: Double, y: Double, in view: NSView) -> NSPoint {
+    let point = NSPoint(x: CGFloat(x), y: CGFloat(y))
+    guard !view.isFlipped else { return point }
+    return NSPoint(x: point.x, y: max(0, view.bounds.height - point.y))
+}
+
+private func mouseEvent(_ type: NSEvent.EventType, at location: NSPoint,
+                        clickCount: Int, pressure: Float, window: NSWindow) -> NSEvent? {
+    NSEvent.mouseEvent(
+        with: type,
+        location: location,
+        modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber,
+        context: nil,
+        eventNumber: 0,
+        clickCount: clickCount,
+        pressure: pressure
+    )
+}
+
+private func sendMouseButton(_ type: NSEvent.EventType, at location: NSPoint,
+                             view: VZVirtualMachineView, window: NSWindow) {
+    let isDown = type == .leftMouseDown
+    guard let event = mouseEvent(type, at: location, clickCount: 1,
+                                 pressure: isDown ? 1.0 : 0.0, window: window) else {
+        writeStderr("malix-vm: warning: could not synthesize a \(type) event\n")
+        return
+    }
+    if isDown {
+        view.mouseDown(with: event)
+    } else {
+        view.mouseUp(with: event)
+    }
 }
 
 // MARK: - Signal Handling
@@ -332,8 +739,21 @@ private func installSignalHandlers(for vm: VZVirtualMachine) -> [DispatchSourceS
 private func run() -> Never {
     let options = parseArguments(CommandLine.arguments)
 
+    // --inject-dry-run never boots a VM: parse, print the schedule, exit.
+    // It runs before any VM setup so it works as a pure parser unit test.
+    if let dryRunPath = options.injectDryRunPath {
+        dryRunInjectScript(at: dryRunPath)
+        exit(0)
+    }
+
     guard VZVirtualMachine.isSupported else {
         fail("Virtualization.framework is not supported on this host")
+    }
+
+    // Parse before the VM starts, so a bad script fails fast with exit code 2.
+    var injectActions: [InjectAction] = []
+    if let injectPath = options.injectScriptPath {
+        injectActions = parseInjectScript(at: injectPath)
     }
 
     let configuration: VZVirtualMachineConfiguration
@@ -360,8 +780,8 @@ private func run() -> Never {
         }
     }
 
-    if options.enableGui {
-        runGuiWindow(vm: vm)
+    if options.enableGui || options.injectScriptPath != nil {
+        runAppWindow(vm: vm, options: options, injectActions: injectActions)
     }
 
     withExtendedLifetime((vm, delegate, signalSources)) {
