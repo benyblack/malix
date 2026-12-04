@@ -42,10 +42,18 @@ static ssize_t input_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
     return input_read(dst, len);
 }
 
+static uint32_t input_dev_poll(void *priv) {
+    (void)priv;
+    return input_poll_events();
+}
+
 void input_register(const char *name) {
     (void)name;
     if (!input_node) {
         vfs_register_dev("input", input_dev_read, NULL, NULL, NULL);
+        /* poll()/select() on /dev/input reports only real events; the
+         * callback also services poll-driven producers on every scan */
+        vfs_dev_set_poll("input", input_dev_poll);
         input_node = true;
     }
 }

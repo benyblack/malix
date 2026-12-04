@@ -103,6 +103,10 @@ void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
     for (uint32_t i = 0; i < 32U; i++) {
         b->pci_irq_map[i] = bi->pci_irq_map[i];
     }
+    if (bi->bootargs[0] != '\0') {
+        strncpy(b->cmdline, bi->bootargs, sizeof(b->cmdline) - 1);
+        b->cmdline[sizeof(b->cmdline) - 1] = '\0';
+    }
     if (bi->timer_irq != 0) {
         b->timer_irq = bi->timer_irq;
     }

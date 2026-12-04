@@ -790,6 +790,20 @@ static void undef_macro(char *name) {
     }
 }
 
+/* -D definitions are made again for every translation unit (compile_unit
+ * clears the macro table) */
+static char *cmdline_defs[128];
+static int    n_cmdline_defs;
+
+static void add_cmdline_macro(char *def);
+
+static void record_cmdline_macro(char *def) {
+    add_cmdline_macro(def);
+    if (n_cmdline_defs < 128) {
+        cmdline_defs[n_cmdline_defs++] = xstrdup(def);
+    }
+}
+
 static Token *copy_token(Token *t) {
     Token *n = (Token *)xcalloc(1, sizeof(Token));
     *n = *t;
@@ -4346,6 +4360,7 @@ static void declaration(Token **rest, Token *t,
                 if (!is_extern) {
                     /* completes an earlier extern declaration of the same object */
                     existing->is_extern_proto = false;
+                    existing->is_definition = true;
                 }
                 if (has_init) {
                     gvar_apply_init(existing, &t, false);
@@ -4402,7 +4417,10 @@ static void declaration(Token **rest, Token *t,
             } else if (!existing) {
                 Obj *var = create_gvar(name->str, ty);
                 var->is_static = is_static;
+                /* "extern T x;" only declares: some other translation unit
+                 * defines it ("extern T x = e;" is a definition) */
                 var->is_extern_proto = is_extern && !has_init;
+                var->is_definition = !var->is_extern_proto;
                 if (has_init) {
                     t = probe;
                     gvar_apply_init(var, &t, false);
@@ -6924,8 +6942,18 @@ static void compile_unit(char *src_path, char *obj_path) {
     out_secs[OSEC_BSS].flags = SHF_ALLOC | SHF_WRITE;
     out_secs[OSEC_BSS].align = 8;
 
+    /* The preprocessor starts over with every translation unit.  A macro or
+     * a #pragma once file left over from the previous file would skip a
+     * header here: its include guard is still defined. */
+    memset(macro_tab, 0, sizeof(macro_tab));
+    n_once_files = 0;
+    incl_depth = 0;
+
     enter_scope();
     seed_builtin_macros();
+    for (int i = 0; i < n_cmdline_defs; i++) {
+        add_cmdline_macro(cmdline_defs[i]);
+    }
     Token *root = tokenize(src_path);
     root = preprocess(root);
     parse_program(root);
@@ -8248,9 +8276,9 @@ int main(int argc, char **argv) {
             }
         } else if (strncmp(a, "-D", 2) == 0) {
             if (a[2]) {
-                add_cmdline_macro(a + 2);
+                record_cmdline_macro(a + 2);
             } else if (i + 1 < argc) {
-                add_cmdline_macro(argv[++i]);
+                record_cmdline_macro(argv[++i]);
             }
         } else if (a[0] == '-' && a[1] != '\0') {
             dprintf(STDERR_FILENO, "mcc: unknown option '%s'\n", a);
@@ -8266,13 +8294,15 @@ int main(int argc, char **argv) {
         dprintf(STDERR_FILENO, "usage: mcc [-c] [-o out] [-Idir] [-Ddef] <input.c|input.o>...\n");
         return 1;
     }
+    if (compile_only && ninputs > 1) {
+        dprintf(STDERR_FILENO, "mcc: -c with -o takes one input file\n");
+        return 1;
+    }
 
     /* default include search dirs (after -I dirs) */
     add_inc_dir((char *)"/include");
     add_inc_dir((char *)"/usr/include");
     add_inc_dir((char *)"include");
-
-    seed_builtin_macros();
 
     char *objs[80];
     int nobjs = 0;
@@ -8286,12 +8316,12 @@ int main(int argc, char **argv) {
             if (!first_src) {
                 first_src = in;
             }
-            /* compile to a temp object next to the output */
+            /* one temporary object per source, next to the output */
             char *tmp;
             if (compile_only) {
                 tmp = xstrdup((char *)out_path);
             } else {
-                tmp = strcat2(out_path, ".tmpobj");
+                tmp = strcat2(strcat2((char *)out_path, i2s(i)), ".tmpobj");
             }
             compile_unit(in, tmp);
             if (!compile_only) {
