@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
-"""End-to-end VirtIO-GPU framebuffer + VirtIO-Input test for Malix."""
+"""End-to-end VirtIO-GPU framebuffer + VirtIO-Input test for Malix.
 
+Covers the pinned 640x480 scanout, the raycaster whole-frame path, the
+FBIO_BLIT/FBIO_FLUSH_RECT quadrant path, live keyboard events, and
+monitor-injected absolute-pointer + button events reaching /dev/input
+from a second virtio-input device (the tablet).
+"""
+
+import json
 import os
 import pty
 import select
@@ -37,6 +44,20 @@ def monitor_cmd(sock_path: str, cmd: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
+def qmp_cmd(sock_path: str, cmd: tuple[str, dict]) -> None:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    s.recv(4096)  # greeting
+    s.sendall((json.dumps({"execute": "qmp_capabilities"}) + "\n").encode("ascii"))
+    s.recv(4096)
+    s.sendall((json.dumps({"execute": cmd[0], "arguments": cmd[1]}) + "\n").encode("ascii"))
+    time.sleep(0.3)
+    resp = s.recv(65536).decode("utf-8", errors="replace")
+    s.close()
+    assert '"return"' in resp, f"QMP {cmd[0]} failed: {resp}"
+
+
 def parse_ppm(path: str) -> tuple[int, int, bytes]:
     data = open(path, "rb").read()
     lines = []
@@ -56,6 +77,11 @@ def parse_ppm(path: str) -> tuple[int, int, bytes]:
     return w, h, pixels
 
 
+def pixel_at(pixels: bytes, w: int, x: int, y: int) -> tuple[int, int, int]:
+    off = (y * w + x) * 3
+    return (pixels[off], pixels[off + 1], pixels[off + 2])
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <build/malix.elf>", file=sys.stderr)
@@ -63,8 +89,9 @@ def main() -> int:
 
     kernel_elf = sys.argv[1]
     mon_sock = "/tmp/malix_gpu_mon.sock"
+    qmp_sock = "/tmp/malix_gpu_qmp.sock"
     ppm_path = "/tmp/malix_gpu_screen.ppm"
-    for p in (mon_sock, ppm_path):
+    for p in (mon_sock, qmp_sock, ppm_path):
         if os.path.exists(p):
             os.unlink(p)
 
@@ -80,8 +107,11 @@ def main() -> int:
         "-display", "none",
         "-serial", "stdio",
         "-monitor", f"unix:{mon_sock},server,nowait",
-        "-device", "virtio-gpu-device",
+        "-qmp", f"unix:{qmp_sock},server,nowait",
+        # Pin the mode so the 640x480 assertions below stay exact
+        "-device", "virtio-gpu-device,xres=640,yres=480",
         "-device", "virtio-keyboard-device",
+        "-device", "virtio-tablet-device",
         "-kernel", kernel_elf,
     ]
     proc = subprocess.Popen(
@@ -111,11 +141,12 @@ def main() -> int:
             time.sleep(0.001)
 
     try:
-        print("[test-gpu] Booting Malix with virtio-gpu + virtio-keyboard...")
+        print("[test-gpu] Booting Malix with virtio-gpu + virtio-keyboard + virtio-tablet...")
         boot = read_until("malix:/# ", timeout=15.0)
         assert "[gpu]  virtio-gpu 640x480x32 BGRA framebuffer ready (/dev/fb0)" in boot, boot
         assert "[inp]  virtio-input event device ready (/dev/input" in boot, boot
-        print("[pass] virtio-gpu 640x480x32 and virtio-input probed and initialized")
+        assert "[inp]  virtio-input event device 1 ready (/dev/input" in boot, boot
+        print("[pass] virtio-gpu pinned 640x480x32; both virtio-input devices probed")
 
         send("gfx")
         out = read_until("malix:/# ", timeout=12.0)
@@ -133,8 +164,7 @@ def main() -> int:
         total_samples = 0
         for y in range(0, h, 4):
             for x in range(0, w, 4):
-                off = (y * w + x) * 3
-                rgb = (pixels[off], pixels[off + 1], pixels[off + 2])
+                rgb = pixel_at(pixels, w, x, y)
                 colors.add(rgb)
                 if rgb != (0, 0, 0):
                     non_black += 1
@@ -145,13 +175,71 @@ def main() -> int:
         print(f"[pass] QEMU screendump verified: {w}x{h}, {len(colors)} distinct colors, "
               f"{non_black}/{total_samples} non-black samples")
 
-        # Verify virtio-keyboard event arrives via /dev/input
-        send("gfx --input")
+        # Verify virtio-keyboard event arrives via /dev/input.  A sendkey
+        # delivers press + release (each followed by EV_SYN), so read all
+        # four to leave the ring empty for the next stage.
+        send("gfx --input 4")
         time.sleep(0.3)
         monitor_cmd(mon_sock, "sendkey a")
         inp_out = read_until("malix:/# ", timeout=8.0)
         assert "[input] type=1 code=30 value=1" in inp_out, f"unexpected input:\n{inp_out}"
         print("[pass] virtio-input received live keyboard event (EV_KEY KEY_A press)")
+
+        # FBIO_BLIT + FBIO_FLUSH_RECT: four coloured quadrants, sampled at
+        # each quadrant's centre (no whole-frame write happens in this mode)
+        send("gfx --blit")
+        out = read_until("malix:/# ", timeout=12.0)
+        assert "[gfx] blitted 2x2 quadrants over 640x480 via FBIO_BLIT" in out, out
+        if os.path.exists(ppm_path):
+            os.unlink(ppm_path)
+        monitor_cmd(mon_sock, f"screendump {ppm_path}")
+        assert os.path.exists(ppm_path), "screendump file not created"
+        w2, h2, pixels2 = parse_ppm(ppm_path)
+        assert (w2, h2) == (640, 480), f"expected 640x480, got {w2}x{h2}"
+        expected = {
+            (w2 // 4, h2 // 4): (0xDC, 0x26, 0x26),          # red   (top left)
+            (3 * w2 // 4, h2 // 4): (0x22, 0xC5, 0x5E),      # green (top right)
+            (w2 // 4, 3 * h2 // 4): (0x3B, 0x82, 0xF6),      # blue  (bottom left)
+            (3 * w2 // 4, 3 * h2 // 4): (0xF5, 0xF5, 0xF5),  # white (bottom right)
+        }
+        tol = 8
+        for (sx, sy), want in expected.items():
+            got = pixel_at(pixels2, w2, sx, sy)
+            assert all(abs(got[i] - c) <= tol for i, c in enumerate(want)), (
+                f"quadrant centre ({sx},{sy}): expected ~{want}, got {got}"
+            )
+        print("[pass] FBIO_BLIT + FBIO_FLUSH_RECT quadrants sampled correct colors")
+
+        # Monitor-injected absolute pointer + button events reach /dev/input
+        # from the tablet (the second virtio-input device): two moves
+        # (EV_ABS X/Y + EV_SYN each), a press and a release = 10 events
+        send("gfx --input 10")
+        time.sleep(1.5)
+
+        def abs_move(x: int, y: int) -> tuple[str, dict]:
+            return ("input-send-event", {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": x}},
+                {"type": "abs", "data": {"axis": "y", "value": y}},
+            ]})
+
+        qmp_cmd(qmp_sock, abs_move(16384, 16384))
+        qmp_cmd(qmp_sock, abs_move(24000, 8000))
+        qmp_cmd(qmp_sock, ("input-send-event",
+                           {"events": [{"type": "btn", "data": {"down": True, "button": "left"}}]}))
+        qmp_cmd(qmp_sock, ("input-send-event",
+                           {"events": [{"type": "btn", "data": {"down": False, "button": "left"}}]}))
+        inp_out = read_until("malix:/# ", timeout=12.0)
+        for needle in (
+            "[input] type=3 code=0 value=16384",  # EV_ABS ABS_X
+            "[input] type=3 code=1 value=16384",  # EV_ABS ABS_Y
+            "[input] type=3 code=0 value=24000",
+            "[input] type=3 code=1 value=8000",
+            "[input] type=1 code=272 value=1",    # EV_KEY BTN_LEFT press
+            "[input] type=1 code=272 value=0",    # EV_KEY BTN_LEFT release
+        ):
+            assert needle in inp_out, f"missing {needle!r} in mouse event output:\n{inp_out}"
+        assert "[fail]" not in inp_out, inp_out
+        print("[pass] virtio-tablet delivered monitor-injected ABS moves and BTN_LEFT")
 
         send("poweroff")
         proc.wait(timeout=10.0)
@@ -163,7 +251,7 @@ def main() -> int:
         if proc.poll() is None:
             proc.kill()
         os.close(master_fd)
-        for p in (mon_sock, ppm_path):
+        for p in (mon_sock, qmp_sock, ppm_path):
             if os.path.exists(p):
                 os.unlink(p)
 

@@ -9,6 +9,7 @@
 #include "mmu.h"
 #include "net.h"
 #include "pagecache.h"
+#include "poll.h"
 #include "proc.h"
 #include "psci.h"
 #include "smp.h"
@@ -706,6 +707,49 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = (int64_t)timer_uptime_ms();
         break;
 
+    case SYS_POLL: {
+        /* poll(fds, nfds, timeout_ms): timeout < 0 waits forever,
+         * 0 scans once; shares the readiness core with the Linux ABI */
+        int nfds = (int)a1;
+        if (nfds < 0 || nfds > NOFILE * 2) {
+            ret = -EINVAL;
+            break;
+        }
+        int scan = nfds < NOFILE ? nfds : NOFILE;
+        struct pollfd *pfds = scan > 0
+            ? (struct pollfd *)kmalloc((size_t)scan * sizeof(*pfds)) : NULL;
+        if (scan > 0 && !pfds) {
+            ret = -ENOMEM;
+            break;
+        }
+        if (scan > 0 && copy_from_user(p, pfds, a0,
+                                       (size_t)scan * sizeof(*pfds)) < 0) {
+            kfree(pfds);
+            ret = -EFAULT;
+            break;
+        }
+        uint64_t deadline = 0;
+        if ((int64_t)a2 >= 0) {
+            int timeout_ms = (int)a2;
+            if (timeout_ms > 0) {
+                uint64_t ns = (uint64_t)timeout_ms * 1000000UL;
+                uint64_t tick_ns = 1000000000UL / TIMER_HZ;
+                deadline = timer_ticks() + (ns + tick_ns - 1UL) / tick_ns;
+            } else {
+                deadline = timer_ticks(); /* 0: a single non-blocking scan */
+            }
+        }
+        ret = poll_wait(p, pfds, scan, deadline);
+        if (scan > 0) {
+            if (copy_to_user(p, a0, pfds, (size_t)scan * sizeof(*pfds)) < 0 &&
+                ret >= 0) {
+                ret = -EFAULT;
+            }
+            kfree(pfds);
+        }
+        break;
+    }
+
     case SYS_SOCKET: {
         struct socket *s = sock_create((int)a0, (int)a1, (int)a2);
         if (!s) {
@@ -797,6 +841,37 @@ void syscall_dispatch(struct trap_frame *tf) {
     case SYS_RECV:
         ret = sys_read(p, (int)a0, a1, (size_t)a2);
         break;
+
+    case SYS_BIND_PATH:
+    case SYS_CONNECT_PATH: {
+        /* bind_path(fd, name) / connect_path(fd, name): AF_UNIX stream
+         * sockets under a kernel-internal name; copied in from user */
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd) ||
+            proc_get_file(p, fd)->type != FT_SOCK) {
+            ret = -EBADF;
+            break;
+        }
+        /* Room above UNIX_PATH_MAX so an over-long name reaches
+         * sock_bind_unix as a length error, not a silent truncation */
+        char name[UNIX_PATH_MAX + 4];
+        int crc = copy_str_from_user(p, name, a1, sizeof(name));
+        if (crc == -EINVAL) {
+            ret = -ENAMETOOLONG; /* no NUL inside the window: too long */
+            break;
+        }
+        if (crc < 0) {
+            ret = crc; /* -EFAULT: unmapped user memory */
+            break;
+        }
+        struct socket *s = proc_get_file(p, fd)->sock;
+        if (num == SYS_BIND_PATH) {
+            ret = sock_bind_unix(s, name);
+        } else {
+            ret = sock_connect_unix(s, name);
+        }
+        break;
+    }
 
     case SYS_PING: {
         uint32_t rtt = 0;
