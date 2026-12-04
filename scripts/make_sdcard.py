@@ -100,7 +100,11 @@ def needs_lfn(name):
 
 def dir_entry(name, first_cluster, size, is_dir):
     """Directory records for one file: LFN slots first, then the 8.3
-    entry.  Fixed timestamp 1980-01-01 00:00 keeps output deterministic."""
+    entry.  Slot layout matches Linux vfat_build_slots()/mtools: the
+    highest sequence number is stored first carrying the 0x40 flag, then
+    descending slots, then the short entry.  Slot i always holds name
+    characters (i-1)*13+1..i*13.  Fixed timestamp 1980-01-01 keeps output
+    deterministic."""
     short11 = to_83(name)
     ent = bytearray(32)
     ent[0:11] = short11.encode("ascii")
@@ -117,7 +121,8 @@ def dir_entry(name, first_cluster, size, is_dir):
         csum = lfn_checksum(short11.encode("ascii"))
         for i in range(n, 0, -1):  # highest sequence number first
             chunk = bytearray(32)
-            chunk[0] = i | 0x40 if i == 1 else i  # 0x40 marks seq 1
+            chunk[0] = i | 0x40 if i == n else i  # 0x40 marks the sequence
+                                                  # start (highest slot first)
             chunk[11] = 0x0F                       # ATTR_LONG_NAME
             chunk[12] = 0
             chunk[13] = csum
@@ -131,6 +136,14 @@ def dir_entry(name, first_cluster, size, is_dir):
     return out
 
 
+def volume_label_entry(label="MALIXBOOT  "):
+    e = bytearray(32)
+    e[0:11] = label.encode("ascii")
+    e[11] = 0x08  # ATTR_VOLUME_ID
+    struct.pack_into("<H", e, 24, 0x0021)
+    return bytes(e)
+
+
 def dot_entries(self_head, parent_head):
     """The '.' and '..' entries every subdirectory starts with."""
     ents = bytearray()
@@ -138,6 +151,8 @@ def dot_entries(self_head, parent_head):
         e = bytearray(32)
         e[0:11] = name
         e[11] = 0x10
+        struct.pack_into("<H", e, 22, 0)
+        struct.pack_into("<H", e, 24, 0x0021)
         struct.pack_into("<H", e, 26, head & 0xFFFF)
         struct.pack_into("<H", e, 20, (head >> 16) & 0xFFFF)
         ents += e
@@ -234,10 +249,12 @@ class FatImage:
             self.cluster_data[cl] = padded[i * cbytes:(i + 1) * cbytes]
         return clusters[0]
 
-    def make_dir(self, entries, dots=None):
+    def make_dir(self, entries, dots=None, label=None):
         """Build a directory cluster chain (or, for a FAT12/16 root, a raw
         entry blob).  entries: list of (name, cluster, size, is_dir)."""
         blob = bytearray(dots) if dots else bytearray()
+        if label:
+            blob += volume_label_entry(label)  # first entry of the root only
         for name, cl, size, is_dir in sorted(entries):
             blob += b"".join(dir_entry(name, cl, size, is_dir))
         if self.fat_bits == FAT32:
@@ -262,12 +279,12 @@ class FatImage:
         struct.pack_into("<H", bs, 26, 255)   # heads (informational)
         struct.pack_into("<I", bs, 28, 0)     # hidden sectors
         if self.fat_bits == FAT32:
-            struct.pack_into("<I", bs, 36, self.fat_sectors)  # FAT size
-            struct.pack_into("<H", bs, 40, 0)                 # ext flags
-            struct.pack_into("<H", bs, 42, 0)                 # FS version
+            struct.pack_into("<I", bs, 36, self.fat_sectors)   # FAT size
+            struct.pack_into("<H", bs, 40, 0)                  # ext flags
+            struct.pack_into("<H", bs, 42, 0)                  # FS version
             struct.pack_into("<I", bs, 44, self.root_cluster)  # root cluster
             struct.pack_into("<H", bs, 48, 1)                  # FSInfo sector
-            struct.pack_into("<H", bs, 52, 6)                  # backup boot
+            struct.pack_into("<H", bs, 50, 6)                  # backup boot
             bs[64] = 0x80                                      # drive number
             bs[66] = 0x29                                      # ext boot sig
             struct.pack_into("<I", bs, 67, 0x4D414C49)         # volume id
@@ -308,10 +325,11 @@ class FatImage:
         img[0:SECTOR] = bs
         if self.fat_bits == FAT32:
             fsinfo = bytearray(SECTOR)
-            struct.pack_into("<I", fsinfo, 0, 0x52526441)
+            struct.pack_into("<I", fsinfo, 0, 0x41615252)  # lead signature
             struct.pack_into("<I", fsinfo, 484, 0x61417272)
-            struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
-            struct.pack_into("<I", fsinfo, 492, 0xFFFFFFFF)
+            free = self.total_clusters - (self.next_free - 2)
+            struct.pack_into("<I", fsinfo, 488, free)     # free clusters
+            struct.pack_into("<I", fsinfo, 492, self.next_free)
             struct.pack_into("<I", fsinfo, 508, 0xAA550000)
             img[1 * SECTOR:2 * SECTOR] = fsinfo
             img[6 * SECTOR:7 * SECTOR] = bs
@@ -390,12 +408,13 @@ def main():
     docs_head = fat.alloc_chain(docs_blob)
     files.append(("docs", docs_head, 0, True))
 
-    root_blob = fat.make_dir(files)
+    root_blob = fat.make_dir(files, label="MALIXBOOT  ")
     if fat_bits == FAT32:
         fat.root_cluster = root_blob
-        patch_dots(fat, docs_head, root_blob)
-    # FAT12/16: the parent of /boot/docs is the fixed root area, so '..'
-    # keeps first cluster 0 (the classic convention).
+    # The parent of /boot/docs is the root directory: per convention (and
+    # mtools/dosfstools behaviour, required by fsck.fat) '..' stores first
+    # cluster 0 when the parent is the root.
+    patch_dots(fat, docs_head, 0)
 
     # --- Write the image (sparse: seek to each piece, never a full buffer) -
     with open(args.out, "wb") as f:
@@ -439,10 +458,16 @@ def main():
                     hf.write("Hello from the Malix SD card ext2 partition.\n")
                 with open(os.path.join(rootdir, "notes", "readme.md"), "w") as rf:
                     rf.write("# /disk notes\n\nStored on partition 2 (ext2).\n")
+                env = dict(os.environ)
+                # Deterministic ext2: fixed UUID, hash seed and mkfs time.
+                env["E2FSPROGS_FAKE_TIME"] = "1234567890"
+                malix_uuid = "4d414c49-414c-4958-4d41-4c4958424f4f"
                 subprocess.run(
                     ["mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q",
+                     "-U", malix_uuid, "-E", f"hash_seed={malix_uuid}",
                      "-d", rootdir, ext2_path],
                     check=True,
+                    env=env,
                 )
                 # Stream-copy, skipping all-zero chunks so large (SDHC-size)
                 # partitions keep the output file sparse.
