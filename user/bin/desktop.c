@@ -131,11 +131,6 @@ static uint64_t now_ms(void) {
     return (uint64_t)uptime_ms();
 }
 
-/* Clients speak 0x00RRGGBB; the framebuffer wants blue in the low byte */
-static uint32_t rgb2bgr(uint32_t rgb) {
-    return ((rgb & 0xFFu) << 16) | (rgb & 0xFF00u) | ((rgb >> 16) & 0xFFu);
-}
-
 static int imin(int a, int b) { return a < b ? a : b; }
 static int imax(int a, int b) { return a > b ? a : b; }
 static int64_t imin64(int64_t a, int64_t b) { return a < b ? a : b; }
@@ -284,8 +279,8 @@ static void dirty_panel(void) {
 static void paint_win(int wi, const struct rect *clip) {
     struct win *w = &wins[wi];
     int ww = win_w(wi), wh = win_h(wi);
-    fill_px(canvas, (int)sw, (int)sh, w->ox, w->oy, ww, wh, rgb2bgr(C_BORDER), clip);
-    uint32_t bar = rgb2bgr(wi == focus ? C_FOCUSED : C_UNFOCUSED);
+    fill_px(canvas, (int)sw, (int)sh, w->ox, w->oy, ww, wh, C_BORDER, clip);
+    uint32_t bar = wi == focus ? C_FOCUSED : C_UNFOCUSED;
     fill_px(canvas, (int)sw, (int)sh, w->ox + 1, w->oy + 1, ww - 2, TITLE_H, bar, clip);
     int maxch = (ww - 2 - 5 - CLOSE_BOX - 8) / 8;
     int tl = (int)strlen(w->title);
@@ -293,11 +288,11 @@ static void paint_win(int wi, const struct rect *clip) {
         tl = imax(maxch, 0);
     }
     text_px(canvas, (int)sw, (int)sh, w->ox + 5, w->oy + 3, w->title, tl,
-            rgb2bgr(C_TITLETEXT), clip);
+            C_TITLETEXT, clip);
     struct rect cb;
     win_close_box(wi, &cb);
-    fill_px(canvas, (int)sw, (int)sh, cb.x, cb.y, cb.w, cb.h, rgb2bgr(C_CLOSE), clip);
-    outline_px(canvas, (int)sw, (int)sh, cb.x, cb.y, cb.w, cb.h, rgb2bgr(C_BORDER), clip);
+    fill_px(canvas, (int)sw, (int)sh, cb.x, cb.y, cb.w, cb.h, C_CLOSE, clip);
+    outline_px(canvas, (int)sw, (int)sh, cb.x, cb.y, cb.w, cb.h, C_BORDER, clip);
     /* the client's own pixels */
     int cx = win_client_x(wi), cy = win_client_y(wi);
     for (int r = 0; r < w->ch; r++) {
@@ -348,24 +343,24 @@ static int panel_list(int *order) {
 }
 
 static void paint_panel(const struct rect *clip) {
-    fill_px(canvas, (int)sw, (int)sh, 0, 0, (int)sw, PANEL_H, rgb2bgr(C_PANEL), clip);
+    fill_px(canvas, (int)sw, (int)sh, 0, 0, (int)sw, PANEL_H, C_PANEL, clip);
     fill_px(canvas, (int)sw, (int)sh, 0, 2, MENU_BTN_W, PANEL_H - 4,
-            rgb2bgr(C_MENUBTN), clip);
-    text_px(canvas, (int)sw, (int)sh, 7, 3, "Menu", 4, rgb2bgr(C_PANELTEXT), clip);
+            C_MENUBTN, clip);
+    text_px(canvas, (int)sw, (int)sh, 7, 3, "Menu", 4, C_PANELTEXT, clip);
     int order[MAX_WIN];
     int n = panel_list(order);
     for (int k = 0; k < n; k++) {
         struct rect r;
         task_rect(k, n, &r);
         uint32_t col = (order[k] == focus) ? C_FOCUSED : C_UNFOCUSED;
-        fill_px(canvas, (int)sw, (int)sh, r.x, r.y, r.w, r.h, rgb2bgr(col), clip);
+        fill_px(canvas, (int)sw, (int)sh, r.x, r.y, r.w, r.h, col, clip);
         int maxch = (r.w - 6) / 8;
         const char *t = wins[order[k]].title;
         int tl = (int)strlen(t);
         if (tl > maxch) {
             tl = imax(maxch, 0);
         }
-        text_px(canvas, (int)sw, (int)sh, r.x + 3, 3, t, tl, rgb2bgr(C_PANELTEXT), clip);
+        text_px(canvas, (int)sw, (int)sh, r.x + 3, 3, t, tl, C_PANELTEXT, clip);
     }
     /* uptime as hh:mm:ss (the kernel has no wall clock) */
     char ub[9];
@@ -382,7 +377,7 @@ static void paint_panel(const struct rect *clip) {
     ub[6] = (char)('0' + ss / 10);
     ub[7] = (char)('0' + ss % 10);
     ub[8] = 0;
-    text_px(canvas, (int)sw, (int)sh, (int)sw - 72, 3, ub, 8, rgb2bgr(C_PANELTEXT), clip);
+    text_px(canvas, (int)sw, (int)sh, (int)sw - 72, 3, ub, 8, C_PANELTEXT, clip);
 }
 
 static void menu_entry_rect(int i, struct rect *r) {
@@ -394,21 +389,21 @@ static void menu_entry_rect(int i, struct rect *r) {
 
 static void paint_menu(const struct rect *clip) {
     fill_px(canvas, (int)sw, (int)sh, 0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8,
-            rgb2bgr(C_POPUP), clip);
+            C_POPUP, clip);
     outline_px(canvas, (int)sw, (int)sh, 0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8,
-               rgb2bgr(C_BORDER), clip);
+               C_BORDER, clip);
     for (int i = 0; i < MENU_ITEMS; i++) {
         struct rect r;
         menu_entry_rect(i, &r);
         text_px(canvas, (int)sw, (int)sh, r.x + 4, r.y, menu_names[i],
-                (int)strlen(menu_names[i]), rgb2bgr(C_PANELTEXT), clip);
+                (int)strlen(menu_names[i]), C_PANELTEXT, clip);
     }
 }
 
 /* Repaint one region of the canvas: wallpaper, windows bottom-up, panel,
  * then the open menu on top */
 static void repaint_region(const struct rect *clip) {
-    fill_px(canvas, (int)sw, (int)sh, 0, 0, (int)sw, (int)sh, rgb2bgr(C_WALLPAPER), clip);
+    fill_px(canvas, (int)sw, (int)sh, 0, 0, (int)sw, (int)sh, C_WALLPAPER, clip);
     for (int k = 0; k < nz; k++) {
         int wi = zorder[k];
         if (rects_touch(clip, wins[wi].ox, wins[wi].oy, win_w(wi), win_h(wi))) {
@@ -456,7 +451,7 @@ static void cursor_compose(int *vw, int *vh) {
     for (int r = 0; r < h; r++) {
         const char *art = cursor_art[r];
         for (int c = 0; c < w; c++) {
-            cur_buf[r * CUR_W + c] = rgb2bgr(art[c] == 'X' ? 0x000000u : C_CURSOR);
+            cur_buf[r * CUR_W + c] = art[c] == 'X' ? 0x000000u : C_CURSOR;
         }
     }
     *vw = w;
@@ -677,7 +672,7 @@ static void client_fill(int ci, const struct gui_req *r) {
     if (x1 <= x0 || y1 <= y0) {
         return;
     }
-    uint32_t col = rgb2bgr(r->color);
+    uint32_t col = r->color;
     for (int y = y0; y < y1; y++) {
         uint32_t *row = w->pix + (size_t)y * w->cw;
         for (int x = x0; x < x1; x++) {
@@ -696,7 +691,7 @@ static void client_text(int ci, const struct gui_req *r, const uint8_t *payload)
     }
     /* transparent background; characters outside 0x20..0x7E are skipped */
     text_px(w->pix, w->cw, w->ch, r->a, r->b, (const char *)payload, n,
-            rgb2bgr(r->color), NULL);
+            r->color, NULL);
     int x0 = imax(r->a, 0);
     int y0 = imax(r->b, 0);
     int x1 = (int)imin64((int64_t)r->a + (int64_t)n * 8, w->cw);
