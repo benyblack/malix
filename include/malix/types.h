@@ -29,6 +29,13 @@ typedef uint32_t mode_t;
 
 #define FD_CLOEXEC   1
 
+/* fcntl() commands (the Linux values) */
+#define F_DUPFD     0
+#define F_GETFD     1
+#define F_SETFD     2
+#define F_GETFL     3
+#define F_SETFL     4
+
 /* File types */
 #define FT_NONE    0
 #define FT_FILE    1

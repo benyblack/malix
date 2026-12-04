@@ -59,6 +59,9 @@
 #define SYS_BIND_PATH    58
 #define SYS_CONNECT_PATH 59
 
+/* Descriptor flags */
+#define SYS_FCNTL        60
+
 /* poll(): wait on several file descriptors at once */
 #define POLLIN      0x0001U
 #define POLLPRI     0x0002U

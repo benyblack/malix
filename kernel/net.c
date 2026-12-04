@@ -1748,6 +1748,10 @@ static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
                 spin_unlock_irqrestore(&net_lock, daif);
                 continue;
             }
+            if (space == 0) {
+                spin_unlock_irqrestore(&net_lock, daif);
+                return -EAGAIN; /* non-blocking and the peer's ring is full */
+            }
             size_t n = len < space ? len : space;
             for (size_t i = 0; i < n; i++) {
                 peer->rx_buf[peer->rx_wpos % SOCK_RX_CAP] = ((const uint8_t *)buf)[i];
