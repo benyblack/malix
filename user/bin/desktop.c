@@ -1527,6 +1527,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (bind_path(sfd, GUI_SOCKET) < 0) {
+        /* the name is taken: a desktop is already running (any bind
+         * failure means we cannot serve, and this is the honest message) */
         dprintf(STDERR_FILENO, "desktop: another desktop is running (%s)\n", GUI_SOCKET);
         return 1;
     }
