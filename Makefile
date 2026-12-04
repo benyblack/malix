@@ -124,7 +124,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob \
+        test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
@@ -198,6 +198,9 @@ test-dyn: build
 
 test-python: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-python
+
+test-bootstrap: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-bootstrap
 
 mcc-host: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make mcc-host
@@ -286,6 +289,10 @@ test-dyn: $(KERNEL_ELF)
 test-python: $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF) --smp4
+
+# Self-hosting: boot the system and rebuild the compiler on it
+test-bootstrap: $(KERNEL_ELF) $(MCC_HOST)
+	python3 scripts/test_bootstrap.py $(KERNEL_ELF) $(MCC_HOST)
 
 # mcc-host: the same compiler as a native Linux binary, a cross-compiler for
 # the Malix target (tools/mcc-host is the freestanding runtime it runs on)
