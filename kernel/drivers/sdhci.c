@@ -198,8 +198,10 @@ void sdhci_identify_probe(struct sdhci_host *h) {
 }
 
 /* Board bring-up: probe the two BCM2711 controllers in order and run the
- * SD identification sequence on whichever one has a card. */
+ * SD identification sequence on whichever one has a card.  Only the
+ * raspi4b board has these controllers; other boards never probe them. */
 void sdhci_early_probe(void) {
+#if defined(BOARD_RASPI4B)
     static struct sdhci_host hosts[2];
 
     static const struct {
@@ -218,4 +220,7 @@ void sdhci_early_probe(void) {
             sdhci_identify_probe(&hosts[i]);
         }
     }
+#else
+    /* Not a BCM2711 board: nothing to probe. */
+#endif
 }

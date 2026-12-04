@@ -93,6 +93,7 @@ KERNEL_C_SRCS := \
 	kernel/smp.c \
 	kernel/mm.c \
 	kernel/pagecache.c \
+	kernel/blkdev.c \
 	kernel/vm.c \
 	kernel/kmalloc.c \
 	kernel/trap.c \

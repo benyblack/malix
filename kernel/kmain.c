@@ -1,4 +1,5 @@
 #include "arch.h"
+#include "blkdev.h"
 #include "board.h"
 #include "ext2.h"
 #include "fdt.h"
@@ -125,6 +126,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     futex_init();
     poll_init();
     procfs_init();
+    blkdev_init();
     virtio_probe_all();
     virtio_blk_init();
 #if defined(BOARD_RASPI4B)

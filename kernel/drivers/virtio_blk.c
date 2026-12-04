@@ -1,5 +1,6 @@
 #include "virtio_blk.h"
 #include "arch.h"
+#include "blkdev.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "spinlock.h"
@@ -38,6 +39,19 @@ static inline void blk_mb(void) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* blkdev front for the virtio-blk volume (priv unused: single device) */
+static int vblk_blkdev_read(void *priv, uint64_t sector, uint32_t count,
+                            void *buf) {
+    (void)priv;
+    return virtio_blk_read(sector, count, buf);
+}
+
+static int vblk_blkdev_write(void *priv, uint64_t sector, uint32_t count,
+                             const void *buf) {
+    (void)priv;
+    return virtio_blk_write(sector, count, buf);
+}
+
 int virtio_blk_init(void) {
     spin_init(&blk_lock);
     blk_dev      = NULL;
@@ -72,6 +86,14 @@ int virtio_blk_init(void) {
             (blk_capacity * (uint64_t)VIRTIO_BLK_SECTOR_SIZE) / 1024UL,
             dev->version,
             dev->irq);
+
+    /* Expose the volume through the blkdev layer and parse its MBR, if any. */
+    struct blkdev *bd = blkdev_register("vblk0", blk_capacity,
+                                        vblk_blkdev_read, vblk_blkdev_write,
+                                        NULL);
+    if (bd) {
+        blkdev_scan_partitions(bd);
+    }
     return 0;
 }
 
@@ -82,6 +104,7 @@ bool virtio_blk_present(void) {
 uint64_t virtio_blk_capacity_sectors(void) {
     return blk_capacity;
 }
+
 
 static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_write) {
     size_t bytes = (size_t)count * VIRTIO_BLK_SECTOR_SIZE;
