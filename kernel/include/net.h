@@ -35,6 +35,12 @@ ssize_t        sock_send_nb(struct socket *s, const void *buf, size_t len);
 ssize_t        sock_recv(struct socket *s, void *buf, size_t len);
 ssize_t        sock_recv_nb(struct socket *s, void *buf, size_t len);
 uint32_t       sock_poll_events(struct socket *s);
+/* AF_NETLINK (NETLINK_ROUTE): answers RTM_GETADDR with the one IPv4
+ * address, which is what glibc's getaddrinfo() needs to conclude that the
+ * host has no IPv6.  Bind assigns the port id (0 = the caller's fallback). */
+int            sock_netlink_bind(struct socket *s, uint32_t pid, uint32_t fallback_pid);
+uint32_t       sock_netlink_pid(const struct socket *s);
+
 /* AF_UNIX SOCK_STREAM socketpair (no path sockets): two connected ends */
 int            sock_pair_create(struct socket **a_out, struct socket **b_out);
 /* Wake the poll engine after a socket state change (data, space, connect,
