@@ -44,7 +44,9 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
                           the USB keyboard + pointing input devices
       --gui               Open a native macOS window showing the Malix
                           virtio-gpu framebuffer (implies --gpu; the window
-                          sends keyboard and pointer events to the VM)
+                          sends keyboard and pointer events to the VM; unless
+                          --cmdline is given, the kernel command line gains
+                          " desktop" so init starts the desktop)
       -h, --help          Show this help message and exit
     """
     if let data = (usage + "\n").data(using: .utf8) {
@@ -59,6 +61,7 @@ private struct Options {
     var initrdPath: String?
     var diskPaths: [String] = []
     var cmdline: String = "console=hvc0"
+    var cmdlineUserSpecified = false
     var cpus: Int = 2
     var memoryMiB: UInt64 = 128
     var enableNet: Bool = false
@@ -92,6 +95,7 @@ private func parseArguments(_ args: [String]) -> Options {
             options.diskPaths.append(requireValue(for: arg))
         case "--cmdline":
             options.cmdline = requireValue(for: arg)
+            options.cmdlineUserSpecified = true
         case "--cpus":
             let raw = requireValue(for: arg)
             guard let count = Int(raw), count > 0 else {
@@ -115,6 +119,13 @@ private func parseArguments(_ args: [String]) -> Options {
             fail("unknown option: '\(arg)' (use --help for usage)", exitCode: 2)
         }
         index += 1
+    }
+
+    // --gui asks the guest for the desktop: init reads /proc/cmdline and
+    // starts it when it finds the token.  A user-supplied command line is
+    // left alone.  Flag order does not matter, hence the post-parse append.
+    if options.enableGui && !options.cmdlineUserSpecified {
+        options.cmdline += " desktop"
     }
 
     return options
