@@ -1196,8 +1196,13 @@ void sock_close(struct socket *s) {
     spin_unlock_irqrestore(&net_lock, daif);
     if (peer) {
         proc_wakeup(peer);
-        poll_wake();
     }
+    /* Also wake sleepers parked on the closing socket itself: a unix
+     * writer blocks on the peer's channel (recv frees the space there)
+     * and accept blocks on the listener, so both would hang if their
+     * counterpart just closed */
+    proc_wakeup(s);
+    poll_wake();
 
     if (send_fin) {
         tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
