@@ -140,6 +140,7 @@ static uint32_t rgb2bgr(uint32_t rgb) {
 
 static int imin(int a, int b) { return a < b ? a : b; }
 static int imax(int a, int b) { return a > b ? a : b; }
+static int64_t imin64(int64_t a, int64_t b) { return a < b ? a : b; }
 
 static int win_w(int wi) { return wins[wi].cw + 2; }
 static int win_h(int wi) { return wins[wi].ch + TITLE_H + 2; }
@@ -663,8 +664,14 @@ static void req_err(int ci, int32_t err) {
 
 static void client_fill(int ci, const struct gui_req *r) {
     struct win *w = &wins[clients[ci].win];
+    if (r->c < 0 || r->d < 0) {
+        return;
+    }
+    /* 64-bit intermediates: a hostile client can send huge coordinates */
+    int64_t fx1 = (int64_t)r->a + r->c;
+    int64_t fy1 = (int64_t)r->b + r->d;
     int x0 = imax(r->a, 0), y0 = imax(r->b, 0);
-    int x1 = imin(r->a + (int)r->c, w->cw), y1 = imin(r->b + (int)r->d, w->ch);
+    int x1 = (int)imin64(fx1, w->cw), y1 = (int)imin64(fy1, w->ch);
     if (x1 <= x0 || y1 <= y0) {
         return;
     }
@@ -690,8 +697,8 @@ static void client_text(int ci, const struct gui_req *r, const uint8_t *payload)
             rgb2bgr(r->color), NULL);
     int x0 = imax(r->a, 0);
     int y0 = imax(r->b, 0);
-    int x1 = imin(r->a + n * 8, w->cw);
-    int y1 = imin(r->b + 16, w->ch);
+    int x1 = (int)imin64((int64_t)r->a + (int64_t)n * 8, w->cw);
+    int y1 = (int)imin64((int64_t)r->b + 16, w->ch);
     if (x1 > x0 && y1 > y0) {
         dirty_add(win_client_x(clients[ci].win) + x0, win_client_y(clients[ci].win) + y0,
                   x1 - x0, y1 - y0);
@@ -926,19 +933,20 @@ static int key_char(uint16_t code) {
 }
 
 static void handle_key(uint16_t code, int val) {
-    /* track the modifiers first: they colour both this key and later ones */
+    /* track the modifiers first: they colour both this key and later ones
+     * (count presses and releases only; a repeat must not pile up) */
     if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) {
-        kb_shift += val ? 1 : -1;
+        kb_shift += val == 1 ? 1 : (val == 0 ? -1 : 0);
         if (kb_shift < 0) {
             kb_shift = 0;
         }
     } else if (code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL) {
-        kb_ctrl += val ? 1 : -1;
+        kb_ctrl += val == 1 ? 1 : (val == 0 ? -1 : 0);
         if (kb_ctrl < 0) {
             kb_ctrl = 0;
         }
     } else if (code == KEY_LEFTALT || code == KEY_RIGHTALT) {
-        kb_alt += val ? 1 : -1;
+        kb_alt += val == 1 ? 1 : (val == 0 ? -1 : 0);
         if (kb_alt < 0) {
             kb_alt = 0;
         }

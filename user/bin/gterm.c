@@ -251,6 +251,7 @@ static void alt_set(int on) {
         scx_s = tcx;
         scy_s = tcy;
         sat_s = cur_at;
+        alt_active = 1; /* first: blank the alt screen, not the main one */
         for (int r = 0; r < ROWS; r++) {
             blank_row(r);
         }
@@ -261,8 +262,8 @@ static void alt_set(int on) {
         tcx = scx_s;
         tcy = scy_s;
         cur_at = sat_s;
+        alt_active = 0;
     }
-    alt_active = on;
     view_home();
     wrap_pending = 0;
     mark_all();
@@ -446,8 +447,13 @@ static void feed(const char *buf, int n) {
             }
             break;
         case ST_CSI:
-            if (c >= '0' && c <= '9') {
-                cur_param = cur_param * 10 + (c - '0');
+            if (c == 0x1Bu) {
+                st = ST_ESC; /* a new escape aborts the sequence */
+            } else if (c >= '0' && c <= '9') {
+                /* clamped: a runaway parameter must not overflow */
+                if (cur_param < 100000) {
+                    cur_param = cur_param * 10 + (c - '0');
+                }
             } else if (c == ';') {
                 if (nparams < 16) {
                     params[nparams++] = cur_param;
