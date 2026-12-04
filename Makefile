@@ -125,7 +125,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) \
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run \
         test test-ext2 test-net test-gpu test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-vm test-vm-full test-vmjob test-bootstrap \
-        mcc-host test-all \
+        mcc-host test-mcc-native test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -204,6 +204,9 @@ test-bootstrap: build
 
 mcc-host: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make mcc-host
+
+test-mcc-native: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc-native
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -312,6 +315,10 @@ $(MCC_HOST): $(BUILD_DIR)/obj/user/bin/mcc.o $(BUILD_DIR)/obj/host/rt_linux.o $(
 	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-z,noexecstack -o $@ $^
 	@ls -lh $@
 
+# Every tests/mcc/*.c built by mcc-host and by gcc, run natively: same output
+test-mcc-native: $(MCC_HOST)
+	python3 scripts/test_mcc_native.py --mcc $(MCC_HOST)
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -325,7 +332,7 @@ test-raspi4:
 	$(MAKE) BOARD=raspi4b build
 	python3 scripts/test_raspi4.py build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-fdt test-image test-raspi4
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
