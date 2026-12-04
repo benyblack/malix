@@ -118,6 +118,8 @@ def dump_file(disk, path):
 
 
 class Session:
+    checks = 0  # numbers the status files of run_checked
+
     def __init__(self, kernel, disk):
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
@@ -161,10 +163,18 @@ class Session:
         return self.read_until("malix:/# ", timeout=timeout)
 
     def run_checked(self, cmd, timeout=CMD_TIMEOUT):
-        """Run 'cmd && echo @OK@'; the sentinel only follows a zero status."""
-        self.send(cmd + " && echo @OK@")
+        """Run 'cmd' and fail unless it exits with status 0.
+
+        The status travels through a file, then is read back as a second
+        command.  The shell echoes every typed line, so a sentinel echoed
+        straight to the terminal would also show up in that echo and the
+        check could not fail."""
+        Session.checks += 1
+        marker = "/tmp/.exited-zero%d" % Session.checks
+        self.send("%s && /bin/echo clean > %s" % (cmd, marker))
         out = self.read_until("malix:/# ", timeout=timeout)
-        if "@OK@" not in out:
+        status = self.run("/bin/cat %s ; /bin/rm %s" % (marker, marker))
+        if "clean" not in status:
             raise AssertionError("command failed: %s\n%s" % (cmd, out[-600:]))
         return out
 
