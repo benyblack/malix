@@ -299,6 +299,15 @@ static void test_named_sockets(void) {
         close(l);
         return;
     }
+    /* Readiness is the accept queue itself: once accept took the only
+     * connection the listener is quiet again (a stale POLLIN would make a
+     * server accept in a busy loop) */
+    pf.revents = 0;
+    if (poll(&pf, 1, 100) == 0) {
+        ok("unix: the listener is no longer readable once accept took the connection");
+    } else {
+        fail("unix: listener still reports POLLIN after accept");
+    }
     if (send(c, "ping", 4) != 4) {
         fail("unix: client send failed");
     } else {

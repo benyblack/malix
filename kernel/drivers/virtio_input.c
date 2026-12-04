@@ -11,7 +11,14 @@
  * the input core (input.c), which owns /dev/input.  Events arrive as Linux
  * evdev records and are passed through unchanged, EV_SYN included.  Each
  * device gets its own event queue, DMA page and IRQ handler; the devices
- * share the one input ring, so readers see a single merged event stream. */
+ * share the one input ring, so readers see a single merged event stream.
+ *
+ * The device keeps a report (everything up to EV_SYN) and hands it over
+ * whole, one buffer per event -- or not at all: a report longer than the
+ * free buffers is dropped before this driver sees it.  INPUT_DMA_SLOTS is
+ * that bound, far above a real report (a key is 2 events, a pointer move
+ * 3); a host that floods the queue with larger reports loses them by
+ * design, while small reports keep flowing before and after. */
 
 #define VIRTIO_INPUT_MAX_DEVS 4U
 #define INPUT_DMA_SLOTS       32U

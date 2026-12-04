@@ -288,6 +288,42 @@ def main() -> int:
         assert int(m.group(1)) >= 50, f"only {m.group(1)} events through the storm:\n{storm_out[-600:]}"
         print(f"[pass] input storm: {m.group(1)} events read while the device flooded the queue, guest alive")
 
+        # The same flood with nobody reading: the queue holds 255 events
+        # (INPUT_RING_CAP - 1), the excess is dropped, and what comes later
+        # still arrives -- an overflow costs events, never delivery.  A flood
+        # has to be built of small reports: the device hands one report over
+        # whole or not at all, and has 32 buffers for it
+        s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s2.settimeout(5.0)
+        s2.connect(qmp_sock)
+        s2.recv(4096)
+        s2.sendall(b'{"execute":"qmp_capabilities"}\n')
+        s2.recv(4096)
+        for i in range(300):
+            v = (i * 131) % 32768
+            s2.sendall((json.dumps({"execute": "input-send-event", "arguments": {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": v}},
+                {"type": "abs", "data": {"axis": "y", "value": 32767 - v}}]}}) + "\n").encode("ascii"))
+        s2.close()
+        time.sleep(4.0)
+        send("gfx --input-nb 1000")
+        flood_out = read_until("malix:/# ", timeout=60.0)
+        flood_lines = [ln for ln in flood_out.splitlines() if "[input]" in ln]
+        assert len(flood_lines) == 256 and flood_lines[-1].endswith("nothing waiting (EAGAIN)"), (
+            f"an unread flood should leave exactly 255 events, then EAGAIN:\n"
+            f"{len(flood_lines)} [input] lines; last: {flood_lines[-1:]}\n{flood_out[-500:]}")
+        print("[pass] an unread flood leaves 255 queued events, then EAGAIN (excess dropped)")
+        qmp_cmd(qmp_sock, abs_move(4096, 4096))
+        qmp_cmd(qmp_sock, abs_move(20480, 20480))
+        send("gfx --input-nb 10")
+        after_out = read_until("malix:/# ", timeout=12.0)
+        ev_lines = [ln.split("] ", 1)[1].strip() for ln in after_out.splitlines() if "[input] type=" in ln]
+        assert ev_lines == ["type=3 code=0 value=4096", "type=3 code=1 value=4096",
+                            "type=0 code=0 value=0", "type=3 code=0 value=20480",
+                            "type=3 code=1 value=20480", "type=0 code=0 value=0"], (
+            f"events after the overflow are not the two fresh moves:\n{after_out[-800:]}")
+        print("[pass] input still arrives after the overflow: the next two moves, exact")
+
         send("poweroff")
         proc.wait(timeout=10.0)
         assert proc.returncode == 0

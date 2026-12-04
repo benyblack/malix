@@ -18,6 +18,7 @@ PASS_LINES = [
     "[pass] poll: quiet pty master times out",
     "[pass] poll: pty master reports POLLIN after a slave write",
     "[pass] unix: bind_path + listen + connect_path, listener polls readable",
+    "[pass] unix: the listener is no longer readable once accept took the connection",
     "[pass] unix: data flows both ways after accept",
     "[pass] unix: connect_path to an unknown name fails with ECONNREFUSED",
     "[pass] unix: a second bind_path on the same name fails",
