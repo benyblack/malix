@@ -755,6 +755,21 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     return 0;
 }
 
+/* Plug a poll readiness callback into a registered device, found by its
+ * /dev name (drivers register the node before their poll handler exists). */
+void vfs_dev_set_poll(const char *name, dev_poll_fn poll_fn) {
+    if (!name || !*name) {
+        return;
+    }
+    spin_lock(&fs_lock);
+    struct inode *dev_dir = find_child(fs_root(), "dev");
+    struct inode *in = dev_dir ? find_child(dev_dir, name) : NULL;
+    if (in && in->type == FT_DEV && in->dev) {
+        in->dev->poll = poll_fn;
+    }
+    spin_unlock(&fs_lock);
+}
+
 /* Built-in character devices: /dev/console, /dev/null, /dev/zero */
 
 static ssize_t console_dev_read(void *priv, uint32_t off, void *dst, size_t len) {
