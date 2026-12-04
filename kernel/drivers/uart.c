@@ -174,7 +174,19 @@ void uart_handle_irq(void) {
     }
     uart_drain_hw_locked();
     if (uart_use_pl011) {
-        mmio_write32(UART_ICR, UART_INT_RX | UART_INT_RT);
+        /* The receive interrupt announces an event, not a level: QEMU's
+         * PL011 raises it when the FIFO fill level reaches the trigger, so
+         * a character arriving between the drain and the clear is cleared
+         * with the interrupt and no later arrival raises it again (the
+         * console then never reads another byte).  Look once more after
+         * the clear and keep draining until the FIFO stays empty. */
+        for (;;) {
+            mmio_write32(UART_ICR, UART_INT_RX | UART_INT_RT);
+            if (mmio_read32(UART_FR) & UART_FR_RXFE) {
+                break;
+            }
+            uart_drain_hw_locked();
+        }
     }
     spin_unlock_irqrestore(&uart_rx_lock, daif);
 }
