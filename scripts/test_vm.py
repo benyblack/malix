@@ -146,17 +146,18 @@ def verify_inject_dry_run(launcher: str) -> None:
             [launcher, "--inject-dry-run", path], capture_output=True, text=True
         )
         expected = [
-            "0.000 wait 0.500",
+            "0.500 wait 0.500",
             "0.500 key uname -a\\n",
             "0.500 move 512 384",
             "0.500 click",
+            "1.500 wait 1.000",
             "1.500 down",
             "1.500 up",
         ]
         got = [ln for ln in res.stdout.splitlines() if ln]
         assert res.returncode == 0, f"--inject-dry-run failed: {res.returncode}\n{res.stderr}"
         assert got == expected, f"unexpected --inject-dry-run output:\n{res.stdout}"
-        print("[pass] --inject-dry-run schedule (6 actions, absolute times)")
+        print("[pass] --inject-dry-run schedule (7 actions, absolute times)")
 
         bad = os.path.join(tmp, "bad.txt")
         with open(bad, "w", encoding="utf-8") as f:

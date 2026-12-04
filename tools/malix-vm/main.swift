@@ -186,7 +186,9 @@ private struct InjectAction {
     let kind: Kind
 
     // One stable line for --inject-dry-run: the absolute time plus the action
-    // as it will be performed (escapes re-encoded so the output stays one line).
+    // as it will be performed (escapes re-encoded so the output stays one
+    // line).  A wait prints the clock after its pause, which is when the
+    // actions behind it fire.
     var dryRunLine: String {
         let clock = String(format: "%.3f", time)
         switch kind {
