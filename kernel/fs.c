@@ -1367,6 +1367,9 @@ void fs_close(struct file *f) {
             pipe->used = false;
         }
         spin_unlock(&pipe_lock);
+        /* EOF for readers (last writer gone) / EPIPE+POLLOUT for writers is
+         * a poll event: a select() on the pipe must rescan */
+        poll_wake();
     }
     if (type == FT_SOCK && sock) {
         sock_close(sock);

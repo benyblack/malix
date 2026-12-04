@@ -975,7 +975,9 @@ static uint32_t epoll_item_events(struct linux_epoll *ep, int idx,
 
 /* Shared poll/pselect core over a KERNEL-side pollfd array.
  * deadline_tick: absolute tick deadline or 0 = forever.
- * Returns number of ready fds, 0 on timeout, or -EINTR. */
+ * Returns number of ready fds, 0 on timeout, or -EINTR.
+ * Like Linux, POLLERR/POLLHUP/POLLNVAL are reported even when not asked
+ * for (a hung-up pty master wakes a select() that watches POLLIN only). */
 static int64_t linux_poll_kernel(struct proc *p, struct linux_pollfd *pfds,
                                  int nfds, uint64_t deadline_tick) {
     struct fdtable *ft = p->fdtab;
@@ -984,7 +986,7 @@ static int64_t linux_poll_kernel(struct proc *p, struct linux_pollfd *pfds,
         int ready = 0;
         for (int i = 0; i < nfds; i++) {
             uint32_t ev = poll_file_events(ft, pfds[i].fd);
-            pfds[i].revents = (int16_t)(ev & (pfds[i].events | POLLNVAL));
+            pfds[i].revents = (int16_t)(ev & (pfds[i].events | POLL_ALWAYS));
             if (pfds[i].revents != 0) {
                 ready++;
             }
@@ -2076,9 +2078,6 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 swapped = true;
             }
         }
-        kprintf("[pseldbg] pselect n=%d deadline=%lx swapped=%d fd=%d ev=%x\n",
-                n, deadline, swapped, n > 0 ? pfds[0].fd : -1,
-                n > 0 ? pfds[0].events : 0);
         if (n > 0) {
             ret = linux_poll_kernel(p, pfds, n, deadline);
         } else {
@@ -2088,13 +2087,14 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (swapped) {
             sig_set_blocked(p, saved_blocked, SIG_SETMASK);
         }
-        /* Map ready events back into the fd_sets */
+        /* Map ready events back into the fd_sets (a hangup or error makes a
+         * fd both readable and writable, as select(2) does) */
         if (ret >= 0 && n > 0) {
             memset(rs, 0, sizeof(rs));
             memset(ws, 0, sizeof(ws));
             for (int i = 0; i < n; i++) {
-                if (pfds[i].revents & POLLIN)  rs[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
-                if (pfds[i].revents & POLLOUT) ws[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
+                if (pfds[i].revents & POLL_SELECT_READ)  rs[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
+                if (pfds[i].revents & POLL_SELECT_WRITE) ws[pfds[i].fd / 8] |= (uint8_t)(1U << (pfds[i].fd % 8));
             }
             if (a1) copy_to_user(p, a1, rs, 8);
             if (a2) copy_to_user(p, a2, ws, 8);

@@ -19,6 +19,11 @@ struct file;
 #define POLLWRNORM  0x0100U
 #define POLLWRBAND  0x0200U
 #define POLLRDHUP   0x2000U
+/* Always reported in revents, whether requested or not (Linux poll(2)) */
+#define POLL_ALWAYS (POLLERR | POLLHUP | POLLNVAL)
+/* select(2) readability/writability sets: hangup and error count as both */
+#define POLL_SELECT_READ  (POLLIN | POLLRDNORM | POLLRDBAND | POLL_ALWAYS)
+#define POLL_SELECT_WRITE (POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR)
 
 /* True-blocking readiness engine: pollers scan, then sleep on a shared
  * channel until any pollable object reports a state change.  Wakers must
