@@ -37,7 +37,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - The Linux ABI layer implements the syscalls the Debian binaries above call, not the whole Linux surface; a program that steps outside it fails at that call.
 - `/proc` is small: with no `/proc/<pid>/stat`, programs that scan it (busybox `ps`, `pidof`) list nothing. Malix's own `ps` does not depend on it.
 - `ext2` is the only writable filesystem; the FAT boot partition on the Raspberry Pi is read-only.
-- The self-hosting loop closes for the compiler, not for the C library: `ulibc` is still built by gcc on the host (details in the Self-hosting section).
+- The self-hosting loop closes for the compiler, not for the rest of the system: the C library's runtime and the kernel are still built by gcc on the host (details in the Self-hosting section).
 - On the Raspberry Pi 4B only the QEMU path is tested; nothing has been verified against physical hardware.
 - The desktop is small by design (no window resize or minimise, text and solid rectangles only, no wall clock): see the desktop section.
 
@@ -117,18 +117,20 @@ There is no display inside Docker, so `make test-desktop` runs the headless form
 | `raspi4b` | `build-raspi4b/` | `0x00080000` / `0x00000000` | GIC-400 v2 (`0xFF841000`) | PL011 (`0xFE201000`, IRQ 153) | Spin-table (`0xD8+`) |
 | `applevz` | `build-applevz/` | `0x70000000` / `0x70000000` | GICv3 (`0x10000000`/`0x10010000`) | VirtIO-PCI Modern (`0x40000000` ECAM, IRQ 69) | PSCI (`hvc`) |
 
-## Self-hosting: Malix rebuilds itself on itself (`make mcc-host`, `make test-bootstrap`, `make test-mcc-native`)
+## Self-hosting: Malix rebuilds itself on itself (`make mcc-host`, `make test-bootstrap`, `make test-mcc-native`, `make test-as`)
 
 Malix ships a C compiler, and the compiler is written in the C it compiles. Inside a running Malix, `/bin/mcc` compiles every userland program from the sources carried in the image, and it compiles itself into a second-generation compiler that, given the same source again, produces a byte-identical third one.
 
 ### The compiler (`user/bin/mcc.c`)
 
-A single freestanding file of about 8,800 lines, written on top of `ulibc` and runnable two ways: as `/bin/mcc` inside Malix and as a native Linux binary (`make mcc-host`). Pipeline: preprocessor, lexer, typed AST, AArch64 code generation, a standard ELF64 relocatable object, then an integrated linker that turns the object plus the runtime in `/lib/mcc` (`crt0.o`, `syscall.o`, `ulibc.o`, built by gcc on the host) into a static Malix executable (entry `_start`, image base `0x400000`).
+A single freestanding file of about 13,100 lines, written on top of `ulibc` and runnable two ways: as `/bin/mcc` inside Malix and as a native Linux binary (`make mcc-host`). Pipeline: preprocessor, lexer, typed AST, AArch64 code generation, an assembler for `.S` files and for the `__asm__` statements of C, a standard ELF64 relocatable object, then an integrated linker that turns the object plus the runtime in `/lib/mcc` (`crt0.o`, `syscall.o`, `ulibc.o`, built by gcc on the host) into a static Malix executable (entry `_start`, image base `0x400000`).
 
 - **Preprocessor**: `#include`, object-like and function-like macros with `#`, `##`, nested calls and self-reference, variadic macros (`__VA_ARGS__`, GNU `, ## __VA_ARGS__`), `#if`/`#ifdef`/`#elif` with typed constant expressions and `defined`, `#error`, `#pragma once`, `__FILE__`/`__LINE__`.
 - **Declarations**: `char`, `short`, `int`, `long`, `unsigned`, `_Bool`, pointers, arrays of any dimension, structs, unions, enums, typedefs, function pointers in every position, `const`/`volatile`/`restrict`, `static`/`extern` at file and block scope, initializers with brace elision and designators, flexible array members, `_Static_assert`, compound literals, `__attribute__((packed))`, `__attribute__((aligned))`, `__attribute__((noreturn))`, and `offsetof` in constant expressions.
 - **Statements and expressions**: C89 control flow plus declarations in `for`; the usual operators with C's integer promotions and usual arithmetic conversions, 64-bit arithmetic, comparisons that respect signedness.
 - **Calls**: the AAPCS64 integer convention — eight arguments in registers, the rest on the stack, variadic calls and variadic definitions (`va_list` from `stdarg.h`).
+- **Assembler**: a `.S` file meets the preprocessor first, then the instruction encoder, and the object is byte for byte what GNU `as` makes of it: the sections and their alignment, the `$x` and `$d` symbols that mark code and data, the symbol table with the sharing of its strings, literal pools, relocations against a section or a symbol. The directives are those of Malix's own assembly (`.section`, `.text`/`.data`/`.bss`/`.rodata`, `.align`/`.p2align`/`.balign` with a fill and a maximum, `.space`/`.zero`/`.skip`, `.byte` to `.quad`, `.ascii`/`.asciz`/`.string`, `.equ`/`.set` and `name = value`, `.global`/`.globl`, `.type`, `.size`, `.macro`/`.endm`, `.incbin`, `.ltorg`, `.inst`), the instructions some 70 kinds in the forms the kernel writes. Everything else is an error.
+- **Inline assembly**: `__asm__` or `asm`, with `volatile` or without. An operand is a general register: `"r"` to read, `"=r"` or `"=&r"` to write, `"+r"` or `"+&r"` for both; `%2` names its x register and `%w2` its w register; numeric labels (`1:`, `1b`, `1f`) belong to one statement; `;` separates statements; `memory`, `cc` and register clobbers are accepted. Every statement is emitted where it stands. Not supported: `asm goto`, any constraint but `r`, named operands, a symbol in the template (a value goes through an operand), more than eight operands, clobbering `x29`, `x30` or `sp`.
 - **Not supported**: floating point, bit-fields, variable-length arrays, anonymous struct/union members, K&R definitions. Code generation is a plain stack machine with no optimization beyond constant folding.
 
 ### What is in the image
@@ -143,7 +145,7 @@ mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
 
 ### What the tests prove
 
-- **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 108 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
+- **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 109 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
 - **`make test-bootstrap`** (`scripts/test_bootstrap.py`) boots Malix and checks the story on the target:
   1. `/bin/mcc` compiles a program to an object and an executable.
   2. `/bin/mcc` compiles `/src/mcc.c` into `mcc2`; `mcc2` compiles it into `mcc3`; `cmp` on Malix finds the two identical.
@@ -152,9 +154,11 @@ mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
   5. The workload leaks no pages and the machine powers off cleanly.
   6. On the host, the images read back from the disk are byte for byte what `mcc-host` builds from the same sources, and `readelf` confirms the executable layout.
 
-Under QEMU TCG on an Apple Silicon host the two self-compiles take about 1.5 and 3 minutes.
+     Under QEMU TCG on an Apple Silicon host the two self-compiles take about 1.5 and 3 minutes.
+- **`make test-as`** (`scripts/test_as.py`): the assembler against GNU `as`. Every record of `tests/asm/probes.txt` — 143 small files, each pinning one behaviour of GNU `as`: where `$x` and `$d` go, how a gap is padded, what a section's alignment becomes, where a literal pool lands, how a symbol difference resolves, what `.incbin` does — the eight themed files of `tests/asm` (moves, arithmetic, loads and stores, branches, system instructions, relocations, literal pools, and directives with the preprocessor and `.macro`), and Malix's own assembly files, `boot.S` once for each board, are assembled both ways, and every object must be the same bytes.
+- **`make test-mcc-kernel`** (`scripts/test_mcc_kernel.py`): every C source of the kernel, with `ulibc.c`, compiles with `mcc` for each of the three boards. Nothing is linked yet.
 
-**Honest limits**: the loop closes for the compiler, not for the C library. `ulibc`, `crt0` and the syscall stubs are built by gcc on the host and linked as objects; everything above them, the shell and all utilities included, is rebuilt by `mcc`. `ulibc.c` itself is now within `mcc`'s reach, but `crt0` and the syscall stubs are assembly files, which `mcc` does not read yet. Structs are passed by value through a reference to a copy and returned through a buffer of the caller: mcc's own convention, not the AAPCS64 register one (nothing in the gcc-built runtime takes or returns a struct). `test-bootstrap` compares stdout and exit status only; the Malix shell cannot redirect stderr.
+**Honest limits**: the loop closes for the compiler, not for the rest of the system. In the image, `ulibc`, `crt0` and the syscall stubs are built by gcc on the host and linked as objects, and so is the kernel; everything above the runtime, the shell and all utilities included, is rebuilt by `mcc`. The compiler can read all of it by now — `make test-as` shows that its objects for the assembly files are byte for byte GNU `as`'s, and `make test-mcc-kernel` that it compiles every kernel source — but it cannot link a kernel yet, and the image still carries the gcc-built runtime. Structs are passed by value through a reference to a copy and returned through a buffer of the caller: mcc's own convention, not the AAPCS64 register one (nothing in the gcc-built runtime takes or returns a struct). `test-bootstrap` compares stdout and exit status only; the Malix shell cannot redirect stderr.
 
 ## Quick Start
 
@@ -189,7 +193,9 @@ make test-dyn       # Tier 3 unmodified Debian bash and dash, dynamically linked
 make test-python    # Tier 3 unmodified Debian python3: threads, sockets, subprocess, ptys (1 and 4 vCPUs)
 make test-mcc       # Tier 3 /bin/mcc compiling programs inside Malix
 make test-bootstrap # Tier 3 self-hosting on Malix: mcc -> mcc2 -> mcc3 byte-identical, the userland rebuilt
-make test-mcc-native # Tier 3 the 108 programs of tests/mcc compiled by mcc and by gcc behave the same (native)
+make test-mcc-native # Tier 3 the 109 programs of tests/mcc compiled by mcc and by gcc behave the same (native)
+make test-as         # Tier 3 the assembler: Malix's assembly and tests/asm byte-identical to GNU as
+make test-mcc-kernel # Tier 3 every kernel C source compiles with mcc, for the three boards
 make test-fdt       # Tier 4 FDT/DTB parser (virt, raspi4b, applevz)
 make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)

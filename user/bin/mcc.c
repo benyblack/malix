@@ -54,6 +54,8 @@
 #define STT_SECTION     3
 #define STT_FILE        4
 #define STT_COMMON      5
+#define STT_TLS         6
+#define STT_GNU_IFUNC   10
 
 #define SHN_UNDEF       0
 #define SHN_ABS         0xFFF1
@@ -68,18 +70,23 @@
 /* Relocation types (AArch64) */
 #define R_AARCH64_NONE              0
 #define R_AARCH64_ABS64             257
-#define R_AARCH64_GLOB_DAT          1025
+#define R_AARCH64_ABS32             258
+#define R_AARCH64_ABS16             259
 #define R_AARCH64_PREL32            261
-#define R_AARCH64_ADR_PREL_PG_HI21  274
-#define R_AARCH64_ADR_PREL_PG_HI21_NC_ 275
+#define R_AARCH64_LD_PREL_LO19      273
+#define R_AARCH64_ADR_PREL_LO21     274
+#define R_AARCH64_ADR_PREL_PG_HI21   275
 #define R_AARCH64_ADD_ABS_LO12_NC   277
 #define R_AARCH64_LDST8_ABS_LO12_NC 278
+#define R_AARCH64_TSTBR14           279
+#define R_AARCH64_CONDBR19          280
+#define R_AARCH64_JUMP26            282
+#define R_AARCH64_CALL26            283
 #define R_AARCH64_LDST16_ABS_LO12_NC 284
 #define R_AARCH64_LDST32_ABS_LO12_NC 285
 #define R_AARCH64_LDST64_ABS_LO12_NC 286
 #define R_AARCH64_LDST128_ABS_LO12_NC 299
-#define R_AARCH64_JUMP26            282
-#define R_AARCH64_CALL26            283
+#define R_AARCH64_GLOB_DAT          1025
 
 #define IMAGE_BASE      0x00400000UL
 
@@ -515,6 +522,10 @@ static uint8_t *string_body(char *start, char *end, int *out_cnt,
     return buf;
 }
 
+/* while a .S file or an __asm__ string is read: "@" (of a section's type)
+ * and "\" (of a macro's parameters) are characters of the assembly */
+static bool lex_asm;
+
 static Token *tokenize_file(char *path, char *src) {
     Token head;
     Token *cur = &head;
@@ -686,6 +697,9 @@ static Token *tokenize_file(char *path, char *src) {
             }
             t = new_token(TK_IDENT, start, p);
             t->str = xstrndup(start, (size_t)(p - start));
+        } else if (lex_asm && (*p == '@' || *p == '\\')) {
+            t = new_token(TK_PUNCT, p, p + 1);
+            p++;
         } else {
             const char *const *pp;
             for (pp = puncts; *pp; pp++) {
@@ -2344,6 +2358,7 @@ enum NodeKind {
     ND_POST_INCDEC, ND_EXPR_STMT,
     ND_VA_START, ND_VA_ARG, ND_VA_END, ND_VA_COPY,
     ND_COMPOUND,
+    ND_ASM, ND_ASMOP,
     ND_NOP
 };
 
@@ -2370,6 +2385,7 @@ struct Node {
     int64_t case_val;
     Node *default_case;
     Obj *ret_buf;      /* call: local the callee fills a returned struct into */
+    char *asm_text;    /* ND_ASM: the assembly, its strings joined */
 };
 
 /* sections */
@@ -5748,6 +5764,207 @@ static Node *compound_stmt(Token **rest, Token *start) {
     return n;
 }
 
+/* ---- __asm__ ---- */
+
+/* what an operand of __asm__ does: it is written, read, or both */
+#define ASMOP_OUT   1
+#define ASMOP_IN    2
+#define ASMOP_INOUT 3
+
+/* the operands one statement may have: each has a register of its own */
+#define ASM_MAX_OPS 8
+
+/* __asm__, asm or __asm, a qualifier or two, then "(": an identifier named
+ * asm followed by anything else is an expression */
+static bool is_asm_stmt(Token *t) {
+    if (!equal_ident(t, "__asm__") && !equal_ident(t, "asm") && !equal_ident(t, "__asm")) {
+        return false;
+    }
+    Token *next = t->next;
+    while (equal_ident(next, "volatile") || equal_ident(next, "__volatile__") ||
+           equal_ident(next, "inline") || equal_ident(next, "__inline__")) {
+        next = next->next;
+    }
+    if (equal_ident(next, "goto")) {
+        next = next->next;
+    }
+    return equal_tok(next, "(");
+}
+
+/* the first part of the statement: its strings, joined */
+static char *asm_template(Token **rest, Token *t) {
+    if (t->kind != TK_STR) {
+        error_tok(t, "expected the assembly in quotes");
+    }
+    struct ByteBuf b;
+    bb_init(&b);
+    Token *s;
+    for (s = t; s->kind == TK_STR; s = s->next) {
+        if (s->cnt > 0) {
+            bb_put(&b, s->str, (size_t)s->cnt);
+        }
+    }
+    bb_put8(&b, 0);
+    *rest = s;
+    return (char *)b.data;
+}
+
+/* "constraint" (expression).  An operand is a general register: "r" is
+ * read, "=r" and "=&r" are written, "+r" and "+&r" are both.  The
+ * early-clobber mark changes nothing here, as no two operands share a
+ * register */
+static Node *asm_operand(Token **rest, Token *t, bool output) {
+    if (t->kind != TK_STR) {
+        error_tok(t, "expected a constraint in quotes, as \"r\", before the operand");
+    }
+    char *c = t->str;
+    int kind = ASMOP_IN;
+    bool ok = !strcmp(c, "r");
+    if (!ok && output && (!strcmp(c, "=r") || !strcmp(c, "=&r"))) {
+        kind = ASMOP_OUT;
+        ok = true;
+    }
+    if (!ok && output && (!strcmp(c, "+r") || !strcmp(c, "+&r"))) {
+        kind = ASMOP_INOUT;
+        ok = true;
+    }
+    if (!ok) {
+        error_tok(t, strcat2("the constraint \"", strcat2(c, "\" is not supported: an operand is a general "
+                           "register, \"r\"; one that is written is \"=r\" or \"=&r\", "
+                           "one that is read and written \"+r\" or \"+&r\"")));
+    }
+    Node *op = new_node(ND_ASMOP, t);
+    op->val = kind;
+    op->ty = ty_void;
+    Token *next = t->next;
+    if (!equal_tok(next, "(")) {
+        error_tok(next, "expected '(' after the constraint");
+    }
+    op->lhs = assign(&next, next->next);
+    if (!equal_tok(next, ")")) {
+        error_tok(next, "expected ')' after the operand");
+    }
+    Type *ty = op->lhs->ty;
+    if (!is_scalar(ty)) {
+        error_tok(op->lhs->tok, "an operand of __asm__ is an integer or a pointer");
+    }
+    if (kind != ASMOP_IN && (!is_integer(ty) && ty->kind != TY_PTR)) {
+        error_tok(op->lhs->tok, "an operand that __asm__ writes is an integer or a pointer variable");
+    }
+    if (kind != ASMOP_IN && op->lhs->kind != ND_VAR && op->lhs->kind != ND_MEMBER &&
+        op->lhs->kind != ND_DEREF) {
+        error_tok(op->lhs->tok, "an operand that __asm__ writes is a variable, a member or a place a pointer names");
+    }
+    *rest = next->next;
+    return op;
+}
+
+/* a clobber that names a general register: x or w and a number */
+static bool asm_reg_clobber(char *name) {
+    if ((name[0] != 'x' && name[0] != 'w') || !is_digit(name[1])) {
+        return false;
+    }
+    for (char *p = name + 1; *p; p++) {
+        if (!is_digit(*p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* what the statement says it changes besides its operands.  Memory and the
+ * flags are nothing to this compiler, which keeps no value of the function
+ * in a register or a flag from one statement to the next; the registers
+ * the frame lives in are not allowed */
+static void asm_clobber(char *name, Token *t) {
+    static const char *const frame[] = {
+        "x29", "w29", "fp", "x30", "w30", "lr", "sp", "wsp"
+    };
+    if (!strcmp(name, "memory") || !strcmp(name, "cc")) {
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (!strcmp(name, frame[i])) {
+            error_tok(t, strcat2("'", strcat2(name, "' keeps the frame: __asm__ cannot clobber x29, x30 or sp")));
+        }
+    }
+    if (!asm_reg_clobber(name)) {
+        error_tok(t, strcat2("unknown clobber \"", strcat2(name, "\": memory, cc, or a register x0..x30")));
+    }
+}
+
+/* the operands of one part: "constraint" (expression), comma-separated,
+ * up to the ":" or ")" that ends the part */
+static Node *asm_operands(Token **rest, Token *t, bool output, int *nops) {
+    Node head;
+    head.next = NULL;
+    Node *tail = &head;
+    while (!equal_tok(t, ":") && !equal_tok(t, ")")) {
+        Node *op = asm_operand(&t, t, output);
+        if (++*nops > ASM_MAX_OPS) {
+            error_tok(op->tok, "an __asm__ statement has at most 8 operands");
+        }
+        tail->next = op;
+        tail = op;
+        if (equal_tok(t, ",")) {
+            t = t->next;
+        }
+    }
+    *rest = t;
+    return head.next;
+}
+
+/* __asm__ [volatile] ( "assembly" : outputs : inputs : clobbers );
+ * A statement is emitted where it stands, with or without volatile, with
+ * or without outputs.  The assembly is what the encoder of .S files reads,
+ * with "%2" and "%w2" in place of a register, and numeric labels that are
+ * the statement's own */
+static Node *asm_stmt(Token **rest, Token *t) {
+    Node *n = new_node(ND_ASM, t);
+    n->ty = ty_void;
+    Token *next = t->next;
+    while (equal_ident(next, "volatile") || equal_ident(next, "__volatile__") ||
+           equal_ident(next, "inline") || equal_ident(next, "__inline__")) {
+        next = next->next;
+    }
+    if (equal_ident(next, "goto")) {
+        error_tok(next, "__asm__ goto is not supported: a branch goes through an \"r\" operand");
+    }
+    if (!equal_tok(next, "(")) {
+        error_tok(next, strcat2("expected '(' after '", strcat2(xstrndup(t->loc, (size_t)t->slen), "'")));
+    }
+    n->asm_text = asm_template(&next, next->next);
+
+    int nops = 0;
+    if (equal_tok(next, ":")) {
+        n->lhs = asm_operands(&next, next->next, true, &nops);
+    }
+    if (equal_tok(next, ":")) {
+        n->rhs = asm_operands(&next, next->next, false, &nops);
+    }
+    if (equal_tok(next, ":")) {
+        next = next->next;
+        while (!equal_tok(next, ")")) {
+            if (next->kind != TK_STR) {
+                error_tok(next, "expected a clobber in quotes, as \"memory\"");
+            }
+            asm_clobber(next->str, next);
+            next = next->next;
+            if (equal_tok(next, ",")) {
+                next = next->next;
+            }
+        }
+    }
+    if (!equal_tok(next, ")")) {
+        error_tok(next, "expected ')' to close __asm__");
+    }
+    if (!equal_tok(next->next, ";")) {
+        error_tok(next->next, "expected ';' after __asm__");
+    }
+    *rest = next->next->next;
+    return n;
+}
+
 /* label check: IDENT ':' (but not "default:") */
 static bool is_label(Token *t) {
     return t->kind == TK_IDENT && t->next && equal_tok(t->next, ":") &&
@@ -5755,6 +5972,9 @@ static bool is_label(Token *t) {
 }
 
 static Node *stmt(Token **rest, Token *t) {
+    if (is_asm_stmt(t)) {
+        return asm_stmt(rest, t);
+    }
     if (equal_tok(t, "return")) {
         Node *n = new_node(ND_RETURN, t);
         Type *ret = cur_fn->ty->ret;
@@ -6085,12 +6305,21 @@ struct Fixup {
     int   rtype;      /* for FX_LO12_LD: exact R_AARCH64_LDST*_ type */
 };
 
+/* the form of a branch that inline assembly wrote: b and bl, the 19-bit
+ * and 14-bit branches, adr */
+#define ASM_26  1
+#define ASM_19  2
+#define ASM_14  3
+#define ASM_21  4
+
 struct JumpFix {
     int  insn_idx;
     char *label;
     bool conditional;
     int  cond_code;   /* for conditional branches */
     bool invert;      /* invert the condition */
+    int  form;        /* 0 for the compiler's own branches, else a branch of
+                        the inline assembly with its field still empty */
 };
 
 static uint32_t *codebuf;
@@ -6110,6 +6339,12 @@ static int   labels_cap;
 
 static int cur_push_depth;
 static int max_push_depth;
+
+/* the __asm__ statement being assembled: its number in the function, and
+ * how many numeric labels it has defined so far (the assembler keeps the
+ * lists) */
+static int asm_stmt_id;
+static int nalabdefs;
 
 static int emit(uint32_t w) {
     if (codelen >= codecap) {
@@ -6166,6 +6401,8 @@ static void branch_to(char *name, bool conditional, int cond_code, bool invert) 
     jfix_buf[jfix_len].conditional = conditional;
     jfix_buf[jfix_len].cond_code = conditional ? (cond_code ^ (invert ? 1 : 0)) : 0;
     jfix_buf[jfix_len].invert = invert;
+    jfix_buf[jfix_len].form = 0; /* not a branch of inline assembly, whatever
+                                  * an earlier function left in this slot */
     jfix_len++;
 }
 
@@ -6260,13 +6497,18 @@ static void e_ldr_uimm(int rt, int rn, int64_t byte_off, uint32_t base) {
     emit(base | ((uint32_t)scaled << 10) | ((uint32_t)rn << 5) | (uint32_t)rt);
 }
 
-static void e_push_x0(void) {
-    /* str x0, [sp, #-16]! */
-    emit(0xF8000C00u | ((uint32_t)(-16 & 0x1FF) << 12) | ((uint32_t)R_SP << 5) | 0u);
+static void e_push_xreg(int reg) {
+    /* str Xreg, [sp, #-16]! */
+    emit(0xF8000C00u | ((uint32_t)(-16 & 0x1FF) << 12) | ((uint32_t)R_SP << 5) |
+         (uint32_t)reg);
     cur_push_depth++;
     if (cur_push_depth > max_push_depth) {
         max_push_depth = cur_push_depth;
     }
+}
+
+static void e_push_x0(void) {
+    e_push_xreg(R_X0);
 }
 
 static void e_pop(int reg) {
@@ -6356,6 +6598,7 @@ static void gen_canon(Type *ty) {
 static void gen_expr(Node *node);
 static void gen_stmt(Node *node);
 static void gen_expr_top(Node *node);
+static void gen_asm(Node *node);
 
 /* --- address generation: result in x0 --- */
 
@@ -6367,7 +6610,7 @@ static void gen_addr(Node *node) {
             e_add_imm(R_X0, R_X29, (int64_t)var->offset);
         } else {
             int i = emit(0x90000000u | ((uint32_t)R_X0)); /* adrp x0, sym */
-            add_fixup(i, FX_ADRPG, var, 0, R_AARCH64_ADR_PREL_PG_HI21_NC_);
+            add_fixup(i, FX_ADRPG, var, 0, R_AARCH64_ADR_PREL_PG_HI21);
             i = emit(0x91000000u | ((uint32_t)R_X0 << 5) | (uint32_t)R_X0);
             add_fixup(i, FX_LO12_ADD, var, 0, R_AARCH64_ADD_ABS_LO12_NC);
         }
@@ -6977,6 +7220,9 @@ static void gen_stmt(Node *node) {
     case ND_GOTO:
         branch_to(node->label, false, 0, false);
         return;
+    case ND_ASM:
+        gen_asm(node);
+        return;
     case ND_NOP:
         return;
     default:
@@ -6996,6 +7242,8 @@ static void gen_function(Obj *fn) {
     cur_push_depth = 0;
     max_push_depth = 0;
     uniq_counter = 0; /* deterministic per-function label numbering */
+    asm_stmt_id = 0;
+    nalabdefs = 0;
 
     cur_fn = fn;
     cur_return_label = strcat2((char *)".L.ret.", i2s((long)cur_fn_uid));
@@ -7084,6 +7332,23 @@ static void gen_function(Obj *fn) {
                               strcat2(jf->label, "")));
         }
         int64_t rel = (int64_t)target - (int64_t)jf->insn_idx;
+        if (jf->form) {
+            /* a branch of inline assembly: the offset goes into the field
+             * the form names */
+            uint32_t w = codebuf[jf->insn_idx];
+            if (jf->form == ASM_26) {
+                w |= (uint32_t)(rel & 0x3FFFFFF);
+            } else if (jf->form == ASM_21) {
+                int64_t delta = rel * 4;
+                w |= ((uint32_t)(delta & 3) << 29) | ((uint32_t)((delta >> 2) & 0x7FFFF) << 5);
+            } else if (jf->form == ASM_14) {
+                w |= (uint32_t)(rel & 0x3FFF) << 5;
+            } else {
+                w |= (uint32_t)(rel & 0x7FFFF) << 5;
+            }
+            codebuf[jf->insn_idx] = w;
+            continue;
+        }
         if (jf->conditional) {
             codebuf[jf->insn_idx] =
                 0x54000000u | ((uint32_t)(rel & 0x7FFFF) << 5) |
@@ -8030,7 +8295,10 @@ static uint64_t ld_sym_va(struct LdIn *o, uint32_t sym_idx) {
         if (shndx == 0 || shndx == SHN_ABS) {
             return value;
         }
-        int compact = o->orig_to_compact[(int)shndx & 0xFFFF];
+        if (shndx >= (uint32_t)o->shnum) {
+            error_nof(strcat2("bad section index in '", strcat2(o->path, "'")));
+        }
+        int compact = o->orig_to_compact[shndx];
         if (compact < 0) {
             error_nof(strcat2("local symbol in discarded section: '",
                               strcat2(name, "'")));
@@ -8249,7 +8517,15 @@ static void ld_assign_global_values(void) {
             if (s->value != 0) {
                 continue; /* already assigned */
             }
-            int compact = o->orig_to_compact[(int)shndx & 0xFFFF];
+            if (shndx == SHN_ABS) {
+                /* ".globl name" on a constant of the assembly */
+                s->value = bb_read_le(sym + 8, 8);
+                continue;
+            }
+            if (shndx >= o->shnum) {
+                continue;
+            }
+            int compact = o->orig_to_compact[shndx];
             if (compact < 0) {
                 continue;
             }
@@ -8258,12 +8534,30 @@ static void ld_assign_global_values(void) {
     }
 }
 
+/* the name of the symbol a relocation names: a section's own has none */
+static char *ld_sym_name(struct LdIn *o, uint32_t sym_idx) {
+    uint8_t *sym = o->symtab + (uint64_t)sym_idx * 24;
+    return (char *)(o->symstr + bb_read_le(sym + 0, 4));
+}
+
+/* a branch or a literal of the assembly whose target is farther than its
+ * instruction reaches */
+static void ld_rel_out_of_reach(struct LdIn *o, struct LdRela *r) {
+    char *name = ld_sym_name(o, r->sym);
+    error_nof(strcat2("a branch or a literal in '", strcat2(o->path,
+                      name[0] ? strcat2("' does not reach '", strcat2(name, "'"))
+                              : (char *)"' does not reach its target")));
+}
+
 static void ld_apply_relas(void) {
     for (int i = 0; i < nldins; i++) {
         struct LdIn *o = &ldins[i];
         for (int k = 0; k < o->nrelas; k++) {
             struct LdRela *r = &o->relas[k];
-            int compact = o->orig_to_compact[(int)r->sec];
+            if (r->sec >= (uint32_t)o->shnum) {
+                error_nof(strcat2("bad section index in '", strcat2(o->path, "'")));
+            }
+            int compact = o->orig_to_compact[r->sec];
             if (compact < 0) {
                 continue; /* reloc into a discarded section */
             }
@@ -8282,8 +8576,8 @@ static void ld_apply_relas(void) {
                 continue; /* bss: no bytes */
             }
             switch (r->rtype) {
-            case R_AARCH64_ADR_PREL_PG_HI21:
-            case R_AARCH64_ADR_PREL_PG_HI21_NC_: {
+            case R_AARCH64_ADR_PREL_LO21:
+            case R_AARCH64_ADR_PREL_PG_HI21: {
                 int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)(P & ~0xFFFUL)) >> 12;
                 uint64_t enc = (uint64_t)((imm & 0x1FFFFC) << 3) | (uint64_t)((imm & 3) << 29);
                 uint64_t w = bb_read_le(where, 4);
@@ -8322,9 +8616,49 @@ static void ld_apply_relas(void) {
                 bb_write_le(where, 4, w);
                 break;
             }
+            case R_AARCH64_CONDBR19:
+            case R_AARCH64_TSTBR14: {
+                /* a conditional branch and a test-and-branch, of the
+                 * assembly: their reach is small, and is checked */
+                int bits = r->rtype == R_AARCH64_CONDBR19 ? 19 : 14;
+                int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)P) >> 2;
+                if (imm < -(1LL << (bits - 1)) || imm >= (1LL << (bits - 1))) {
+                    ld_rel_out_of_reach(o, r);
+                }
+                uint64_t mask = (uint64_t)((1u << bits) - 1) << 5;
+                uint64_t w = bb_read_le(where, 4);
+                w = (w & ~mask) | (((uint64_t)imm << 5) & mask);
+                bb_write_le(where, 4, w);
+                break;
+            }
+            case R_AARCH64_LD_PREL_LO19: {
+                /* a literal pool's entry, loaded PC-relative */
+                int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)P) >> 2;
+                if (imm < -(1LL << 18) || imm >= (1LL << 18)) {
+                    ld_rel_out_of_reach(o, r);
+                }
+                uint64_t w = bb_read_le(where, 4);
+                w = (w & ~(0x7FFFFu << 5)) | (((uint64_t)imm << 5) & (0x7FFFFu << 5));
+                bb_write_le(where, 4, w);
+                break;
+            }
             case R_AARCH64_ABS64:
                 bb_write_le(where, 8, S + (uint64_t)A);
                 break;
+            case R_AARCH64_ABS32:
+            case R_AARCH64_ABS16: {
+                /* an address in a word or a halfword of the assembly */
+                uint64_t v = S + (uint64_t)A;
+                int size = r->rtype == R_AARCH64_ABS32 ? 4 : 2;
+                if (v >> (size * 8)) {
+                    char *place = strcat2(size == 4 ? "a word" : "a halfword",
+                                          strcat2(" in '", strcat2(o->path, "'")));
+                    error_nof(strcat2("the address of '", strcat2(ld_sym_name(o, r->sym),
+                                      strcat2("' does not fit in ", place))));
+                }
+                bb_write_le(where, size, v);
+                break;
+            }
             case R_AARCH64_PREL32:
                 bb_write_le(where, 4, (uint64_t)((int64_t)(S + (uint64_t)A) - (int64_t)P));
                 break;
@@ -8547,7 +8881,8 @@ static void ld_write_exec(char *path) {
     bb_write_le(shdrs + 64 + 0, 4, (uint64_t)shstr_off_in);
     bb_write_le(shdrs + 64 + 4, 4, SHT_PROGBITS);
     bb_write_le(shdrs + 64 + 8, 8, SHF_ALLOC | SHF_EXECINSTR);
-    bb_write_le(shdrs + 64 + 16, 8, va_text);
+    /* the first page of the segment holds the headers, not code */
+    bb_write_le(shdrs + 64 + 16, 8, va_text + text_off);
     bb_write_le(shdrs + 64 + 24, 8, text_off);
     bb_write_le(shdrs + 64 + 32, 8, text_filesz);
     bb_write_le(shdrs + 64 + 40, 4, 0);
@@ -8655,6 +8990,4029 @@ static void link_objects(char **inputs, int ninputs, char *out_path) {
     ld_write_exec(out_path);
 }
 
+/* ================= assembler =================
+ *
+ * The AArch64 assembly Malix is written in: the boot, vector and context
+ * switch files of the kernel, the initrd, the runtime stubs of the
+ * userland, and the statements of __asm__ in C, which go through the same
+ * instruction encoder.  A .S file meets the preprocessor first, so that
+ * #include and #if work as in C; the first token of every line keeps its
+ * at_bol through that, and that is what the assembler splits by.
+ *
+ * Where GNU as has a choice, the choice is GNU as's, and the object is laid
+ * out as GNU as lays it: a branch to a global symbol gets a relocation even
+ * when the symbol is defined in the same file, a branch to a local label
+ * gets none; a relocation against a local symbol names its section and
+ * carries the offset; a literal pool is dumped by .ltorg and, at the end of
+ * the file, behind what its section holds, the pool begun last first, 8-byte
+ * aligned; $x and $d mark where code and data begin.  scripts/test_as.py
+ * assembles the same files both ways and compares the bytes.
+ *
+ * Outside the repertoire below, every construct is an error, never a
+ * guess. */
+
+#define SHT_NOTE                    7
+
+/* what a section holds here, which decides where the mapping symbols go.
+ * A data section that begins with data gets no $d for it until code or an
+ * alignment follows; an executable section gets one at once */
+#define MAP_NONE    0   /* nothing yet, or data that no symbol marks */
+#define MAP_CODE    1   /* code, marked $x */
+#define MAP_DATA    2   /* data, marked $d */
+#define MAP_ALIGNED 3   /* an alignment in a data section that has marked nothing */
+
+struct AsmSec {
+    char *name;
+    int type;          /* SHT_PROGBITS, SHT_NOBITS or SHT_NOTE */
+    uint64_t flags;
+    int align;
+    struct ByteBuf data;
+    int mapping;       /* MAP_* */
+    int64_t data_from; /* where data that no symbol marks began; -1 none */
+    int sym;           /* the section's own symbol */
+    bool pad_lazy;     /* padding that began between words came last: its
+                        * mapping symbols wait in alazy */
+    bool just_aligned; /* an alignment with padding came last: an instruction
+                        * is placed where it stands, as GNU as places it */
+    int pool_order;    /* when the section's literal pool began, counted from
+                        * 0 over the file; -1 for a section with none */
+};
+
+/* the mapping symbols GNU as writes after every other: those of padding
+ * that began between words in an executable section, and of the zero bytes
+ * it puts before an instruction that follows data */
+struct AsmLazy {
+    int sec;
+    int64_t off;
+    char *name;
+};
+
+struct AsmSym {
+    char *name;
+    int sec;           /* section index; -1 undefined, -2 absolute */
+    int64_t value;     /* offset in the section, or the absolute value */
+    bool global;
+    bool is_section;   /* the section's own symbol, which has no name */
+    uint8_t type;      /* STT_*, of .type; NOTYPE when there was none */
+    bool has_size;     /* .size said one */
+    int64_t size;      /* its constant part */
+    int size_a, size_b; /* the symbols it adds and subtracts; -1 for none */
+};
+
+/* a word that names something whose place is not known when it is emitted:
+ * a symbol, a numeric label, an entry of a literal pool.  At the end of the
+ * file each one is either written into its word or becomes a relocation. */
+struct AsmRef {
+    int sec;
+    int64_t off;
+    int rtype;         /* R_AARCH64_* of the relocation it would be */
+    int sym;           /* symbol; -1 when `ssec` names the section symbol */
+    int ssec;
+    int64_t addend;
+    int num, dir;      /* numeric label N, searched backwards ('b') or
+                          forwards ('f'); 0 and 0 when none */
+    int lit;           /* literal pool entry the word points at; -1 none */
+    int sym2;          /* "sym - sym2" in data; -1 when the word is not that */
+};
+
+struct AsmLit {        /* an entry of a literal pool */
+    int sec;
+    bool is_const;
+    int64_t val;       /* the constant, or the addend of the symbol */
+    int sym;
+    int64_t off;       /* place in the section; -1 until the pool is dumped */
+};
+
+struct AsmNum {        /* a numeric label, "1:" */
+    int num;
+    int sec;
+    int64_t off;
+};
+
+static struct AsmSec *asecs;
+static int nasecs, asecs_cap;
+static struct AsmSym *asyms;
+static int nasyms, asyms_cap;
+static struct AsmRef *arefs;
+static int narefs, arefs_cap;
+static struct AsmLit *alits;
+static int nalits, alits_cap;
+static int npool_order;     /* literal pools begun so far, over the file */
+static struct AsmNum *anums;
+static int nanums, anums_cap;
+static struct AsmLazy *alazy;
+static int nlazy, alazy_cap;
+static int acur;            /* the current section */
+static bool asm_inline;     /* the encoder writes into a C function's code */
+static Token *asm_eof;      /* the end of the token stream being assembled */
+
+static void asm_code(void);
+static void asm_lines(Token *tok);
+static void asm_define_mapping(char *name, int sec, int64_t value);
+static void asm_lazy_add(char *name, int64_t off);
+static void add_cmdline_macro(char *def);
+
+/* room for one more element */
+static void *asm_grow(void *buf, int *cap, int len, size_t size) {
+    if (len < *cap) {
+        return buf;
+    }
+    *cap = *cap ? *cap * 2 : 64;
+    return xrealloc(buf, size * (size_t)*cap);
+}
+
+static void asm_error(Token *t, char *msg) {
+    error(t->file, t->line, msg);
+}
+
+static int64_t asm_pos(void) {
+    return (int64_t)asecs[acur].data.len;
+}
+
+static void asm_set_align(int align) {
+    if (align > asecs[acur].align) {
+        asecs[acur].align = align;
+    }
+}
+
+static void asm_out(uint32_t w) {
+    if (asm_inline) {
+        emit(w);
+        return;
+    }
+    struct AsmSec *s = &asecs[acur];
+    if (s->type != SHT_NOBITS) {
+        bb_put32(&s->data, w);
+    } else {
+        bb_reserve(&s->data, 0);
+        s->data.len += 4;
+    }
+}
+
+static void asm_out_bytes(uint8_t *p, int n) {
+    struct AsmSec *s = &asecs[acur];
+    if (s->type != SHT_NOBITS) {
+        bb_put(&s->data, p, (size_t)n);
+    } else {
+        bb_reserve(&s->data, 0);
+        s->data.len += (size_t)n;
+    }
+}
+
+/* n bytes of a value */
+static void asm_out_fill(int64_t n, uint32_t v, int size) {
+    if (n < 0) {
+        error_nof("negative size in the assembly");
+    }
+    struct AsmSec *s = &asecs[acur];
+    if (s->type != SHT_NOBITS && v == 0 && s->data.data) {
+        bb_reserve(&s->data, (size_t)n);
+        memset(s->data.data + s->data.len, 0, (size_t)n);
+        s->data.len += (size_t)n;
+        return;
+    }
+    uint8_t bytes[4];
+    bb_write_le(bytes, size, v);
+    for (int64_t i = 0; i < n; i++) {
+        asm_out_bytes(bytes, size);
+    }
+}
+
+static void asm_pad(int64_t align, uint32_t fill) {
+    if (asm_inline) {
+        error_nof("inline assembly cannot align");
+    }
+    if (align > 0x40000000) {
+        error_nof("alignment too large in the assembly");
+    }
+    asm_set_align((int)align);
+    struct AsmSec *s = &asecs[acur];
+    int64_t n = (int64_t)align_up64((uint64_t)asm_pos(), (uint64_t)align) - asm_pos();
+    if ((s->flags & SHF_EXECINSTR) == 0) {
+        /* the padding is data, and it is where data that nothing has marked
+         * gets its $d */
+        if (s->mapping == MAP_CODE && n > 0) {
+            s->mapping = MAP_DATA;
+            asm_define_mapping("$d", acur, asm_pos());
+        } else if (s->mapping == MAP_NONE && s->data_from >= 0) {
+            s->mapping = MAP_DATA;
+            s->data_from = -1;
+            asm_define_mapping("$d", acur, asm_pos());
+        } else if (s->mapping == MAP_NONE && n == 0) {
+            s->mapping = MAP_ALIGNED;
+        }
+        asm_out_fill(n, fill == 0x100 ? 0 : fill, 1);
+        return;
+    }
+    /* an alignment to 2 bytes or more counts as code, and the instruction
+     * after it is placed where it stands */
+    bool code_align = fill == 0x100 && align >= 2;
+    if (code_align || n > 0) {
+        s->just_aligned = true;
+    }
+    if (n <= 0) {
+        if (code_align) {
+            if (s->pad_lazy) {
+                asm_lazy_add((char *)"$x", asm_pos());
+            } else if (s->mapping != MAP_CODE) {
+                asm_define_mapping("$x", acur, asm_pos());
+            }
+            s->mapping = MAP_CODE;
+        }
+        return;
+    }
+    if (fill == 0x100 && (asm_pos() % 4 != 0 || s->pad_lazy)) {
+        /* padding that begins between words: the zero bytes before the
+         * first whole NOP hold no instruction, and what comes next is
+         * marked anew; the symbols of both wait in alazy */
+        int64_t z = asm_pos() % 4 == 0 ? 0 : 4 - asm_pos() % 4;
+        if (z > n) {
+            z = n;
+        }
+        s->pad_lazy = true;
+        s->mapping = MAP_NONE;
+        s->data_from = -1;
+        if (z > 0) {
+            asm_lazy_add((char *)"$d", asm_pos());
+            asm_out_fill(z, 0, 1);
+            n -= z;
+        }
+        if (n > 0) {
+            asm_lazy_add((char *)"$x", asm_pos());
+            asm_out_fill(n / 4, 0xD503201Fu, 4);
+            s->mapping = MAP_CODE;
+        }
+        return;
+    }
+    if (s->mapping != MAP_CODE) {
+        /* the padding is code, whatever fills it */
+        s->mapping = MAP_CODE;
+        asm_define_mapping("$x", acur, asm_pos());
+    }
+    s->pad_lazy = false;
+    if (fill == 0x100) {
+        asm_out_fill(n / 4, 0xD503201Fu, 4);
+    } else {
+        asm_out_fill(n, fill, 1);
+    }
+}
+
+/* ---- symbols ---- */
+
+/* the symbol's index; named here for the first time, it is created, in the
+ * order GNU as creates them */
+static void asm_lazy_add(char *name, int64_t off) {
+    alazy = (struct AsmLazy *)asm_grow(alazy, &alazy_cap, nlazy, sizeof(struct AsmLazy));
+    alazy[nlazy].sec = acur;
+    alazy[nlazy].off = off;
+    alazy[nlazy].name = name;
+    nlazy++;
+}
+
+/* the waiting symbols, each defined now in the order it was put there */
+static void asm_lazy_flush(void) {
+    for (int i = 0; i < nlazy; i++) {
+        asm_define_mapping(alazy[i].name, alazy[i].sec, alazy[i].off);
+    }
+}
+
+static int asm_sym(char *name) {
+    for (int i = 0; i < nasyms; i++) {
+        if (!asyms[i].is_section && strcmp(asyms[i].name, name) == 0) {
+            return i;
+        }
+    }
+    asyms = (struct AsmSym *)asm_grow(asyms, &asyms_cap, nasyms, sizeof(struct AsmSym));
+    struct AsmSym *s = &asyms[nasyms];
+    memset(s, 0, sizeof(*s));
+    s->name = name;
+    s->sec = -1;
+    return nasyms++;
+}
+
+static void asm_define(char *name, int sec, int64_t value) {
+    int i = asm_sym(name);
+    if (asyms[i].sec != -1) {
+        error_nof(strcat2("symbol '", strcat2(name, "' is already defined")));
+    }
+    asyms[i].sec = sec;
+    asyms[i].value = value;
+}
+
+/* $x and $d come again at every change between code and data: each is a
+ * symbol of its own */
+static void asm_define_mapping(char *name, int sec, int64_t value) {
+    asyms = (struct AsmSym *)asm_grow(asyms, &asyms_cap, nasyms, sizeof(struct AsmSym));
+    struct AsmSym *s = &asyms[nasyms];
+    memset(s, 0, sizeof(*s));
+    s->name = name;
+    s->sec = sec;
+    s->value = value;
+    nasyms++;
+}
+
+/* ---- sections ---- */
+
+static int asm_find_section(char *name) {
+    for (int i = 0; i < nasecs; i++) {
+        if (strcmp(asecs[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* a section named like a well-known one has the well-known one's
+ * attributes when the directive names none */
+static void asm_default_attrs(char *name, uint64_t *flags, int *type) {
+    *flags = 0;
+    *type = SHT_PROGBITS;
+    if (str_starts(name, ".text")) {
+        *flags = SHF_ALLOC | SHF_EXECINSTR;
+    } else if (str_starts(name, ".data")) {
+        *flags = SHF_ALLOC | SHF_WRITE;
+    } else if (str_starts(name, ".bss")) {
+        *flags = SHF_ALLOC | SHF_WRITE;
+        *type = SHT_NOBITS;
+    } else if (str_starts(name, ".rodata")) {
+        *flags = SHF_ALLOC;
+    } else if (str_starts(name, ".note")) {
+        *flags = SHF_ALLOC;
+        *type = SHT_NOTE;
+    }
+}
+
+static int asm_new_section(char *name, uint64_t flags, int type) {
+    int i = asm_find_section(name);
+    if (i >= 0) {
+        return i;
+    }
+    asecs = (struct AsmSec *)asm_grow(asecs, &asecs_cap, nasecs, sizeof(struct AsmSec));
+    struct AsmSec *s = &asecs[nasecs];
+    memset(s, 0, sizeof(*s));
+    s->name = name;
+    s->flags = flags;
+    s->type = type;
+    s->align = 1;
+    s->data_from = -1;
+    s->pool_order = -1;
+    /* the section symbol comes into being with the section */
+    asyms = (struct AsmSym *)asm_grow(asyms, &asyms_cap, nasyms, sizeof(struct AsmSym));
+    struct AsmSym *sym = &asyms[nasyms];
+    memset(sym, 0, sizeof(*sym));
+    sym->name = name;
+    sym->sec = nasecs;
+    sym->is_section = true;
+    s->sym = nasyms;
+    nasyms++;
+    return nasecs++;
+}
+
+/* ---- code and data ---- */
+
+/* code from here on in this section */
+static void asm_code(void) {
+    if (asm_inline) {
+        return;
+    }
+    struct AsmSec *s = &asecs[acur];
+    bool exec = (s->flags & SHF_EXECINSTR) != 0;
+    if (exec && asm_pos() % 4 != 0) {
+        /* an instruction is aligned to 4, and the zero bytes before it are
+         * data, whoever wrote what came before; GNU as writes the symbols
+         * of both with the other deferred ones.  Right after an alignment
+         * it places the instruction where it stands */
+        if (s->just_aligned) {
+            if (s->mapping != MAP_CODE) {
+                s->mapping = MAP_CODE;
+                asm_lazy_add((char *)"$x", asm_pos());
+            }
+        } else {
+            asm_lazy_add((char *)"$d", asm_pos());
+            asm_out_fill(4 - asm_pos() % 4, 0, 1);
+            s->mapping = MAP_CODE;
+            asm_lazy_add((char *)"$x", asm_pos());
+        }
+        s->pad_lazy = false;
+        asm_set_align(4);
+        return;
+    }
+    s->pad_lazy = false;
+    if (s->mapping != MAP_CODE) {
+        if (s->data_from >= 0) {
+            asm_define_mapping("$d", acur, s->data_from);
+            s->data_from = -1;
+        }
+        s->mapping = MAP_CODE;
+        if (s->just_aligned) {
+            asm_lazy_add((char *)"$x", asm_pos());
+        } else {
+            asm_define_mapping("$x", acur, asm_pos());
+        }
+    }
+    s->just_aligned = false;
+    asm_set_align(4);
+}
+
+/* data from here on in this section */
+static void asm_data(void) {
+    if (asm_inline) {
+        error_nof("inline assembly can hold instructions only");
+    }
+    struct AsmSec *s = &asecs[acur];
+    s->just_aligned = false;
+    s->pad_lazy = false;
+    if (s->mapping == MAP_DATA) {
+        return;
+    }
+    if (s->mapping == MAP_NONE && (s->flags & SHF_EXECINSTR) == 0) {
+        if (s->data_from < 0) {
+            s->data_from = asm_pos();
+        }
+        return;
+    }
+    s->mapping = MAP_DATA;
+    s->data_from = -1;
+    asm_define_mapping("$d", acur, asm_pos());
+}
+
+/* data that GNU as marks where it stands, whoever wrote what came before
+ * and whichever section it is: .space is the one */
+static void asm_data_here(void) {
+    struct AsmSec *s = &asecs[acur];
+    s->just_aligned = false;
+    s->pad_lazy = false;
+    if (s->mapping == MAP_DATA) {
+        return;
+    }
+    s->mapping = MAP_DATA;
+    s->data_from = -1;
+    asm_define_mapping("$d", acur, asm_pos());
+}
+
+/* a data directive that emitted nothing, as ".space 0" does: code that
+ * follows is marked anew, data that follows is not */
+static void asm_data_none(void) {
+    struct AsmSec *s = &asecs[acur];
+    s->just_aligned = false;
+    if (s->mapping == MAP_CODE) {
+        s->mapping = MAP_NONE;
+    }
+    if (s->mapping == MAP_NONE) {
+        s->data_from = -1;
+    }
+}
+
+/* ---- reading operands ---- */
+
+#define REG_X 1        /* x0..x30, xzr = 31 */
+#define REG_W 2        /* w0..w30, wzr = 31 */
+#define REG_Q 3        /* q0..q31, v0..v31 */
+#define REG_SP 4       /* sp */
+
+struct AsmReg {
+    int cls;
+    int num;
+};
+
+/* ":lo12:" and ":hi21:" before a symbol */
+#define SPEC_NONE  0
+#define SPEC_LO12  1
+#define SPEC_HI21  2
+
+/* what an operand says: a constant, a symbol with an addend, or a numeric
+ * label */
+struct AsmVal {
+    int sym;          /* -1: a constant or a numeric label */
+    int64_t val;      /* the constant, or the addend of the symbol */
+    int num, dir;     /* numeric label; 0 when none */
+    int spec;
+};
+
+static bool asm_is_const(struct AsmVal *v) {
+    return v->sym < 0 && v->num == 0;
+}
+
+static void asm_val_const(struct AsmVal *v, int64_t c) {
+    v->sym = -1;
+    v->val = c;
+    v->num = 0;
+    v->dir = 0;
+    v->spec = SPEC_NONE;
+}
+
+static void asm_expect(Token **rest, Token *t, char *s) {
+    if (!equal_tok(t, s)) {
+        asm_error(t, strcat2("expected '", strcat2(s, "' in the assembly")));
+    }
+    *rest = t->next;
+}
+
+static void asm_expect_end(Token *t, Token *end) {
+    if (t != end) {
+        asm_error(t, strcat2("unexpected '",
+                             strcat2(xstrndup(t->loc, (size_t)t->slen), "' after the operands")));
+    }
+}
+
+/* a register name */
+static bool asm_reg(Token **rest, Token *t, struct AsmReg *r) {
+    if (t->kind != TK_IDENT) {
+        return false;
+    }
+    char *s = t->str;
+    if (strcmp(s, "sp") == 0) {
+        r->cls = REG_SP;
+        r->num = 31;
+        *rest = t->next;
+        return true;
+    }
+    int cls = s[0] == 'x' ? REG_X : s[0] == 'w' ? REG_W
+            : (s[0] == 'q' || s[0] == 'v') ? REG_Q : 0;
+    if (!cls || !s[1]) {
+        return false;
+    }
+    if (strcmp(s + 1, "zr") == 0 && cls != REG_Q) {
+        r->cls = cls;
+        r->num = 31;
+        *rest = t->next;
+        return true;
+    }
+    if (!is_digit(s[1])) {
+        return false;
+    }
+    int n = 0;
+    for (char *p = s + 1; *p; p++) {
+        if (!is_digit(*p)) {
+            return false;
+        }
+        n = n * 10 + (*p - '0');
+    }
+    if (n > (cls == REG_Q ? 31 : 30)) {
+        return false;
+    }
+    r->cls = cls;
+    r->num = n;
+    *rest = t->next;
+    return true;
+}
+
+/* a register of class `cls`: sp stands for x31 where the instruction has
+ * room for it, the zero register where it has not */
+static Token *asm_reg_of(Token *t, int cls, bool sp_ok, bool zr_ok, struct AsmReg *r) {
+    Token *next = t;
+    if (!asm_reg(&next, t, r) || r->cls != cls) {
+        asm_error(t, cls == REG_Q ? "expected a q register" : cls == REG_W ? "expected a w register"
+                                                                           : "expected an x register");
+    }
+    if (r->cls == REG_SP) {
+        if (!sp_ok) {
+            asm_error(t, "sp is not allowed here");
+        }
+        r->cls = REG_X;
+    }
+    if (r->num == 31 && !zr_ok) {
+        asm_error(t, "the zero register is not allowed here");
+    }
+    return next;
+}
+
+/* condition codes */
+static int asm_cond(char *s) {
+    static char *const conds[] = {
+        "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc",
+        "hi", "ls", "ge", "lt", "gt", "le", "al", "nv", NULL
+    };
+    for (int i = 0; conds[i]; i++) {
+        if (strcmp(s, conds[i]) == 0) {
+            return i;
+        }
+    }
+    if (strcmp(s, "hs") == 0) {
+        return 2;
+    }
+    if (strcmp(s, "lo") == 0) {
+        return 3;
+    }
+    return -1;
+}
+
+/* a symbol's name: it starts as a C identifier or with a dot and goes on
+ * as long as tokens touch -- ".L" is one spelling, "vec_unhandled_" + "0"
+ * are two tokens of one name */
+static char *asm_symbol_name(Token **rest, Token *t, bool dash) {
+    bool first = t->kind == TK_IDENT || (t->kind == TK_PUNCT && equal_tok(t, "."));
+    if (!first || (equal_tok(t, ".") && t->next->kind != TK_IDENT)) {
+        return NULL;
+    }
+    size_t cap = 64;
+    size_t n = 0;
+    char *buf = (char *)xmalloc(cap);
+    Token *cur = t;
+    for (;;) {
+        bool ok = cur->kind == TK_IDENT || cur->kind == TK_NUM ||
+                  (cur->kind == TK_PUNCT &&
+                   (equal_tok(cur, ".") || equal_tok(cur, "$") ||
+                    (dash && equal_tok(cur, "-"))));
+        if (!ok || (cur != t && (cur->has_space || cur->at_bol))) {
+            break;
+        }
+        if (n + (size_t)cur->slen + 1 > cap) {
+            while (n + (size_t)cur->slen + 1 > cap) {
+                cap *= 2;
+            }
+            buf = (char *)xrealloc(buf, cap);
+        }
+        memcpy(buf + n, cur->loc, (size_t)cur->slen);
+        n += (size_t)cur->slen;
+        cur = cur->next;
+    }
+    buf[n] = '\0';
+    *rest = cur;
+    return buf;
+}
+
+/* ---- expressions ---- */
+
+static void asm_expr(Token **rest, Token *t, struct AsmVal *v);
+
+static int64_t asm_primary(Token **rest, Token *t, struct AsmVal *v) {
+    if (t->kind == TK_NUM) {
+        /* "1b" and "1f" name a numeric label */
+        if (!t->next->has_space && t->next->kind == TK_IDENT && t->val > 0) {
+            if (strcmp(t->next->str, "b") == 0 || strcmp(t->next->str, "f") == 0) {
+                v->sym = -1;
+                v->val = 0;
+                v->num = (int)t->val;
+                v->dir = t->next->str[0];
+                v->spec = SPEC_NONE;
+                *rest = t->next->next;
+                return 0;
+            }
+        }
+        asm_val_const(v, t->val);
+        *rest = t->next;
+        return 0;
+    }
+    if (equal_tok(t, "(")) {
+        asm_expr(rest, t->next, v);
+        asm_expect(rest, *rest, ")");
+        return 0;
+    }
+    if (equal_tok(t, ":")) {
+        if (!equal_ident(t->next, "lo12") && !equal_ident(t->next, "hi21")) {
+            asm_error(t, "unknown ':...:' before the symbol; ':lo12:' and ':hi21:' are known");
+        }
+        int spec = equal_ident(t->next, "lo12") ? SPEC_LO12 : SPEC_HI21;
+        asm_expect(rest, t->next->next, ":");
+        asm_primary(rest, *rest, v);
+        if (v->sym < 0) {
+            asm_error(t, "':lo12:' and ':hi21:' need a symbol");
+        }
+        v->spec = spec;
+        return 0;
+    }
+    if (equal_tok(t, ".") && t->next->kind != TK_IDENT) {
+        /* the current position */
+        if (asm_inline) {
+            asm_error(t, "inline assembly cannot name its own address");
+        }
+        asm_val_const(v, asm_pos());
+        *rest = t->next;
+        return 0;
+    }
+    if (asm_inline) {
+        asm_error(t, "inline assembly names a numeric label (\"1b\", \"1f\") only; "
+                     "a symbol goes through an \"r\" operand");
+    }
+    char *name = asm_symbol_name(&t, t, false);
+    if (!name) {
+        asm_error(t, "expected an expression in the assembly");
+    }
+    v->sym = asm_sym(name);
+    if (asyms[v->sym].sec == -2) {
+        /* .equ and "name = value" made it a constant */
+        asm_val_const(v, asyms[v->sym].value);
+    } else {
+        v->val = 0;
+        v->num = 0;
+        v->dir = 0;
+        v->spec = SPEC_NONE;
+    }
+    *rest = t;
+    return 0;
+}
+
+static int64_t asm_unary(Token **rest, Token *t, struct AsmVal *v) {
+    if (equal_tok(t, "-")) {
+        asm_unary(&t, t->next, v);
+        if (!asm_is_const(v)) {
+            asm_error(t, "a symbol needs a constant here");
+        }
+        v->val = (int64_t)(0UL - (uint64_t)v->val);
+        *rest = t;
+        return 0;
+    }
+    if (equal_tok(t, "~") || equal_tok(t, "!")) {
+        bool log = equal_tok(t, "!");
+        asm_unary(&t, t->next, v);
+        if (!asm_is_const(v)) {
+            asm_error(t, "a symbol needs a constant here");
+        }
+        v->val = log ? (v->val == 0) : (int64_t)~(uint64_t)v->val;
+        *rest = t;
+        return 0;
+    }
+    if (equal_tok(t, "+")) {
+        asm_unary(rest, t->next, v);
+        return 0;
+    }
+    return asm_primary(rest, t, v);
+}
+
+/* an immediate: "#" and an expression */
+static void asm_imm(Token **rest, Token *t, struct AsmVal *v) {
+    if (equal_tok(t, "#")) {
+        asm_expr(rest, t->next, v);
+        return;
+    }
+    asm_expr(rest, t, v);
+}
+
+static int64_t asm_imm_const(Token **rest, Token *t) {
+    struct AsmVal v;
+    asm_imm(&t, t, &v);
+    if (!asm_is_const(&v)) {
+        asm_error(t, "the immediate must be a constant");
+    }
+    *rest = t;
+    return v.val;
+}
+
+/* set while data reads its expression: "a - b" of symbols not defined yet
+ * is handed to asm_diff_a and asm_diff_b (-1 for none) instead of an error;
+ * set while .size reads its expression, where "constant - b" may wait too */
+static bool asm_diff_ok;
+static bool asm_size_expr;
+static int asm_diff_a, asm_diff_b;
+
+/* binding power of a binary operator, 0 when the token is none; larger
+ * binds tighter */
+static int asm_prec(Token *t) {
+    static char *const ops[] = {
+        "||", "&&", "|", "^", "&", "==", "!=", "<=", ">=", "<", ">",
+        "<<", ">>", "+", "-", "*", "/", "%", NULL
+    };
+    static const int prec[] = { 1, 2, 3, 4, 5, 6, 6, 7, 7, 7, 7, 8, 8, 9, 9, 10, 10, 10 };
+    for (int i = 0; ops[i]; i++) {
+        if (equal_tok(t, ops[i])) {
+            return prec[i];
+        }
+    }
+    return 0;
+}
+
+static void asm_apply(struct AsmVal *v, struct AsmVal *rhs, Token *op) {
+    if (equal_tok(op, "+") || equal_tok(op, "-")) {
+        int sign = equal_tok(op, "+") ? 1 : -1;
+        if (asm_is_const(v) && asm_is_const(rhs)) {
+            v->val += sign * rhs->val;
+            return;
+        }
+        if (v->num || rhs->num) {
+            asm_error(op, "a numeric label cannot be part of an expression");
+        }
+        if (asm_is_const(rhs)) {
+            /* symbol +/- constant */
+            v->val += sign * rhs->val;
+            return;
+        }
+        if (asm_is_const(v)) {
+            /* constant + symbol */
+            if (sign < 0) {
+                if (asm_size_expr && !rhs->num) {
+                    /* ".size name, . - label": known by the end of the file */
+                    asm_diff_a = -1;
+                    asm_diff_b = rhs->sym;
+                    asm_val_const(v, v->val - rhs->val);
+                    return;
+                }
+                asm_error(op, "a symbol cannot be subtracted from a constant");
+            }
+            struct AsmVal sym = *rhs;
+            sym.val += v->val;
+            *v = sym;
+            return;
+        }
+        /* symbol - symbol: a constant once both are defined */
+        if (sign > 0) {
+            asm_error(op, "two symbols cannot be added");
+        }
+        struct AsmSym *a = &asyms[v->sym];
+        struct AsmSym *b = &asyms[rhs->sym];
+        if (a->sec == -1 || b->sec == -1) {
+            if (!asm_diff_ok) {
+                asm_error(op, "symbol minus symbol needs both defined");
+            }
+            /* in data the value can wait for the definitions */
+            asm_diff_a = v->sym;
+            asm_diff_b = rhs->sym;
+            asm_val_const(v, v->val - rhs->val);
+            return;
+        }
+        if (a->sec >= 0 && b->sec >= 0 && a->sec != b->sec) {
+            asm_error(op, "the two symbols lie in different sections");
+        }
+        asm_val_const(v, (a->value + v->val) - (b->value + rhs->val));
+        return;
+    }
+
+    /* the rest needs constants on both sides */
+    if (!asm_is_const(v) || !asm_is_const(rhs)) {
+        asm_error(op, "this operator needs constants");
+    }
+    int64_t a = v->val, b = rhs->val;
+    if (equal_tok(op, "*")) {
+        v->val = (int64_t)((uint64_t)a * (uint64_t)b);
+    } else if (equal_tok(op, "/") || equal_tok(op, "%")) {
+        if (b == 0) {
+            asm_error(op, "division by zero in the assembly");
+        }
+        v->val = equal_tok(op, "/") ? a / b : a % b;
+    } else if (equal_tok(op, "<<")) {
+        if (b < 0 || b > 63) {
+            asm_error(op, "shift amount out of range");
+        }
+        v->val = (int64_t)((uint64_t)a << b);
+    } else if (equal_tok(op, ">>")) {
+        if (b < 0 || b > 63) {
+            asm_error(op, "shift amount out of range");
+        }
+        v->val = a >> b;
+    } else if (equal_tok(op, "&")) {
+        v->val = a & b;
+    } else if (equal_tok(op, "|")) {
+        v->val = a | b;
+    } else if (equal_tok(op, "^")) {
+        v->val = a ^ b;
+    } else if (equal_tok(op, "==")) {
+        v->val = a == b;
+    } else if (equal_tok(op, "!=")) {
+        v->val = a != b;
+    } else if (equal_tok(op, "<")) {
+        v->val = a < b;
+    } else if (equal_tok(op, ">")) {
+        v->val = a > b;
+    } else if (equal_tok(op, "<=")) {
+        v->val = a <= b;
+    } else if (equal_tok(op, ">=")) {
+        v->val = a >= b;
+    } else if (equal_tok(op, "&&")) {
+        v->val = a && b;
+    } else if (equal_tok(op, "||")) {
+        v->val = a || b;
+    }
+}
+
+static void asm_binop(Token **rest, Token *t, struct AsmVal *v, int min_prec) {
+    asm_unary(&t, t, v);
+    for (;;) {
+        int prec = asm_prec(t);
+        if (prec == 0 || prec < min_prec) {
+            break;
+        }
+        Token *op = t;
+        struct AsmVal rhs;
+        asm_binop(&t, t->next, &rhs, prec + 1);
+        asm_apply(v, &rhs, op);
+    }
+    *rest = t;
+}
+
+static void asm_expr(Token **rest, Token *t, struct AsmVal *v) {
+    asm_binop(rest, t, v, 1);
+}
+
+/* an expression that must be a constant */
+static int64_t asm_const_expr(Token **rest, Token *t) {
+    struct AsmVal v;
+    asm_expr(&t, t, &v);
+    if (!asm_is_const(&v)) {
+        asm_error(t, "the expression must be a constant");
+    }
+    *rest = t;
+    return v.val;
+}
+
+/* a value of `size` bytes with a constant in it */
+static void asm_out_value(int64_t val, int size) {
+    uint8_t bytes[8];
+    bb_write_le(bytes, size, (uint64_t)val);
+    asm_out_bytes(bytes, size);
+}
+/* system registers by name: op0, op1, CRn, CRm, op2; the names match
+ * without regard to case, and S<op0>_<op1>_C<CRn>_C<CRm>_<op2> is read
+ * as well.  scripts/test_as.py holds every entry to GNU as. */
+static const struct AsmSysReg {
+    char *name;
+    int op0, op1, crn, crm, op2;
+} sysregs[] = {
+    {"actlr_el1", 3, 0,  1,  0, 1},
+    {"amair_el1", 3, 0, 10,  3, 0},
+    {"ccsidr_el1", 3, 1,  0,  0, 0},
+    {"clidr_el1", 3, 1,  0,  0, 1},
+    {"cntfrq_el0", 3, 3, 14,  0, 0},
+    {"cnthctl_el2", 3, 4, 14,  1, 0},
+    {"cntkctl_el1", 3, 0, 14,  1, 0},
+    {"cntp_ctl_el0", 3, 3, 14,  2, 1},
+    {"cntp_cval_el0", 3, 3, 14,  2, 2},
+    {"cntp_tval_el0", 3, 3, 14,  2, 0},
+    {"cntpct_el0", 3, 3, 14,  0, 1},
+    {"cntv_ctl_el0", 3, 3, 14,  3, 1},
+    {"cntv_cval_el0", 3, 3, 14,  3, 2},
+    {"cntv_tval_el0", 3, 3, 14,  3, 0},
+    {"cntvct_el0", 3, 3, 14,  0, 2},
+    {"cntvoff_el2", 3, 4, 14,  0, 3},
+    {"contextidr_el1", 3, 0, 13,  0, 1},
+    {"cpacr_el1", 3, 0,  1,  0, 2},
+    {"cptr_el2", 3, 4,  1,  1, 2},
+    {"csselr_el1", 3, 2,  0,  0, 0},
+    {"ctr_el0", 3, 3,  0,  0, 1},
+    {"currentel", 3, 0,  4,  2, 2},
+    {"daif", 3, 3,  4,  2, 1},
+    {"dczid_el0", 3, 3,  0,  0, 7},
+    {"elr_el1", 3, 0,  4,  0, 1},
+    {"elr_el2", 3, 4,  4,  0, 1},
+    {"elr_el3", 3, 6,  4,  0, 1},
+    {"esr_el1", 3, 0,  5,  2, 0},
+    {"esr_el2", 3, 4,  5,  2, 0},
+    {"far_el1", 3, 0,  6,  0, 0},
+    {"fpcr", 3, 3,  4,  4, 0},
+    {"fpsr", 3, 3,  4,  4, 1},
+    {"hcr_el2", 3, 4,  1,  1, 0},
+    {"id_aa64mmfr0_el1", 3, 0,  0,  7, 0},
+    {"id_aa64pfr0_el1", 3, 0,  0,  4, 0},
+    {"mair_el1", 3, 0, 10,  2, 0},
+    {"midr_el1", 3, 0,  0,  0, 0},
+    {"mpidr_el1", 3, 0,  0,  0, 5},
+    {"nzcv", 3, 3,  4,  2, 0},
+    {"par_el1", 3, 0,  7,  4, 0},
+    {"s3_0_c12_c11_5", 3, 0, 12, 11, 5},
+    {"s3_0_c12_c12_0", 3, 0, 12, 12, 0},
+    {"s3_0_c12_c12_5", 3, 0, 12, 12, 5},
+    {"s3_0_c4_c6_0", 3, 0,  4,  6, 0},
+    {"scr_el3", 3, 6,  1,  1, 0},
+    {"sctlr_el1", 3, 0,  1,  0, 0},
+    {"sctlr_el2", 3, 4,  1,  0, 0},
+    {"sp_el0", 3, 0,  4,  1, 0},
+    {"spsel", 3, 0,  4,  2, 0},
+    {"spsr_el1", 3, 0,  4,  0, 0},
+    {"spsr_el2", 3, 4,  4,  0, 0},
+    {"spsr_el3", 3, 6,  4,  0, 0},
+    {"spsr_fiq", 3, 4,  4,  3, 3},
+    {"spsr_irq", 3, 4,  4,  3, 0},
+    {"tcr_el1", 3, 0,  2,  0, 2},
+    {"tpidr_el0", 3, 3, 13,  0, 2},
+    {"tpidr_el1", 3, 0, 13,  0, 4},
+    {"tpidr_el2", 3, 4, 13,  0, 2},
+    {"tpidr_el3", 3, 6, 13,  0, 2},
+    {"tpidrro_el0", 3, 3, 13,  0, 3},
+    {"ttbr0_el1", 3, 0,  2,  0, 0},
+    {"ttbr1_el1", 3, 0,  2,  0, 1},
+    {"vbar_el1", 3, 0, 12,  0, 0},
+    {"vmpidr_el2", 3, 4,  0,  0, 5},
+    {"vpidr_el2", 3, 4,  0,  0, 0},
+    {NULL, 0, 0, 0, 0, 0},
+};
+
+/* ---- words that name something ---- */
+
+static int asm_form(int rtype) {
+    switch (rtype) {
+    case R_AARCH64_JUMP26:
+    case R_AARCH64_CALL26:
+        return ASM_26;
+    case R_AARCH64_TSTBR14:
+        return ASM_14;
+    case R_AARCH64_ADR_PREL_LO21:
+        return ASM_21;
+    default:
+        return ASM_19;
+    }
+}
+
+/* the bits a PC-relative displacement of `delta` bytes puts into a word;
+ * false when the target is out of the instruction's reach */
+static bool asm_disp(int form, int64_t delta, uint32_t *out) {
+    int64_t words = delta >= 0 ? delta / 4 : -((-delta + 3) / 4);
+    switch (form) {
+    case ASM_26:
+        if (words < -(1LL << 25) || words >= (1LL << 25)) {
+            return false;
+        }
+        *out = (uint32_t)(words & 0x3FFFFFF);
+        return true;
+    case ASM_19:
+        if (words < -(1LL << 18) || words >= (1LL << 18)) {
+            return false;
+        }
+        *out = (uint32_t)(words & 0x7FFFF) << 5;
+        return true;
+    case ASM_14:
+        if (words < -(1LL << 13) || words >= (1LL << 13)) {
+            return false;
+        }
+        *out = (uint32_t)(words & 0x3FFF) << 5;
+        return true;
+    default:
+        if (delta < -(1LL << 20) || delta >= (1LL << 20)) {
+            return false;
+        }
+        *out = ((uint32_t)(delta & 3) << 29) | ((uint32_t)(words & 0x7FFFF) << 5);
+        return true;
+    }
+}
+
+/* the numeric labels of the inline statement being assembled: those it
+ * defined, and the forward references that must find one */
+static struct AsmLabDef {
+    int num;
+    int count;
+} *alabdefs, *alabfwd;
+static int alabdefs_cap;
+static int nalabfwd, alabfwd_cap;
+
+static char *asm_inline_label_name(int num, int count) {
+    return strcat2(strcat2(strcat2(strcat2((char *)".L.asm.", i2s((long)asm_stmt_id)),
+                                   (char *)"."), i2s((long)num)),
+                        strcat2((char *)".", i2s((long)count)));
+}
+
+/* "1:" inside a C function: every definition is a label of its own */
+static char *asm_inline_define(int num) {
+    int count = 0;
+    for (int i = 0; i < nalabdefs; i++) {
+        if (alabdefs[i].num == num) {
+            count = alabdefs[i].count + 1;
+        }
+    }
+    alabdefs = (struct AsmLabDef *)asm_grow(alabdefs, &alabdefs_cap, nalabdefs,
+                                             sizeof(struct AsmLabDef));
+    alabdefs[nalabdefs].num = num;
+    alabdefs[nalabdefs].count = count;
+    nalabdefs++;
+    return asm_inline_label_name(num, count);
+}
+
+/* "1b" is the last definition so far, "1f" the next one */
+static char *asm_inline_label(int num, int dir, Token *tok) {
+    int count = -1;
+    for (int i = 0; i < nalabdefs; i++) {
+        if (alabdefs[i].num == num) {
+            count = alabdefs[i].count;
+        }
+    }
+    if (dir == 'b') {
+        if (count < 0) {
+            asm_error(tok, strcat2("numeric label ", strcat2(i2s((long)num), " is not defined above")));
+        }
+    } else {
+        count = count + 1;
+        alabfwd = (struct AsmLabDef *)asm_grow(alabfwd, &alabfwd_cap, nalabfwd,
+                                               sizeof(struct AsmLabDef));
+        alabfwd[nalabfwd].num = num;
+        alabfwd[nalabfwd].count = count;
+        nalabfwd++;
+    }
+    return asm_inline_label_name(num, count);
+}
+
+/* the instruction word at this place points PC-relative at `v`: a constant
+ * is written at once, anything else is a word to complete later */
+static void asm_pcrel(uint32_t word, int rtype, struct AsmVal *v, Token *tok) {
+    if (asm_inline) {
+        int idx = emit(word);
+        if (v->num == 0) {
+            asm_error(tok, "inline assembly can only name a numeric label (\"1b\", \"1f\"); "
+                           "a symbol goes through an \"r\" operand");
+        }
+        char *label = asm_inline_label(v->num, v->dir, tok);
+        jfix_buf = (struct JumpFix *)asm_grow(jfix_buf, &jfix_cap, jfix_len, sizeof(struct JumpFix));
+        jfix_buf[jfix_len].insn_idx = idx;
+        jfix_buf[jfix_len].label = label;
+        jfix_buf[jfix_len].conditional = false;
+        jfix_buf[jfix_len].cond_code = 0;
+        jfix_buf[jfix_len].invert = false;
+        jfix_buf[jfix_len].form = asm_form(rtype);
+        jfix_len++;
+        return;
+    }
+    asm_code();
+    int64_t pos = asm_pos();
+    if (asm_is_const(v)) {
+        uint32_t bits;
+        if (!asm_disp(asm_form(rtype), v->val - pos, &bits)) {
+            asm_error(tok, "the target is too far away for this instruction");
+        }
+        asm_out(word | bits);
+        return;
+    }
+    arefs = (struct AsmRef *)asm_grow(arefs, &arefs_cap, narefs, sizeof(struct AsmRef));
+    struct AsmRef *r = &arefs[narefs];
+    memset(r, 0, sizeof(*r));
+    r->sec = acur;
+    r->off = pos;
+    r->rtype = rtype;
+    r->sym = v->sym;
+    r->ssec = -1;
+    r->addend = v->val;
+    r->num = v->num;
+    r->dir = v->dir;
+    r->lit = -1;
+    r->sym2 = -1;
+    narefs++;
+    asm_out(word);
+}
+
+/* a word whose field is completed by a relocation against a symbol: the
+ * page of it, its low 12 bits, its address */
+static void asm_reloc_word(uint32_t word, int rtype, struct AsmVal *v, Token *tok) {
+    if (asm_inline || asm_is_const(v) || v->num) {
+        asm_error(tok, "this operand needs a symbol, and the file kind of assembly");
+    }
+    asm_code();
+    arefs = (struct AsmRef *)asm_grow(arefs, &arefs_cap, narefs, sizeof(struct AsmRef));
+    struct AsmRef *r = &arefs[narefs];
+    memset(r, 0, sizeof(*r));
+    r->sec = acur;
+    r->off = asm_pos();
+    r->rtype = rtype;
+    r->sym = v->sym;
+    r->ssec = -1;
+    r->addend = v->val;
+    r->lit = -1;
+    r->sym2 = -1;
+    narefs++;
+    asm_out(word);
+}
+
+static void asm_add_ref(int rtype, struct AsmVal *v) {
+    arefs = (struct AsmRef *)asm_grow(arefs, &arefs_cap, narefs, sizeof(struct AsmRef));
+    struct AsmRef *r = &arefs[narefs];
+    memset(r, 0, sizeof(*r));
+    r->sec = acur;
+    r->off = asm_pos();
+    r->rtype = rtype;
+    r->sym = v->sym;
+    r->ssec = -1;
+    r->addend = v->val;
+    r->num = v->num;
+    r->dir = v->dir;
+    r->lit = -1;
+    r->sym2 = -1;
+    narefs++;
+}
+
+/* ---- literal pools ---- */
+
+/* the entry of the current section's literal pool that holds `v`; a second
+ * load of the same value shares the entry */
+static int asm_pool_add(struct AsmVal *v, Token *tok) {
+    if (asm_inline) {
+        asm_error(tok, "inline assembly cannot load a literal; the value goes through an \"r\" operand");
+    }
+    if (v->num) {
+        asm_error(tok, "a numeric label cannot be loaded as a literal");
+    }
+    bool is_const = asm_is_const(v);
+    for (int i = 0; i < nalits; i++) {
+        struct AsmLit *l = &alits[i];
+        if (l->sec == acur && l->off < 0 && l->is_const == is_const &&
+            l->sym == v->sym && l->val == v->val) {
+            return i;
+        }
+    }
+    alits = (struct AsmLit *)asm_grow(alits, &alits_cap, nalits, sizeof(struct AsmLit));
+    struct AsmLit *l = &alits[nalits];
+    l->sec = acur;
+    l->is_const = is_const;
+    l->val = v->val;
+    l->sym = v->sym;
+    l->off = -1;
+    if (asecs[acur].pool_order < 0) {
+        asecs[acur].pool_order = npool_order++;
+    }
+    return nalits++;
+}
+
+/* put the literal pool of a section behind what is in it so far */
+static void asm_pool_dump(int sec) {
+    int saved = acur;
+    acur = sec;
+    int first = -1;
+    for (int i = 0; i < nalits; i++) {
+        if (alits[i].sec == sec && alits[i].off < 0) {
+            first = i;
+            break;
+        }
+    }
+    if (first < 0) {
+        acur = saved;
+        return;
+    }
+    struct AsmSec *s = &asecs[sec];
+    /* the pool is 8-byte aligned; its padding is zero, and in code it
+     * counts as code */
+    int64_t pad = 8 - asm_pos() % 8;
+    if (pad != 8) {
+        if (s->flags & SHF_EXECINSTR) {
+            asm_code();
+        }
+        asm_out_fill((int64_t)align_up64((uint64_t)asm_pos(), 8) - asm_pos(), 0, 1);
+    }
+    asm_data();
+    for (int i = first; i < nalits; i++) {
+        struct AsmLit *l = &alits[i];
+        if (l->sec != sec || l->off >= 0) {
+            continue;
+        }
+        l->off = asm_pos();
+        if (l->is_const) {
+            asm_out_value(l->val, 8);
+        } else {
+            struct AsmVal v;
+            v.sym = l->sym;
+            v.val = l->val;
+            v.num = 0;
+            v.dir = 0;
+            v.spec = SPEC_NONE;
+            asm_add_ref(R_AARCH64_ABS64, &v);
+            asm_out_value(0, 8);
+        }
+    }
+    asm_set_align(8);
+    acur = saved;
+}
+
+/* ---- instructions ---- */
+
+/* ---- data processing ---- */
+
+/* encode a logical immediate (AND, ORR, EOR, ANDS with #imm): a run of
+ * ones, rotated, repeated to fill the register */
+static bool asm_logimm(uint64_t imm, bool is64, uint32_t *enc) {
+    if (!is64) {
+        if (imm >> 32) {
+            return false;
+        }
+        imm |= imm << 32;
+    }
+    for (int esize = 2; esize <= 64; esize *= 2) {
+        if (!is64 && esize > 32) {
+            return false;
+        }
+        uint64_t mask = esize == 64 ? ~0ULL : ((1ULL << esize) - 1);
+        uint64_t chunk = imm & mask;
+        uint64_t rep = chunk;
+        for (int b = esize; b < 64; b += esize) {
+            if (!is64 && b >= 64) {
+                break;
+            }
+            rep |= chunk << b;
+        }
+        if (rep != imm) {
+            continue;
+        }
+        /* a run of ones rotated inside the element; a run as long as the
+         * element itself is a pattern of a wider element, not this one */
+        int maxlen = esize == 64 ? 64 : esize - 1;
+        for (int len = 1; len <= maxlen; len++) {
+            uint64_t ones = len == 64 ? ~0ULL : (1ULL << len) - 1;
+            for (int r = 0; r < esize; r++) {
+                uint64_t rot = r == 0 ? ones : ((ones >> r) | (ones << (esize - r)));
+                rot &= mask;
+                if (rot == chunk) {
+                    int n = esize == 64 ? 1 : 0;
+                    int levels = 0;
+                    while ((1 << levels) < esize) {
+                        levels++;
+                    }
+                    uint32_t imms = (uint32_t)(((0x3F << (levels + 1)) & 0x3F) | (uint32_t)(len - 1));
+                    *enc = ((uint32_t)n << 22) | ((uint32_t)r << 16) | (imms << 10);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/* ---- data processing ---- */
+
+/* x or w register, as written */
+static Token *asm_reg_xw(Token *t, struct AsmReg *r) {
+    Token *next = t;
+    if (!asm_reg(&next, t, r) || (r->cls != REG_X && r->cls != REG_W)) {
+        asm_error(t, "expected an x or w register");
+    }
+    return next;
+}
+
+/* the first register of an instruction: x or w; sp where there is room */
+static Token *asm_dest(Token *t, struct AsmReg *rd, bool sp_ok) {
+    Token *next = t;
+    if (!asm_reg(&next, t, rd) || rd->cls == REG_Q || (rd->cls == REG_SP && !sp_ok)) {
+        asm_error(t, sp_ok ? "expected a register or sp" : "expected an x or w register");
+    }
+    return next;
+}
+
+static void asm_same_size(struct AsmReg *a, struct AsmReg *b, Token *t) {
+    bool ok = (a->cls == REG_X || a->cls == REG_SP) == (b->cls == REG_X || b->cls == REG_SP);
+    if (!ok) {
+        asm_error(t, "the register sizes do not match");
+    }
+}
+
+/* the register after the operand register of add, sub, and, orr...: it may
+ * be shifted, and for a 64-bit destination of add and sub it may be a
+ * 32-bit register that widens */
+struct AsmSource {
+    struct AsmReg rm;
+    bool extended;
+    int shift;        /* 0 lsl, 1 lsr, 2 asr, 3 ror */
+    int amount;
+    int option;       /* the extension: uxtb uxth uxtw uxtx sxtb sxth sxtw sxtx */
+};
+
+static bool asm_source(Token **rest, Token *t, bool sf, struct AsmSource *src) {
+    static char *const shifts[] = { "lsl", "lsr", "asr", "ror", NULL };
+    static char *const extends[] = {
+        "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx", NULL
+    };
+    Token *next = t;
+    if (!asm_reg(&next, t, &src->rm) || src->rm.cls == REG_SP || src->rm.cls == REG_Q) {
+        return false;
+    }
+    src->extended = false;
+    src->shift = 0;
+    src->amount = 0;
+    src->option = 0;
+    if (!equal_tok(next, ",")) {
+        *rest = next;
+        return true;
+    }
+    Token *mod = next->next;
+    for (int i = 0; shifts[i]; i++) {
+        if (equal_ident(mod, shifts[i])) {
+            /* a shifted register has the destination's size */
+            if ((src->rm.cls == REG_X) != sf) {
+                asm_error(t, "the register sizes do not match");
+            }
+            src->shift = i;
+            src->amount = (int)asm_imm_const(&next, mod->next);
+            if (src->amount >= (sf ? 64 : 32) || (i == 3 && src->amount == 0)) {
+                asm_error(mod, "shift amount out of range");
+            }
+            *rest = next;
+            return true;
+        }
+    }
+    for (int i = 0; extends[i]; i++) {
+        if (equal_ident(mod, extends[i])) {
+            if (!sf) {
+                asm_error(mod, "an extended register needs a 64-bit destination");
+            }
+            /* only uxtx and sxtx take a 64-bit register */
+            bool wide = i == 3 || i == 7;
+            if ((src->rm.cls == REG_X) != wide) {
+                asm_error(t, "the register size does not fit this extension");
+            }
+            src->extended = true;
+            src->option = i;
+            next = mod->next;
+            if (equal_tok(next, "#") || next->kind == TK_NUM) {
+                src->amount = (int)asm_imm_const(&next, next);
+                if (src->amount > (wide ? 8 : 4)) {
+                    asm_error(mod, "extension amount out of range");
+                }
+            }
+            *rest = next;
+            return true;
+        }
+    }
+    asm_error(mod, "expected a shift or an extension of the register");
+    return false;
+}
+
+/* add, adds, sub, subs; without a destination (cmp, cmn) it is the zero
+ * register */
+/* arg: 1 subtract, 2 set the flags, 4 no destination (cmp, cmn) */
+static void asm_add_sub(Token **rest, Token *t, Token *stop, int arg) {
+    bool sub = arg & 1, flags = arg & 2, no_dest = arg & 4;
+    Token *tok = t;
+    struct AsmReg rd, rn;
+    (void)stop;
+    rd.cls = REG_X;
+    rd.num = 31;
+    Token *next = t;
+    if (!no_dest) {
+        next = asm_dest(t, &rd, true);
+        asm_expect(&next, next, ",");
+    }
+    next = asm_dest(next, &rn, true);
+    asm_expect(&next, next, ",");
+    if (no_dest) {
+        rd.cls = rn.cls;
+    }
+    asm_same_size(&rd, &rn, t);
+    bool sf = rd.cls == REG_X || rd.cls == REG_SP;
+    bool sp = rd.cls == REG_SP || rn.cls == REG_SP;
+    int rdn = rd.cls == REG_SP ? 31 : rd.num;
+    int rnn = rn.cls == REG_SP ? 31 : rn.num;
+    uint32_t head = ((uint32_t)sf << 31) | ((uint32_t)sub << 30) | ((uint32_t)flags << 29);
+
+    struct AsmSource src;
+    if (asm_source(&next, next, sf, &src)) {
+        /* sp is a register of the extended form, and is not compared */
+        if (flags && sp) {
+            asm_error(t, "sp is not compared");
+        }
+        if (!no_dest && rdn == 31 && !sp) {
+            asm_error(t, "the destination cannot be the zero register");
+        }
+        if (sp && !src.extended) {
+            /* "add xd, sp, xm": the extended form with uxtx, a plain x register
+             * or one shifted by lsl */
+            if (src.shift != 0 || src.amount > 8) {
+                asm_error(t, "sp is added to a register as it is or shifted by lsl");
+            }
+            src.extended = true;
+            src.option = 3;
+        }
+        uint32_t w = 0x0B000000u | head | ((uint32_t)src.rm.num << 16) |
+                     ((uint32_t)rnn << 5) | (uint32_t)rdn;
+        if (src.extended) {
+            w |= (1u << 21) | ((uint32_t)src.option << 13) | ((uint32_t)src.amount << 10);
+        } else {
+            w |= ((uint32_t)src.shift << 22) | ((uint32_t)src.amount << 10);
+        }
+        asm_code();
+        asm_out(w);
+        *rest = next;
+        return;
+    }
+
+    /* the immediate form */
+    struct AsmVal v;
+    asm_imm(&next, next, &v);
+    bool sh = false;
+    if (equal_tok(next, ",")) {
+        Token *mod = next->next;
+        if (!equal_ident(mod, "lsl") || asm_imm_const(&next, mod->next) != 12) {
+            asm_error(mod, "an immediate shifts by 12 or not at all");
+        }
+        sh = true;
+    }
+    if (!asm_is_const(&v)) {
+        /* add xd, xn, :lo12:symbol */
+        if (sh || sub || flags || no_dest || v.spec != SPEC_LO12) {
+            asm_error(tok, "a symbol is named by \"add xd, xn, :lo12:symbol\" only");
+        }
+        asm_reloc_word(0x11000000u | head | ((uint32_t)rnn << 5) | (uint32_t)rdn,
+                       R_AARCH64_ADD_ABS_LO12_NC, &v, tok);
+    } else {
+        int64_t imm = v.val;
+        if (imm > 4095 && imm % 4096 == 0 && imm / 4096 <= 4095) {
+            /* a multiple of 4096 up to 4095 of them is #n, lsl #12 */
+            sh = true;
+            imm /= 4096;
+        }
+        if (imm < 0 || imm > 4095) {
+            asm_error(t, "the immediate does not fit in 12 bits");
+        }
+        asm_code();
+        asm_out(0x11000000u | head | ((uint32_t)sh << 22) | ((uint32_t)imm << 10) |
+                ((uint32_t)rnn << 5) | (uint32_t)rdn);
+    }
+    *rest = next;
+}
+
+/* and, orr, eor, ands; bic, eon and bics invert the operand; without a
+ * destination (tst) it is the zero register */
+/* arg: the operation (and, orr, eor, ands), 4 inverted (bic, eon, bics),
+ * 8 no destination (tst) */
+static void asm_logical(Token **rest, Token *t, Token *stop, int arg) {
+    int opc = arg & 3;
+    bool invert = arg & 4, no_dest = arg & 8;
+    Token *tok = t;
+    struct AsmReg rd, rn;
+    (void)stop;
+    rd.cls = REG_X;
+    rd.num = 31;
+    Token *next = t;
+    if (!no_dest) {
+        next = asm_dest(t, &rd, false);
+        asm_expect(&next, next, ",");
+    }
+    next = asm_dest(next, &rn, false);
+    if (no_dest) {
+        /* tst, bic and the other two-operand forms: the register decides */
+        rd.cls = rn.cls;
+    }
+    asm_expect(&next, next, ",");
+    asm_same_size(&rd, &rn, t);
+    bool sf = rd.cls == REG_X;
+    struct AsmSource src;
+    if (asm_source(&next, next, sf, &src)) {
+        if (src.extended) {
+            asm_error(t, "a logical operation takes a shifted register");
+        }
+        asm_code();
+        asm_out(0x0A000000u | ((uint32_t)sf << 31) | ((uint32_t)opc << 29) |
+                ((uint32_t)src.shift << 22) | ((uint32_t)invert << 21) |
+                ((uint32_t)src.rm.num << 16) | ((uint32_t)src.amount << 10) |
+                ((uint32_t)rn.num << 5) | (uint32_t)rd.num);
+        *rest = next;
+        return;
+    }
+    struct AsmVal v;
+    asm_imm(&next, next, &v);
+    if (!asm_is_const(&v)) {
+        asm_error(tok, "a logical immediate must be a constant");
+    }
+    uint64_t all = sf ? ~0ULL : 0xFFFFFFFFu;
+    uint64_t imm = (uint64_t)v.val & all;
+    if (invert) {
+        imm = (~imm) & all;
+    }
+    uint32_t enc;
+    if (!asm_logimm(imm, sf, &enc)) {
+        asm_error(t, strcat2(i2s((long)v.val), " is not a logical immediate"));
+    }
+    asm_code();
+    asm_out(0x12000000u | ((uint32_t)sf << 31) | ((uint32_t)opc << 29) | enc |
+            ((uint32_t)rn.num << 5) | (uint32_t)rd.num);
+    *rest = next;
+}
+
+/* movz, movn, movk: opc 2, 0, 3 */
+static void asm_mov_wide(Token **rest, Token *t, Token *stop, int opc) {
+    (void)stop;
+    struct AsmReg rd;
+    Token *next = asm_dest(t, &rd, false);
+    bool sf = rd.cls == REG_X;
+    asm_expect(&next, next, ",");
+    int64_t imm = asm_imm_const(&next, next);
+    if (imm < 0 || imm > 0xFFFF) {
+        asm_error(t, "the immediate does not fit in 16 bits");
+    }
+    int64_t shift = 0;
+    if (equal_tok(next, ",")) {
+        Token *mod = next->next;
+        if (!equal_ident(mod, "lsl")) {
+            asm_error(mod, "expected 'lsl #n'");
+        }
+        shift = asm_imm_const(&next, mod->next);
+        if (shift % 16 != 0 || shift < 0 || shift > (sf ? 48 : 16)) {
+            asm_error(mod, "the shift is not 0, 16, 32 or 48");
+        }
+    }
+    asm_code();
+    asm_out(0x12800000u | ((uint32_t)sf << 31) | ((uint32_t)opc << 29) |
+            ((uint32_t)(shift / 16) << 21) | ((uint32_t)imm << 5) | (uint32_t)rd.num);
+    *rest = next;
+}
+
+/* mov of an immediate: GNU as takes movz when the value is one 16-bit
+ * part, then movn, then an ORR immediate */
+static void asm_mov_imm(bool sf, int rd, int64_t value, Token *tok) {
+    uint64_t all = sf ? ~0ULL : 0xFFFFFFFFu;
+    uint64_t v = (uint64_t)value & all;
+    for (int form = 0; form < 2; form++) {
+        uint64_t x = form ? (~v & all) : v;
+        for (int part = 0; part < (sf ? 4 : 2); part++) {
+            uint64_t piece = (x >> (16 * part)) & 0xFFFFu;
+            if (x == (piece << (16 * part))) {
+                asm_code();
+                /* movz has bit 30, movn has not */
+                asm_out(0x12800000u | ((uint32_t)sf << 31) | ((uint32_t)(1 - form) << 30) |
+                        ((uint32_t)part << 21) | ((uint32_t)piece << 5) | (uint32_t)rd);
+                return;
+            }
+        }
+    }
+    uint32_t enc;
+    if (!asm_logimm(v, sf, &enc)) {
+        asm_error(tok, strcat2(i2s((long)value), " does not fit in one mov"));
+    }
+    asm_code();
+    /* orr rd, zr, #imm */
+    asm_out(0x32000000u | ((uint32_t)sf << 31) | (1u << 29) | enc | (31u << 5) | (uint32_t)rd);
+}
+
+/* mov between registers, with sp, and of an immediate */
+static void asm_mov(Token **rest, Token *t, Token *stop, int arg) {
+    Token *tok = t;
+    (void)stop;
+    (void)arg;
+    struct AsmReg rd, rm;
+    Token *next = asm_dest(t, &rd, true);
+    asm_expect(&next, next, ",");
+    if (asm_reg(&next, next, &rm) && rm.cls != REG_Q) {
+        if (rd.cls == REG_SP || rm.cls == REG_SP) {
+            /* mov xd, sp and mov sp, xm are adds of zero */
+            asm_same_size(&rd, &rm, t);
+            asm_code();
+            asm_out(0x91000000u | ((uint32_t)rm.num << 5) | (uint32_t)rd.num);
+        } else {
+            asm_same_size(&rd, &rm, t);
+            asm_code();
+            /* orr rd, zr, rm */
+            asm_out(0x2A000000u | ((uint32_t)(rd.cls == REG_X) << 31) |
+                    ((uint32_t)rm.num << 16) | (31u << 5) | (uint32_t)rd.num);
+        }
+        *rest = next;
+        return;
+    }
+    int64_t v = asm_imm_const(&next, next);
+    asm_mov_imm(rd.cls == REG_X || rd.cls == REG_SP, rd.num, v, tok);
+    *rest = next;
+}
+
+/* a bitfield move of the operands already read: ubfm (0), sbfm (1),
+ * bfm (2); the opcode field of the instruction orders them sbfm, bfm, ubfm
+ */
+static void asm_emit_bitfield(bool sf, int opc, struct AsmReg *rd, struct AsmReg *rn,
+                              int64_t r, int64_t s) {
+    if (r < 0 || s < 0 || r >= (sf ? 64 : 32) || s >= (sf ? 64 : 32)) {
+        error_nof("the bitfield operands are out of range in the assembly");
+    }
+    asm_code();
+    asm_out(0x13000000u | ((uint32_t)sf << 31) | ((uint32_t)(opc == 0 ? 2 : opc - 1) << 29) |
+            ((uint32_t)sf << 22) | ((uint32_t)r << 16) | ((uint32_t)s << 10) |
+            ((uint32_t)rn->num << 5) | (uint32_t)rd->num);
+}
+
+/* ubfm, sbfm, bfm: rd, rn, #immr, #imms */
+static void asm_bitfield_move(Token **rest, Token *t, Token *stop, int opc) {
+    (void)stop;
+    struct AsmReg rd, rn;
+    Token *next = asm_dest(t, &rd, false);
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rn);
+    asm_same_size(&rd, &rn, t);
+    asm_expect(&next, next, ",");
+    int64_t r = asm_imm_const(&next, next);
+    asm_expect(&next, next, ",");
+    int64_t s = asm_imm_const(&next, next);
+    asm_emit_bitfield(rd.cls == REG_X, opc, &rd, &rn, r, s);
+    *rest = next;
+}
+
+/* lsl, lsr, asr, ror */
+static void asm_shift(Token **rest, Token *t, Token *stop, int kind) {
+    (void)stop;
+    struct AsmReg rd, rn, rm;
+    Token *next = asm_dest(t, &rd, false);
+    bool sf = rd.cls == REG_X;
+    int bits = sf ? 64 : 32;
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rn);
+    asm_same_size(&rd, &rn, t);
+    asm_expect(&next, next, ",");
+    if (asm_reg(&next, next, &rm) && (rm.cls == REG_X || rm.cls == REG_W)) {
+        asm_same_size(&rd, &rm, t);
+        asm_code();
+        asm_out(0x1AC02000u | ((uint32_t)sf << 31) | ((uint32_t)kind << 10) |
+                ((uint32_t)rm.num << 16) | ((uint32_t)rn.num << 5) | (uint32_t)rd.num);
+        *rest = next;
+        return;
+    }
+    int64_t n = asm_imm_const(&next, next);
+    if (n < 0 || n >= bits || (kind == 3 && n == 0)) {
+        asm_error(t, "shift amount out of range");
+    }
+    if (kind == 3) {
+        /* a rotate by a constant is a funnel shift of the register through
+         * itself */
+        asm_code();
+        asm_out(0x13800000u | ((uint32_t)sf << 31) | ((uint32_t)sf << 22) |
+                ((uint32_t)n << 10) | ((uint32_t)rn.num << 16) | ((uint32_t)rn.num << 5) |
+                (uint32_t)rd.num);
+    } else {
+        /* lsl is a move from (size - n), lsr and asr from n; the field ends
+         * at the top bit, or for lsl where the part shifted out begins */
+        asm_emit_bitfield(sf, kind == 2 ? 1 : 0, &rd, &rn, kind == 0 ? (bits - n) % bits : n,
+                          kind == 0 ? bits - 1 - n : bits - 1);
+    }
+    *rest = next;
+}
+
+/* ubfx and sbfx: #width bits from #lsb */
+static void asm_bitfield_extract(Token **rest, Token *t, Token *stop, int opc) {
+    (void)stop;
+    struct AsmReg rd, rn;
+    Token *next = asm_dest(t, &rd, false);
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rn);
+    asm_same_size(&rd, &rn, t);
+    asm_expect(&next, next, ",");
+    int64_t lsb = asm_imm_const(&next, next);
+    asm_expect(&next, next, ",");
+    int64_t width = asm_imm_const(&next, next);
+    if (width < 1) {
+        asm_error(t, "a bitfield is at least one bit wide");
+    }
+    asm_emit_bitfield(rd.cls == REG_X, opc, &rd, &rn, lsb, lsb + width - 1);
+    *rest = next;
+}
+
+/* the extend aliases of the bitfield moves: uxtb, uxth, sxtb and sxth keep
+ * 32 bits or widen; uxtw and sxtw widen all 32 bits */
+static void asm_extend(Token **rest, Token *t, Token *stop, int arg) {
+    /* arg: the move (ubfm or sbfm), the field's top bit, and 32 when all of
+     * a 32-bit source widens */
+    int opc = arg & 1, imms = (arg >> 1) & 31;
+    bool widen = arg & 32;
+    struct AsmReg rd, rn;
+    (void)stop;
+    Token *next = asm_dest(t, &rd, false);
+    bool sf = rd.cls == REG_X;
+    if (widen && !sf) {
+        asm_error(t, "the destination is a 64-bit register here");
+    }
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rn);
+    if (rn.cls != REG_W) {
+        asm_error(t, "the source is a 32-bit register here");
+    }
+    if (widen && opc == 0) {
+        /* GNU as writes uxtw as what it is on the machine, a 32-bit move,
+         * whose result the 64-bit register holds widened */
+        asm_code();
+        asm_out(0x2A0003E0u | ((uint32_t)rn.num << 16) | (uint32_t)rd.num);
+        *rest = next;
+        return;
+    }
+    asm_emit_bitfield(sf, opc, &rd, &rn, 0, imms);
+    *rest = next;
+}
+
+/* mvn, rev, rev16, rev32, clz, rbit */
+static void asm_unary_op(Token **rest, Token *t, Token *stop, int kind) {
+    (void)stop;
+    struct AsmReg rd, rn;
+    Token *next = asm_dest(t, &rd, false);
+    bool sf = rd.cls == REG_X;
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rn);
+    asm_same_size(&rd, &rn, t);
+    static const uint32_t words32[] = {
+        0x2A200000u,  /* mvn: orn rd, zr, rm */
+        0x5AC00800u,  /* rev */
+        0x5AC00400u,  /* rev16 */
+        0,            /* rev32 has no 32-bit form */
+        0x5AC01000u,  /* clz */
+        0x5AC00000u,  /* rbit */
+    };
+    static const uint32_t words64[] = {
+        0xAA200000u, 0xDAC00C00u, 0xDAC00400u, 0xDAC00800u, 0xDAC01000u, 0xDAC00000u,
+    };
+    if (kind == 3 && !sf) {
+        asm_error(t, "rev32 needs a 64-bit register");
+    }
+    uint32_t w = (sf ? words64[kind] : words32[kind]) | ((uint32_t)rn.num << 5) |
+                 (uint32_t)rd.num;
+    if (kind == 0) {
+        w |= (uint32_t)rn.num << 16 | 31u << 5;
+    }
+    asm_code();
+    asm_out(w);
+    *rest = next;
+}
+
+/* csel (0), csinc (1), csinv (2), csneg (3); form 1 leaves the third
+ * register out (cinc, cinv, cneg) and form 2 the second as well (cset),
+ * which puts the zero register in their place and turns the condition
+ * around */
+static void asm_conditional(Token **rest, Token *t, Token *stop, int arg) {
+    int op = arg & 3, form = arg >> 2;
+    (void)stop;
+    struct AsmReg rd, rn, rm;
+    Token *next = asm_dest(t, &rd, false);
+    bool sf = rd.cls == REG_X;
+    rn.cls = sf ? REG_X : REG_W;
+    rn.num = 31;
+    rm = rn;
+    if (form < 2) {
+        asm_expect(&next, next, ",");
+        next = asm_reg_xw(next, &rn);
+        asm_same_size(&rd, &rn, t);
+    }
+    if (form == 0) {
+        asm_expect(&next, next, ",");
+        next = asm_reg_xw(next, &rm);
+        asm_same_size(&rd, &rm, t);
+    }
+    if (form == 1) {
+        /* cinc, cinv and cneg: the register is the second one as well */
+        rm = rn;
+    }
+    asm_expect(&next, next, ",");
+    if (next->kind != TK_IDENT || asm_cond(next->str) < 0) {
+        asm_error(next, "expected a condition");
+    }
+    int cond = asm_cond(next->str);
+    if (form > 0 && cond >= 14) {
+        asm_error(next, "cset, cinc, cinv and cneg take a condition other than al and nv");
+    }
+    next = next->next;
+    if (form > 0) {
+        cond ^= 1;
+    }
+    asm_code();
+    asm_out(0x1A800000u | ((uint32_t)sf << 31) | ((uint32_t)(op & 2) << 29) |
+            ((uint32_t)rm.num << 16) | ((uint32_t)cond << 12) | ((uint32_t)(op & 1) << 10) |
+            ((uint32_t)rn.num << 5) | (uint32_t)rd.num);
+    *rest = next;
+}
+
+/* kind: 0 mul, 1 mneg, 2 madd, 3 msub, 4 smull, 5 umull, 6 smnegl,
+ * 7 smaddl, 8 umaddl, 9 smsubl, 10 umsubl, 11 smulh, 12 umulh, 13 sdiv,
+ * 14 udiv */
+static void asm_multiply(Token **rest, Token *t, Token *stop, int kind) {
+    (void)stop;
+    struct AsmReg rd, rn, rm, ra;
+    Token *next = asm_dest(t, &rd, false);
+    bool sf = rd.cls == REG_X;
+    bool wide = kind >= 4 && kind <= 10;   /* 32-bit sources, 64-bit result */
+
+    if (wide && !sf) {
+        asm_error(t, "the destination of a widening multiply is 64 bits");
+    }
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rn);
+    asm_expect(&next, next, ",");
+    next = asm_reg_xw(next, &rm);
+    if (wide) {
+        if (rn.cls != REG_W || rm.cls != REG_W) {
+            asm_error(t, "the sources of a widening multiply are 32 bits");
+        }
+    } else {
+        asm_same_size(&rd, &rn, t);
+        asm_same_size(&rd, &rm, t);
+    }
+    ra.cls = sf ? REG_X : REG_W;
+    ra.num = 31;
+    bool has_ra = kind == 2 || kind == 3 || (kind >= 7 && kind <= 10);
+    if (equal_tok(next, ",")) {
+        if (!has_ra) {
+            asm_error(next, "this multiply has no addend");
+        }
+        next = asm_reg_xw(next->next, &ra);
+        asm_same_size(&rd, &ra, t);
+    }
+    uint32_t w;
+    if (kind == 11 || kind == 12) {
+        /* the high half of a 64-bit product */
+        if (!sf || rn.cls != REG_X) {
+            asm_error(t, "the high half of a product needs x registers");
+        }
+        w = (kind == 11 ? 0x9B407C00u : 0x9BC07C00u) | ((uint32_t)rm.num << 16) |
+            ((uint32_t)rn.num << 5) | (uint32_t)rd.num;
+    } else if (kind == 13 || kind == 14) {
+        w = (kind == 13 ? 0x1AC00C00u : 0x1AC00800u) | ((uint32_t)sf << 31) |
+            ((uint32_t)rm.num << 16) | ((uint32_t)rn.num << 5) | (uint32_t)rd.num;
+    } else {
+        /* the first four add or subtract in the destination's size, the
+         * others widen; bit 15 subtracts, and the forms without an addend
+         * take the zero register */
+        static const uint32_t base[15] = {
+            0x1B000000u, 0x1B000000u, 0x1B000000u, 0x1B000000u,
+            0x9B200000u, 0x9BA00000u, 0x9B200000u, 0x9B200000u, 0x9BA00000u,
+            0x9B200000u, 0x9BA00000u, 0, 0, 0, 0,
+        };
+        static const bool sub[15] = {
+            false, true, false, true, false, false, true, false, false, true, true,
+            false, false, false, false,
+        };
+        w = base[kind] | ((uint32_t)sf << 31) | ((uint32_t)sub[kind] << 15) |
+            ((uint32_t)rm.num << 16) | ((uint32_t)ra.num << 10) |
+            ((uint32_t)rn.num << 5) | (uint32_t)rd.num;
+    }
+    asm_code();
+    asm_out(w);
+    *rest = next;
+}
+
+/* ---- loads and stores ---- */
+
+/* the base of an address: an x register or sp */
+static Token *asm_base(Token *t, struct AsmReg *rn) {
+    Token *next = t;
+    if (!asm_reg(&next, t, rn) || (rn->cls != REG_X && rn->cls != REG_SP)) {
+        asm_error(t, "expected an x register or sp as the address");
+    }
+    return next;
+}
+
+/* the extension the index register of an address was given, as asm_index
+ * read it */
+static int g_asm_option;
+
+/* the index register of an address: an x register taken as it is, by "lsl"
+ * (the default) or widened by "sxtx", or a w register widened by "uxtw" (the
+ * default) or "sxtw"; the widening or shift is by nothing or by the size of
+ * the access, and `size` is log2 of it */
+static Token *asm_index(Token *t, struct AsmReg *rm, int size, bool *by_size) {
+    Token *next = t;
+    if (!asm_reg(&next, t, rm) || (rm->cls != REG_X && rm->cls != REG_W)) {
+        asm_error(t, "expected an x or w register as the index");
+    }
+    bool x = rm->cls == REG_X;
+    /* lsl of an x register is uxtx, the option 3; uxtw of a w register is 2 */
+    g_asm_option = x ? 3 : 2;
+    *by_size = false;
+    if (!equal_tok(next, ",")) {
+        return next;
+    }
+    Token *mod = next->next;
+    if (x && equal_ident(mod, "sxtx")) {
+        g_asm_option = 7;
+    } else if (x && equal_ident(mod, "lsl")) {
+        g_asm_option = 3;
+    } else if (!x && equal_ident(mod, "sxtw")) {
+        g_asm_option = 6;
+    } else if (!x && equal_ident(mod, "uxtw")) {
+        g_asm_option = 2;
+    } else {
+        asm_error(mod, x ? "an x index register goes by lsl or by sxtx"
+                         : "a w index register goes by uxtw or by sxtw");
+    }
+    next = mod->next;
+    if (equal_tok(next, "#") || next->kind == TK_NUM) {
+        int64_t amount = asm_imm_const(&next, next);
+        if (amount != 0 && amount != size) {
+            asm_error(mod, "the index shifts by nothing or by the size of the access");
+        }
+        *by_size = amount != 0;
+    }
+    return next;
+}
+
+/* ldr, str, ldrb, strb, ldrh, strh, ldrsb, ldrsh, ldrsw: `size` is log2 of
+ * the access and `opc` the form's two bits, both -1 when the data register
+ * decides; `dest` is REG_W or REG_X when only that one loads, 0 for
+ * either; `store` is set for str, strb and strh */
+/* arg: 0-1 the size, 3 by the register; 2-3 the opc, 3 by the register;
+ * 4-5 the data register a load needs, 1 for w and 2 for x; 6 a store */
+static void asm_load_store(Token **rest, Token *t, Token *stop, int arg) {
+    int size = (arg & 3) == 3 ? -1 : arg & 3;
+    int opc = ((arg >> 2) & 3) == 3 ? -1 : (arg >> 2) & 3;
+    int dest = ((arg >> 4) & 3) == 2 ? REG_W : ((arg >> 4) & 3) == 1 ? REG_X : 0;
+    bool store = arg & 64;
+    bool unscaled = arg & 128;
+    struct AsmReg rt, rn, rm;
+    (void)stop;
+    Token *next = asm_reg_xw(t, &rt);
+    if ((dest == REG_W && rt.cls != REG_W) || (dest == REG_X && rt.cls != REG_X)) {
+        asm_error(t, dest == REG_W ? "the data register is a w register here"
+                                   : "the data register is an x register here");
+    }
+    bool sf = rt.cls == REG_X;
+    if (size < 0) {
+        size = sf ? 3 : 2;
+    }
+    if (opc < 0) {
+        /* the sign-extended byte and halfword loads: 10 reads an x
+         * register, 11 a w register */
+        opc = sf ? 2 : 3;
+    }
+    uint32_t head = ((uint32_t)size << 30) | ((uint32_t)opc << 22);
+    uint32_t rt_field = (uint32_t)rt.num;
+    asm_expect(&next, next, ",");
+
+    if (equal_tok(next, "=")) {
+        /* ldr xt, =value: the value goes into the literal pool */
+        if (store) {
+            asm_error(next, "a store takes an address");
+        }
+        struct AsmVal v;
+        asm_expr(&next, next->next, &v);
+        int lit = asm_pool_add(&v, t);
+        asm_code();
+        arefs = (struct AsmRef *)asm_grow(arefs, &arefs_cap, narefs, sizeof(struct AsmRef));
+        struct AsmRef *r = &arefs[narefs];
+        memset(r, 0, sizeof(*r));
+        r->sec = acur;
+        r->off = asm_pos();
+        r->rtype = R_AARCH64_LD_PREL_LO19;
+        r->sym = -1;
+        r->lit = lit;
+        r->sym2 = -1;
+        narefs++;
+        asm_out((sf ? 0x58000000u : 0x18000000u) | rt_field);
+        *rest = next;
+        return;
+    }
+    if (!equal_tok(next, "[")) {
+        /* ldr xt, label: a PC-relative load */
+        struct AsmVal v;
+        asm_expr(&next, next, &v);
+        asm_pcrel((sf ? 0x58000000u : 0x18000000u) | rt_field,
+                  R_AARCH64_LD_PREL_LO19, &v, t);
+        *rest = next;
+        return;
+    }
+
+    next = asm_base(next->next, &rn);
+    int rnn = rn.cls == REG_SP ? 31 : rn.num;
+    uint32_t w = head | ((uint32_t)rnn << 5) | rt_field;
+    if (equal_tok(next, ",") && equal_tok(next->next, ":")) {
+        /* [xn, :lo12:sym]: the low 12 bits of the symbol, by a relocation of
+         * the access's size */
+        static const int lo12[4] = {R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC,
+                                    R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC};
+        struct AsmVal v;
+        asm_expr(&next, next->next, &v);
+        asm_expect(&next, next, "]");
+        asm_expect_end(next, stop);
+        asm_reloc_word(w | 0x39000000u, lo12[size], &v, t);
+        *rest = next;
+        return;
+    }
+    int64_t imm = 0;
+    bool has_imm = false;
+    /* 0 unsigned offset, 1 post-index, 3 pre-index; an unsigned offset
+     * that does not fit becomes an unscaled one */
+    int mode = 0;
+    if (equal_tok(next, ",")) {
+        Token *off = next->next;
+        if (asm_reg(&next, off, &rm) && (rm.cls == REG_X || rm.cls == REG_W)) {
+            /* [xn, xm{, lsl #size}] and [xn, wm{, uxtw #size}]: the option says
+             * how the index widens, S that it shifts by the size of the access */
+            bool by_size;
+            next = asm_index(off, &rm, size, &by_size);
+            asm_expect(&next, next, "]");
+            asm_expect_end(next, stop);
+            asm_code();
+            asm_out(w | 0x38000000u | (1u << 21) | ((uint32_t)rm.num << 16) |
+                    ((uint32_t)g_asm_option << 13) | ((uint32_t)by_size << 12) | (1u << 11));
+            *rest = next;
+            return;
+        }
+        imm = asm_imm_const(&next, off);
+        has_imm = true;
+    }
+    asm_expect(&next, next, "]");
+    if (equal_tok(next, "!")) {
+        if (!has_imm) {
+            asm_error(next, "a pre-index carries its offset in the bracket");
+        }
+        mode = 3;
+        next = next->next;
+    } else if (equal_tok(next, ",")) {
+        if (has_imm) {
+            asm_error(next, "a post-index carries its offset after the bracket");
+        }
+        imm = asm_imm_const(&next, next->next);
+        mode = 1;
+    }
+    if (mode == 0 && !unscaled && imm >= 0 && imm % (1 << size) == 0 && imm / (1 << size) < 4096) {
+        w |= 0x39000000u | ((uint32_t)(imm >> size) << 10);
+    } else {
+        /* unscaled, post-index or pre-index: a signed offset of 9 bits */
+        if (imm < -256 || imm > 255) {
+            asm_error(t, "the offset does not fit");
+        }
+        w |= 0x38000000u | ((uint32_t)(imm & 0x1FF) << 12) | ((uint32_t)mode << 10);
+    }
+    asm_code();
+    asm_out(w);
+    *rest = next;
+}
+
+/* ldp and stp: two registers of one size, 32, 64 or 128 bits */
+static void asm_load_store_pair(Token **rest, Token *t, Token *stop, int load) {
+    (void)stop;
+    struct AsmReg rt, rt2, rn;
+    Token *next = t;
+    if (!asm_reg(&next, t, &rt) || rt.cls == REG_SP) {
+        asm_error(t, "expected a register");
+    }
+    asm_expect(&next, next, ",");
+    if (!asm_reg(&next, next, &rt2) || rt2.cls != rt.cls) {
+        asm_error(t, "the two registers of a pair have the same size");
+    }
+    int size = rt.cls == REG_X ? 8 : rt.cls == REG_W ? 4 : 16;
+    asm_expect(&next, next, ",");
+    asm_expect(&next, next, "[");
+    next = asm_base(next, &rn);
+    int rnn = rn.cls == REG_SP ? 31 : rn.num;
+    int64_t imm = 0;
+    bool has_imm = false;
+    /* 0 signed offset, 1 post-index, 3 pre-index */
+    int mode = 0;
+    if (equal_tok(next, ",")) {
+        imm = asm_imm_const(&next, next->next);
+        has_imm = true;
+    }
+    asm_expect(&next, next, "]");
+    if (equal_tok(next, "!")) {
+        if (!has_imm) {
+            asm_error(next, "a pre-index carries its offset in the bracket");
+        }
+        mode = 3;
+        next = next->next;
+    } else if (equal_tok(next, ",")) {
+        if (has_imm) {
+            asm_error(next, "a post-index carries its offset after the bracket");
+        }
+        imm = asm_imm_const(&next, next->next);
+        mode = 1;
+    }
+    if (imm % size != 0 || imm / size < -64 || imm / size > 63) {
+        asm_error(t, "the offset of a pair is a multiple of its size within 64 steps");
+    }
+    /* 101 for the 32-bit registers, 101 with bit 26 for the vector ones */
+    uint32_t head = (rt.cls == REG_W ? 0u : 2u << 30) | (rt.cls == REG_Q ? 1u << 26 : 0u) |
+                    ((uint32_t)load << 22);
+    uint32_t base = mode == 0 ? 0x29000000u : mode == 1 ? 0x28800000u : 0x29800000u;
+    asm_code();
+    asm_out(base | head | ((uint32_t)((imm / size) & 0x7F) << 15) |
+            ((uint32_t)rt2.num << 10) | ((uint32_t)rnn << 5) | (uint32_t)rt.num);
+    *rest = next;
+}
+
+/* ldxr, ldaxr, stxr, stlxr, ldar, stlr: arg names the instruction, the
+ * size of the access (15 for the data register's) and the form: a load, a
+ * store with a status register, a store */
+static void asm_ordered(Token **rest, Token *t, Token *stop, int arg) {
+    /* the 32-bit words; the b and h forms clear bits 31-30, the x forms set both */
+    static const uint32_t words[] = {
+        0x885F7C00u,  /* ldxr */
+        0x885FFC00u,  /* ldaxr */
+        0x88007C00u,  /* stxr */
+        0x8800FC00u,  /* stlxr */
+        0x88DFFC00u,  /* ldar */
+        0x889FFC00u,  /* stlr */
+    };
+    int kind = arg & 7;
+    int size = ((arg >> 3) & 15) == 15 ? -1 : (arg >> 3) & 15;
+    int form = arg >> 7;
+    struct AsmReg rt, rn;
+    Token *next;
+    uint32_t status = 0;
+    if (form == 1) {
+        struct AsmReg rs;
+        next = t;
+        if (!asm_reg(&next, t, &rs) || rs.cls != REG_W || rs.num == 31) {
+            asm_error(t, "expected a w status register");
+        }
+        status = (uint32_t)rs.num << 16;
+        asm_expect(&next, next, ",");
+        next = asm_reg_xw(next, &rt);
+    } else {
+        next = asm_reg_xw(t, &rt);
+    }
+    if (size < 0) {
+        size = rt.cls == REG_X ? 3 : 2;
+    } else if (rt.cls != REG_W) {
+        asm_error(t, "the data register is a w register here");
+    }
+    asm_expect(&next, next, ",");
+    asm_expect(&next, next, "[");
+    next = asm_base(next, &rn);
+    if (equal_tok(next, ",")) {
+        if (asm_imm_const(&next, next->next) != 0) {
+            asm_error(next, "this access takes no offset");
+        }
+    }
+    asm_expect(&next, next, "]");
+    asm_expect_end(next, stop);
+    asm_code();
+    /* the table holds the 32-bit form: 10 in bits 31-30 */
+    asm_out((words[kind] & 0x3FFFFFFFu) | ((uint32_t)size << 30) | status |
+            ((uint32_t)(rn.cls == REG_SP ? 31 : rn.num) << 5) | (uint32_t)rt.num);
+    *rest = next;
+}
+
+/* ---- branches and addresses ---- */
+
+/* b, bl, cbz, cbnz, tbz, tbnz */
+static void asm_branch(Token **rest, Token *t, Token *stop, int kind) {
+    (void)stop;
+    uint32_t word;
+    int rtype;
+    Token *next = t;
+    if (kind <= 1) {
+        word = kind == 0 ? 0x14000000u : 0x94000000u;
+        rtype = kind == 0 ? R_AARCH64_JUMP26 : R_AARCH64_CALL26;
+    } else if (kind <= 3) {
+        struct AsmReg rt;
+        next = asm_reg_xw(t, &rt);
+        asm_expect(&next, next, ",");
+        word = 0x34000000u | ((uint32_t)(rt.cls == REG_X) << 31) |
+               ((uint32_t)(kind == 3) << 24) | (uint32_t)rt.num;
+        rtype = R_AARCH64_CONDBR19;
+    } else {
+        struct AsmReg rt;
+        next = asm_reg_xw(t, &rt);
+        asm_expect(&next, next, ",");
+        int64_t bit = asm_imm_const(&next, next);
+        if (bit < 0 || bit >= (rt.cls == REG_X ? 64 : 32)) {
+            asm_error(t, "the bit number is out of range");
+        }
+        asm_expect(&next, next, ",");
+        word = 0x36000000u | ((uint32_t)(bit >> 5) << 31) | ((uint32_t)(kind == 5) << 24) |
+               ((uint32_t)((uint32_t)bit & 31u) << 19) | (uint32_t)rt.num;
+        rtype = R_AARCH64_TSTBR14;
+    }
+    struct AsmVal v;
+    asm_expr(&next, next, &v);
+    asm_pcrel(word, rtype, &v, t);
+    *rest = next;
+}
+
+/* adr and adrp */
+static void asm_address(Token **rest, Token *t, Token *stop, int page) {
+    (void)stop;
+    struct AsmReg rd;
+    Token *next = asm_reg_of(t, REG_X, false, false, &rd);
+    asm_expect(&next, next, ",");
+    struct AsmVal v;
+    asm_expr(&next, next, &v);
+    if (page) {
+        asm_reloc_word(0x90000000u | (uint32_t)rd.num, R_AARCH64_ADR_PREL_PG_HI21, &v, t);
+    } else {
+        asm_pcrel(0x10000000u | (uint32_t)rd.num, R_AARCH64_ADR_PREL_LO21, &v, t);
+    }
+    *rest = next;
+}
+
+/* br, blr, ret, eret, drps: an x register, x30 for a ret without one */
+static void asm_register_branch(Token **rest, Token *t, Token *stop, int arg) {
+    static const uint32_t words[] = {
+        0xD61F0000u,  /* br */
+        0xD63F0000u,  /* blr */
+        0xD65F0000u,  /* ret */
+        0xD69F03E0u,  /* eret */
+        0xD6BF03E0u,  /* drps */
+    };
+    struct AsmReg rn;
+    rn.num = 30;
+    Token *next = t;
+    if (arg >= 3) {
+        asm_expect_end(t, stop);
+    } else if (t != stop) {
+        next = asm_reg_of(t, REG_X, false, false, &rn);
+        asm_expect_end(next, stop);
+    }
+    asm_code();
+    asm_out(arg >= 3 ? words[arg] : words[arg] | ((uint32_t)rn.num << 5));
+    *rest = next;
+}
+
+/* ---- the system ---- */
+
+static bool asm_streq_ci(char *a, char *b) {
+    while (*a && *b) {
+        char ca = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+        char cb = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+        if (ca != cb) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* a system register: a name of the table, or S<op0>_<op1>_C<CRn>_C<CRm>_<op2> */
+static bool asm_sysreg(Token *t, int *op0, int *op1, int *crn, int *crm, int *op2) {
+    if (t->kind != TK_IDENT) {
+        return false;
+    }
+    for (int i = 0; sysregs[i].name; i++) {
+        if (asm_streq_ci(t->str, sysregs[i].name)) {
+            *op0 = sysregs[i].op0;
+            *op1 = sysregs[i].op1;
+            *crn = sysregs[i].crn;
+            *crm = sysregs[i].crm;
+            *op2 = sysregs[i].op2;
+            return true;
+        }
+    }
+    char *s = t->str;
+    if (*s != 'S' && *s != 's') {
+        return false;
+    }
+    int v[5];
+    s++;
+    for (int n = 0; n < 5; n++) {
+        if (n == 2 || n == 3) {
+            if (*s != 'C' && *s != 'c') {
+                return false;
+            }
+            s++;
+        }
+        if (*s == '\0') {
+            return false;
+        }
+        v[n] = 0;
+        while (*s >= '0' && *s <= '9') {
+            v[n] = v[n] * 10 + (*s - '0');
+            s++;
+        }
+        if (n < 4) {
+            if (*s != '_') {
+                return false;
+            }
+            s++;
+        }
+    }
+    if (*s != '\0' || v[0] < 2 || v[0] > 3 || v[1] > 7 || v[2] > 15 || v[3] > 15 || v[4] > 7) {
+        return false;
+    }
+    *op0 = v[0];
+    *op1 = v[1];
+    *crn = v[2];
+    *crm = v[3];
+    *op2 = v[4];
+    return true;
+}
+
+/* mrs and msr; the immediate forms are daifset, daifclr and spsel */
+static void asm_msr_mrs(Token **rest, Token *t, Token *stop, int read) {
+    struct AsmReg rt;
+    int op0, op1, crn, crm, op2;
+    Token *next;
+    if (read) {
+        next = asm_reg_of(t, REG_X, false, false, &rt);
+        asm_expect(&next, next, ",");
+        if (!asm_sysreg(next, &op0, &op1, &crn, &crm, &op2)) {
+            asm_error(next, strcat2("'", strcat2(next->str, "' is not a system register this knows")));
+        }
+        next = next->next;
+        asm_expect_end(next, stop);
+        /* reading has bit 21 */
+        asm_code();
+        asm_out(0xD5200000u | ((uint32_t)op0 << 19) | ((uint32_t)op1 << 16) |
+                ((uint32_t)crn << 12) | ((uint32_t)crm << 8) | ((uint32_t)op2 << 5) |
+                (uint32_t)rt.num);
+        *rest = next;
+        return;
+    }
+
+    /* daifset, daifclr and spsel are PSTATE bits and take a mask; the rest
+     * takes a register */
+    char *name = t->kind == TK_IDENT ? t->str : (char *)"";
+    uint32_t base;
+    int limit = 15;
+    if (asm_streq_ci(name, "daifset")) {
+        base = 0xD50340DFu;
+    } else if (asm_streq_ci(name, "daifclr")) {
+        base = 0xD50340FFu;
+    } else if (asm_streq_ci(name, "spsel")) {
+        base = 0xD50040BFu;
+        limit = 1;
+    } else {
+        if (!asm_sysreg(t, &op0, &op1, &crn, &crm, &op2)) {
+            asm_error(t, strcat2("'", strcat2(name, "' is not a system register this knows")));
+        }
+        next = t->next;
+        asm_expect(&next, next, ",");
+        next = asm_reg_of(next, REG_X, false, true, &rt);
+        asm_expect_end(next, stop);
+        asm_code();
+        asm_out(0xD5000000u | ((uint32_t)op0 << 19) | ((uint32_t)op1 << 16) |
+                ((uint32_t)crn << 12) | ((uint32_t)crm << 8) | ((uint32_t)op2 << 5) |
+                (uint32_t)rt.num);
+        *rest = next;
+        return;
+    }
+    next = t->next;
+    asm_expect(&next, next, ",");
+    int64_t imm = asm_imm_const(&next, next);
+    if (imm < 0 || imm > limit) {
+        asm_error(t, "the mask is out of range");
+    }
+    asm_expect_end(next, stop);
+    asm_code();
+    asm_out(base | ((uint32_t)imm << 8));
+    *rest = next;
+}
+
+/* the domains a barrier works on */
+static const struct AsmDomain {
+    char *name;
+    int crm;
+} domains[] = {
+    {"oshld", 1}, {"oshst", 2}, {"osh", 3}, {"nshld", 5}, {"nshst", 6}, {"nsh", 7},
+    {"ishld", 9}, {"ishst", 10}, {"ish", 11}, {"ld", 13}, {"sy", 15}, {NULL, 0},
+};
+
+/* dsb, dmb and isb */
+static void asm_barrier(Token **rest, Token *t, Token *stop, int kind) {
+    /* dsb and dmb differ in op2, isb takes sy and nothing else */
+    uint32_t word = kind == 0 ? 0xD503309Fu : kind == 1 ? 0xD50330BFu : 0xD5033FDFu;
+    Token *next = t;
+    if (t != stop) {
+        int i;
+        for (i = 0; domains[i].name && !equal_ident(t, domains[i].name); i++) {
+        }
+        if (!domains[i].name || (kind == 2 && domains[i].crm != 15)) {
+            asm_error(t, "unknown barrier domain");
+        }
+        word |= (uint32_t)domains[i].crm << 8;
+        next = t->next;
+    } else if (kind != 2) {
+        /* the domain is sy when none is named */
+        word |= 15u << 8;
+    }
+    asm_expect_end(next, stop);
+    asm_code();
+    asm_out(word);
+    *rest = next;
+}
+
+/* nop, yield, wfe, wfi, sev, sevl, esb, psb csync, tsb csync, csdb */
+static void asm_hint(Token **rest, Token *t, Token *stop, int arg) {
+    asm_expect_end(t, stop);
+    asm_code();
+    asm_out(0xD503201Fu | ((uint32_t)(arg >> 8) << 8) | ((uint32_t)(arg & 0xFF) << 5));
+    *rest = t;
+}
+
+/* operations on the TLB, the instruction cache and the data cache: op1,
+ * CRm and op2; the CRn is 8 for the TLB and 7 for the two caches.  Those
+ * that take an address or a way take an x register, xzr when none is
+ * given */
+static const struct AsmSysOp {
+    char *name;
+    int kind;        /* 0 tlbi, 1 ic, 2 dc */
+    int op1, crm, op2;
+} sysops[] = {
+    {"vmalle1", 0, 0, 7, 0},   {"vmalle1is", 0, 0, 3, 0},
+    {"vae1", 0, 0, 7, 1},      {"vae1is", 0, 0, 3, 1},
+    {"vale1", 0, 0, 7, 5},     {"vale1is", 0, 0, 3, 5},
+    {"alle1", 0, 4, 7, 4},     {"alle1is", 0, 4, 3, 4},
+    {"vae2", 0, 4, 7, 1},      {"vae2is", 0, 4, 3, 1},
+    {"vale2", 0, 4, 7, 5},     {"vale2is", 0, 4, 3, 5},
+    {"alle2", 0, 4, 7, 0},     {"alle2is", 0, 4, 3, 0},
+    {"vmalls12e1", 0, 4, 7, 6},
+    {"vae3", 0, 6, 7, 1},      {"vae3is", 0, 6, 3, 1},
+    {"vale3", 0, 6, 7, 5},     {"vale3is", 0, 6, 3, 5},
+    {"alle3", 0, 6, 7, 0},     {"alle3is", 0, 6, 3, 0},
+    {"iallu", 1, 0, 5, 0},     {"ialluis", 1, 0, 1, 0},
+    {"ivau", 1, 3, 5, 1},
+    /* by virtual address, to the point of coherency, the point of
+     * unification or the point of persistence; by way */
+    {"zva", 2, 3, 4, 1},       {"cvac", 2, 3, 10, 1},    {"cvau", 2, 3, 11, 1},
+    {"civac", 2, 3, 14, 1},    {"cvap", 2, 3, 12, 1},
+    {"isw", 2, 0, 6, 2},       {"csw", 2, 0, 10, 2},     {"cisw", 2, 0, 14, 2},
+    {NULL, 0, 0, 0, 0},
+};
+
+static void asm_sysop(Token **rest, Token *t, Token *stop, int kind) {
+    static char *const names[] = { "tlbi", "ic", "dc" };
+    int i;
+    for (i = 0; sysops[i].name && !(sysops[i].kind == kind && equal_ident(t, sysops[i].name)); i++) {
+    }
+    if (!sysops[i].name) {
+        asm_error(t, strcat2("unknown operation of ", strcat2(names[kind], "")));
+    }
+    Token *next = t->next;
+    int rt = 31;
+    if (next != stop) {
+        struct AsmReg r;
+        asm_expect(&next, next, ",");
+        next = asm_reg_of(next, REG_X, false, true, &r);
+        rt = r.num;
+    }
+    asm_expect_end(next, stop);
+    asm_code();
+    asm_out(0xD5080000u | ((uint32_t)(kind == 0 ? 8 : 7) << 12) |
+            ((uint32_t)sysops[i].op1 << 16) | ((uint32_t)sysops[i].crm << 8) |
+            ((uint32_t)sysops[i].op2 << 5) | (uint32_t)rt);
+    *rest = next;
+}
+
+/* svc, hvc, smc, brk and hlt: a 16-bit immediate */
+static void asm_exception(Token **rest, Token *t, Token *stop, int kind) {
+    static const uint32_t words[] = {
+        0xD4000001u,  /* svc */
+        0xD4000002u,  /* hvc */
+        0xD4000003u,  /* smc */
+        0xD4200000u,  /* brk */
+        0xD4400000u,  /* hlt */
+    };
+    Token *next = t;
+    uint32_t imm = 0;
+    if (t != stop) {
+        int64_t v = asm_imm_const(&next, t);
+        if (v < 0 || v > 0xFFFF) {
+            asm_error(t, "the immediate does not fit in 16 bits");
+        }
+        imm = (uint32_t)v;
+    }
+    asm_expect_end(next, stop);
+    asm_code();
+    asm_out(words[kind] | (imm << 5));
+    *rest = next;
+}
+
+/* ---- directives ---- */
+
+/* .text, .data, .bss and .rodata: the section of that name */
+static void asm_named_section(Token *t, Token *stop, char *dir) {
+    char *name = strcat2((char *)".", dir);
+    uint64_t flags;
+    int type;
+    asm_default_attrs(name, &flags, &type);
+    asm_expect_end(t, stop);
+    acur = asm_new_section(name, flags, type);
+}
+
+/* .section name, "flags", @type */
+static void asm_section_directive(Token *t, Token *stop) {
+    Token *next = t;
+    char *name = asm_symbol_name(&next, t, true);
+    if (!name) {
+        asm_error(t, "expected a section name");
+    }
+    uint64_t flags;
+    int type;
+    asm_default_attrs(name, &flags, &type);
+    if (equal_tok(next, ",")) {
+        Token *fl = next->next;
+        if (fl->kind != TK_STR) {
+            asm_error(fl, "expected the section's flags in quotes");
+        }
+        flags = 0;
+        for (int i = 0; i < fl->cnt; i++) {
+            char c = fl->str[i];
+            if (c == 'a') {
+                flags |= SHF_ALLOC;
+            } else if (c == 'w') {
+                flags |= SHF_WRITE;
+            } else if (c == 'x') {
+                flags |= SHF_EXECINSTR;
+            } else {
+                asm_error(fl, strcat2("the section flag '", strcat2(xstrndup(&c, 1),
+                                                                    "' is not supported")));
+            }
+        }
+        next = fl->next;
+        if (equal_tok(next, ",")) {
+            Token *at = next->next;
+            if (!equal_tok(at, "@")) {
+                asm_error(at, "expected '@progbits', '@nobits' or '@note'");
+            }
+            if (equal_ident(at->next, "progbits")) {
+                type = SHT_PROGBITS;
+            } else if (equal_ident(at->next, "nobits")) {
+                type = SHT_NOBITS;
+            } else if (equal_ident(at->next, "note")) {
+                type = SHT_NOTE;
+            } else {
+                asm_error(at->next, "expected '@progbits', '@nobits' or '@note'");
+            }
+            next = at->next->next;
+        }
+    }
+    asm_expect_end(next, stop);
+    acur = asm_new_section(name, flags, type);
+}
+
+/* .global and .globb */
+static void asm_global_directive(Token *t, Token *stop) {
+    Token *next = t;
+    for (;;) {
+        char *name = asm_symbol_name(&next, next, false);
+        if (!name) {
+            asm_error(next, "expected a symbol");
+        }
+        asyms[asm_sym(name)].global = true;
+        if (next == stop) {
+            return;
+        }
+        asm_expect(&next, next, ",");
+    }
+}
+
+/* .align and .p2align take a power of two, .balign a byte count; the fill
+ * is NOPs in an executable section and zeros elsewhere, or the byte the
+ * directive names */
+static void asm_align_directive(Token *t, Token *stop, bool bytes) {
+    Token *next = t;
+    int64_t align = asm_const_expr(&next, t);
+    if (!bytes) {
+        if (align < 0 || align > 28) {
+            asm_error(t, "alignment out of range");
+        }
+        align = 1 << align;
+    }
+    uint32_t fill = 0x100;      /* the default */
+    int64_t max = -1;
+    if (next != stop) {
+        asm_expect(&next, next, ",");
+        int64_t v = asm_const_expr(&next, next);
+        if (v < 0 || v > 255) {
+            asm_error(t, "a fill is one byte");
+        }
+        fill = (uint32_t)v;
+        if (next != stop) {
+            asm_expect(&next, next, ",");
+            max = asm_const_expr(&next, next);
+        }
+    }
+    if (align <= 0 || (align & (align - 1)) != 0) {
+        asm_error(t, "an alignment is a power of two");
+    }
+    if (max >= 0 && (int64_t)align_up64((uint64_t)asm_pos(), (uint64_t)align) - asm_pos() > max) {
+        asm_expect_end(next, stop);
+        return;
+    }
+    asm_pad(align, fill);
+    asm_expect_end(next, stop);
+}
+
+/* .space, .zero and .skip */
+static void asm_space_directive(Token *t, Token *stop) {
+    Token *next = t;
+    int64_t n = asm_const_expr(&next, t);
+    uint32_t fill = 0;
+    if (next != stop) {
+        asm_expect(&next, next, ",");
+        int64_t v = asm_const_expr(&next, next);
+        if (v < 0 || v > 255) {
+            asm_error(t, "a fill is one byte");
+        }
+        fill = (uint32_t)v;
+    }
+    asm_expect_end(next, stop);
+    if (n == 0) {
+        asm_data_none();
+        return;
+    }
+    asm_data_here();
+    asm_out_fill(n, fill, 1);
+}
+
+/* .byte, .hword, .short, .word, .long, .int, .quad, .xword; a symbol goes
+ * into two, four or eight bytes, as a relocation of that size; none of them
+ * changes the section's alignment */
+static void asm_data_directive(Token *t, Token *stop, int size) {
+    Token *next = t;
+    asm_data();
+    for (;;) {
+        struct AsmVal v;
+        asm_diff_ok = true;
+        asm_diff_a = asm_diff_b = -1;
+        asm_expr(&next, next, &v);
+        asm_diff_ok = false;
+        if (asm_diff_a >= 0) {
+            int rtype = size == 8 ? R_AARCH64_ABS64 : size == 4 ? R_AARCH64_ABS32 : R_AARCH64_ABS16;
+            asm_add_ref(rtype, &v);
+            arefs[narefs - 1].sym = asm_diff_a;
+            arefs[narefs - 1].sym2 = asm_diff_b;
+            asm_out_value(0, size);
+        } else if (!asm_is_const(&v)) {
+            if (size == 1) {
+                asm_error(t, "a symbol goes into a .quad, a .word or a .short");
+            }
+            asm_add_ref(size == 8 ? R_AARCH64_ABS64
+                                  : size == 4 ? R_AARCH64_ABS32 : R_AARCH64_ABS16, &v);
+            asm_out_value(0, size);
+        } else {
+            asm_out_value(v.val, size);
+        }
+        if (next == stop) {
+            return;
+        }
+        asm_expect(&next, next, ",");
+    }
+}
+
+/* .ascii, .asciz and .string */
+static void asm_ascii_directive(Token *t, Token *stop, bool nul) {
+    Token *next = t;
+    uint8_t zero = 0;
+    for (;;) {
+        if (next->kind != TK_STR) {
+            asm_error(next, "expected a string");
+        }
+        if (next->cnt + nul == 0) {
+            asm_data_none();
+        } else {
+            asm_data();
+        }
+        asm_out_bytes((uint8_t *)next->str, next->cnt);
+        if (nul) asm_out_bytes(&zero, 1);
+        next = next->next;
+        if (next == stop) return;
+        asm_expect(&next, next, ",");
+    }
+}
+
+/* the file of .incbin: as named, or in an include directory */
+static char *asm_read_named_file(char *name, Token *tok) {
+    char *data = read_file(name);
+    if (data) {
+        return data;
+    }
+    for (int i = 0; i < n_inc_dirs; i++) {
+        char *cand = strcat2(strcat2(inc_dirs[i], "/"), name);
+        data = read_file(cand);
+        if (data) {
+            return data;
+        }
+    }
+    asm_error(tok, strcat2("cannot find '", strcat2(name, "' for .incbin")));
+    return NULL;
+}
+
+/* .incbin "file" */
+static void asm_incbin_directive(Token *t, Token *stop) {
+    if (t->kind != TK_STR) {
+        asm_error(t, "expected a file name in quotes");
+    }
+    Token *next = t->next;
+    int64_t skip = 0, count = -1;
+    if (next != stop) {
+        asm_expect(&next, next, ",");
+        skip = asm_const_expr(&next, next);
+        if (next != stop) {
+            asm_expect(&next, next, ",");
+            count = asm_const_expr(&next, next);
+        }
+    }
+    asm_expect_end(next, stop);
+    char *data = asm_read_named_file(t->str, t);
+    size_t len = last_read_len;
+    if (skip < 0 || (size_t)skip > len || count < -1 || (count >= 0 && (size_t)count > len - (size_t)skip)) {
+        asm_error(t, "the part of the file lies outside it");
+    }
+    size_t n = count < 0 ? len - (size_t)skip : (size_t)count;
+    if (n == 0) {
+        asm_data_none();
+    } else {
+        asm_data();
+    }
+    asm_out_bytes((uint8_t *)data + skip, (int)n);
+    free(data);
+}
+
+/* .equ and .set give a symbol a value; .set may give it another one later */
+/* "name = expression" and ".equ name, expression": .set and = define a
+ * symbol again, .equ does not */
+static void asm_set_symbol(char *name, Token *t, Token *stop, bool redefinable) {
+    if (asm_inline) {
+        asm_error(t, "inline assembly can hold instructions only");
+    }
+    Token *next = t;
+    struct AsmVal v;
+    asm_expr(&next, next, &v);
+    asm_expect_end(next, stop);
+    int i = asm_sym(name);
+    if (!redefinable && asyms[i].sec != -1) {
+        asm_error(t, strcat2("symbol '", strcat2(name, "' is already defined; .set defines it again")));
+    }
+    if (asm_is_const(&v)) {
+        asyms[i].sec = -2;
+        asyms[i].value = v.val;
+    } else if (v.sym >= 0 && asyms[v.sym].sec != -1) {
+        asyms[i].sec = asyms[v.sym].sec;
+        asyms[i].value = asyms[v.sym].value + v.val;
+    } else {
+        asm_error(t, "the symbol is not defined yet");
+    }
+}
+
+static void asm_equ_directive(Token *t, Token *stop, bool redefinable) {
+    Token *next = t;
+    char *name = asm_symbol_name(&next, t, false);
+    if (!name) {
+        asm_error(t, "expected a symbol");
+    }
+    asm_expect(&next, next, ",");
+    asm_set_symbol(name, next, stop, redefinable);
+}
+
+/* .type name, %function: the symbol's kind in the table.  GNU as takes the
+ * kind after a mark (%, @ or #), as it stands, or as its STT_ constant */
+static void asm_type_directive(Token *t, Token *stop) {
+    Token *next = t;
+    char *name = asm_symbol_name(&next, t, false);
+    if (!name) {
+        asm_error(t, "expected a symbol");
+    }
+    asm_expect(&next, next, ",");
+    if (equal_tok(next, "%") || equal_tok(next, "@") || equal_tok(next, "#")) {
+        next = next->next;
+    }
+    static const struct {
+        char *name;
+        uint8_t type;
+    } kinds[] = {
+        {"notype", STT_NOTYPE}, {"object", STT_OBJECT}, {"function", STT_FUNC},
+        {"common", STT_OBJECT}, {"tls_object", STT_TLS},
+        {"gnu_indirect_function", STT_GNU_IFUNC},
+        {"STT_NOTYPE", STT_NOTYPE}, {"STT_OBJECT", STT_OBJECT},
+        {"STT_FUNC", STT_FUNC}, {"STT_COMMON", STT_OBJECT}, {"STT_TLS", STT_TLS},
+        {"STT_GNU_IFUNC", STT_GNU_IFUNC},
+    };
+    uint8_t type = STT_NOTYPE;
+    bool known = false;
+    for (int i = 0; i < 12 && !known; i++) {
+        if (next->kind == TK_IDENT && asm_streq_ci(next->str, kinds[i].name)) {
+            type = kinds[i].type;
+            known = true;
+        }
+    }
+    if (!known) {
+        asm_error(next, "expected a kind after .type: %notype, %object, %function, "
+                        "%tls_object or %gnu_indirect_function");
+    }
+    asm_expect_end(next->next, stop);
+    asyms[asm_sym(name)].type = type;
+}
+
+/* .size name, expression: the symbol's size, which may name symbols that
+ * the rest of the file defines */
+static void asm_size_directive(Token *t, Token *stop) {
+    Token *next = t;
+    char *name = asm_symbol_name(&next, t, false);
+    if (!name) {
+        asm_error(t, "expected a symbol");
+    }
+    asm_expect(&next, next, ",");
+    struct AsmVal v;
+    asm_diff_ok = true;
+    asm_size_expr = true;
+    asm_diff_a = asm_diff_b = -1;
+    asm_expr(&next, next, &v);
+    asm_diff_ok = false;
+    asm_size_expr = false;
+    asm_expect_end(next, stop);
+    if (!asm_is_const(&v)) {
+        asm_error(t, "the size is a number, or the difference of two symbols");
+    }
+    struct AsmSym *s = &asyms[asm_sym(name)];
+    s->has_size = true;
+    s->size = v.val;
+    s->size_a = asm_diff_a;
+    s->size_b = asm_diff_b;
+}
+
+/* .inst: words that are code without being read */
+static void asm_inst_directive(Token *t, Token *stop) {
+    Token *next = t;
+    asm_code();
+    for (;;) {
+        int64_t w = asm_const_expr(&next, next);
+        asm_out((uint32_t)w);
+        if (next == stop) return;
+        asm_expect(&next, next, ",");
+    }
+}
+
+/* ---- the directives ---- */
+
+static void asm_directive(Token *t, Token *stop, char *dir) {
+    if (asm_inline) {
+        asm_error(t, "inline assembly can hold instructions only");
+    }
+    if (!strcmp(dir, "text") || !strcmp(dir, "data") || !strcmp(dir, "bss") ||
+        !strcmp(dir, "rodata")) {
+        asm_named_section(t, stop, dir);
+    } else if (!strcmp(dir, "section")) {
+        asm_section_directive(t, stop);
+    } else if (!strcmp(dir, "global") || !strcmp(dir, "globl")) {
+        asm_global_directive(t, stop);
+    } else if (!strcmp(dir, "align") || !strcmp(dir, "p2align")) {
+        asm_align_directive(t, stop, false);
+    } else if (!strcmp(dir, "balign")) {
+        asm_align_directive(t, stop, true);
+    } else if (!strcmp(dir, "space") || !strcmp(dir, "zero") || !strcmp(dir, "skip")) {
+        asm_space_directive(t, stop);
+    } else if (!strcmp(dir, "byte")) {
+        asm_data_directive(t, stop, 1);
+    } else if (!strcmp(dir, "hword") || !strcmp(dir, "short")) {
+        asm_data_directive(t, stop, 2);
+    } else if (!strcmp(dir, "word") || !strcmp(dir, "long") || !strcmp(dir, "int")) {
+        asm_data_directive(t, stop, 4);
+    } else if (!strcmp(dir, "quad") || !strcmp(dir, "xword")) {
+        asm_data_directive(t, stop, 8);
+    } else if (!strcmp(dir, "ascii")) {
+        asm_ascii_directive(t, stop, false);
+    } else if (!strcmp(dir, "asciz") || !strcmp(dir, "string")) {
+        asm_ascii_directive(t, stop, true);
+    } else if (!strcmp(dir, "incbin")) {
+        asm_incbin_directive(t, stop);
+    } else if (!strcmp(dir, "ltorg")) {
+        asm_expect_end(t, stop);
+        asm_pool_dump(acur);
+    } else if (!strcmp(dir, "equ") || !strcmp(dir, "set")) {
+        asm_equ_directive(t, stop, dir[0] == 's');
+    } else if (!strcmp(dir, "inst")) {
+        asm_inst_directive(t, stop);
+    } else if (!strcmp(dir, "type")) {
+        asm_type_directive(t, stop);
+    } else if (!strcmp(dir, "size")) {
+        asm_size_directive(t, stop);
+    } else if (!strcmp(dir, "arch") || !strcmp(dir, "cpu")) {
+        /* what they say does not change the bytes: read and dropped */
+    } else if (!strcmp(dir, "macro") || !strcmp(dir, "endm")) {
+        asm_error(t, ".macro and .endm stand on lines of their own");
+    } else {
+        asm_error(t, strcat2("the directive '.", strcat2(dir, "' is not supported")));
+    }
+}
+
+/* ---- macros ---- */
+
+struct AsmMacro {
+    char *name;
+    char *params[16];
+    int nparams;
+    Token *body;        /* the first token of the body; NULL for none */
+    Token *body_end;    /* the last token of the body */
+    struct AsmMacro *next;
+};
+
+static struct AsmMacro *amacros;
+static int amacro_depth;
+
+/* the last token of the line that `t` starts on: a newline ends it, and so
+ * does the ";" that separates statements on one line */
+static Token *asm_line_end(Token *t) {
+    Token *e = t;
+    while (e->kind != TK_EOF && !e->next->at_bol && !equal_tok(e->next, ";")) {
+        e = e->next;
+    }
+    return e;
+}
+
+/* the name of the directive a line starts with, NULL for none: a dot and
+ * an identifier that touch */
+static char *asm_directive_name(Token *t) {
+    if (equal_tok(t, ".") && t->next->kind == TK_IDENT && !t->next->has_space) {
+        return t->next->str;
+    }
+    return NULL;
+}
+
+static bool asm_is_directive(Token *t, char *dir) {
+    char *d = asm_directive_name(t);
+    return d && strcmp(d, dir) == 0;
+}
+
+static struct AsmMacro *asm_find_macro(char *name) {
+    for (struct AsmMacro *m = amacros; m; m = m->next) {
+        if (strcmp(m->name, name) == 0) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+/* ".macro name param, param" and the lines up to ".endm"; returns the
+ * first token after the .endm line */
+static Token *asm_read_macro(Token *t, Token *stop) {
+    struct AsmMacro *m = (struct AsmMacro *)xcalloc(1, sizeof(struct AsmMacro));
+    if (t->kind != TK_IDENT) {
+        asm_error(t, "expected a name after .macro");
+    }
+    m->name = xstrdup(t->str);
+    Token *next = t->next;
+    if (next != stop) {
+        for (;;) {
+            if (next->kind != TK_IDENT) {
+                asm_error(next, "expected a parameter name; default values are not supported");
+            }
+            if (m->nparams == 16) {
+                asm_error(next, "a macro has at most 16 parameters");
+            }
+            m->params[m->nparams++] = xstrdup(next->str);
+            next = next->next;
+            if (next == stop) {
+                break;
+            }
+            asm_expect(&next, next, ",");
+        }
+    }
+    Token *first = stop;
+    Token *cur = first;
+    Token *prev_end = NULL;
+    for (;;) {
+        if (cur->kind == TK_EOF) {
+            asm_error(t, strcat2("missing .endm for the macro '", strcat2(m->name, "'")));
+        }
+        if (asm_is_directive(cur, "endm")) {
+            break;
+        }
+        prev_end = asm_line_end(cur);
+        cur = prev_end->next;
+    }
+    if (asm_is_directive(first, "endm")) {
+        m->body = NULL;
+        m->body_end = NULL;
+    } else {
+        m->body = first;
+        m->body_end = prev_end;
+    }
+    m->next = amacros;
+    amacros = m;
+    return asm_line_end(cur)->next;
+}
+
+static void asm_append_token(Token **tail, Token *t) {
+    Token *c = copy_token(t);
+    c->next = NULL;
+    (*tail)->next = c;
+    *tail = c;
+}
+
+/* a copy of the tokens [first, last]; the first copy takes the spacing of
+ * `at`, the place it is put into */
+static void asm_copy_tokens(Token **tail, Token *first, Token *last, Token *at) {
+    for (Token *t = first; ; t = t->next) {
+        asm_append_token(tail, t);
+        if (t == first && at) {
+            (*tail)->at_bol = at->at_bol;
+            (*tail)->has_space = at->has_space;
+        }
+        if (t == last) {
+            break;
+        }
+    }
+}
+
+static void asm_lines(Token *tok);
+
+/* one call of a macro: the arguments are the comma-separated parts of the
+ * rest of the line, \param in the body becomes the argument's tokens */
+static void asm_expand_macro(struct AsmMacro *m, Token *tok, Token *end) {
+    struct AsmArg {
+        Token *first, *last;
+    } args[16];
+    int nargs = 0;
+    Token *first = tok->next;
+    if (first != end->next) {
+        int depth = 0;
+        Token *a = first;
+        Token *prev = NULL;
+        for (Token *t = first; ; t = t->next) {
+            if (t->kind == TK_PUNCT && equal_tok(t, "(")) {
+                depth++;
+            } else if (t->kind == TK_PUNCT && equal_tok(t, ")")) {
+                depth--;
+            }
+            if (t == end || (depth == 0 && equal_tok(t, ","))) {
+                if (nargs == 16) {
+                    asm_error(t, "too many arguments");
+                }
+                /* before a comma the argument is empty when it starts at
+                 * the comma itself */
+                args[nargs].first = (t != end && a == t) ? NULL : a;
+                args[nargs].last = t == end ? end : prev;
+                nargs++;
+                if (t == end) {
+                    break;
+                }
+                a = t->next;
+            }
+            prev = t;
+        }
+    }
+    if (nargs != m->nparams) {
+        asm_error(tok, strcat2("the macro '", strcat2(m->name, strcat2("' takes ",
+                             strcat2(i2s((long)m->nparams), " arguments")))));
+
+    }
+
+    Token head;
+    head.next = NULL;
+    Token *tail = &head;
+    if (m->body) {
+        for (Token *t = m->body; ; t = t->next) {
+            int p = -1;
+            if (equal_tok(t, "\\") && !t->next->has_space && t->next->kind == TK_IDENT) {
+                for (int i = 0; i < m->nparams; i++) {
+                    if (strcmp(t->next->str, m->params[i]) == 0) {
+                        p = i;
+                    }
+                }
+                if (p < 0) {
+                    asm_error(t->next, strcat2("'", strcat2(t->next->str, "' is not a parameter of this macro")));
+                }
+            }
+            if (p >= 0) {
+                if (args[p].first) {
+                    asm_copy_tokens(&tail, args[p].first, args[p].last, t);
+                }
+                t = t->next;
+            } else {
+                asm_append_token(&tail, t);
+            }
+            if (t == m->body_end) {
+                break;
+            }
+        }
+    }
+    asm_append_token(&tail, asm_eof);
+    if (++amacro_depth > 64) {
+        asm_error(tok, "macros call each other too deeply");
+    }
+    asm_lines(head.next);
+    amacro_depth--;
+}
+
+/* ---- statements ---- */
+
+/* the instructions by mnemonic */
+static const struct AsmInsn {
+    char *name;
+    void (*fn)(Token **rest, Token *t, Token *stop, int arg);
+    int arg;
+} insns[] = {
+    {"add", asm_add_sub, 0},          {"adds", asm_add_sub, 2},
+    {"sub", asm_add_sub, 1},          {"subs", asm_add_sub, 3},
+    {"cmn", asm_add_sub, 6},          {"cmp", asm_add_sub, 7},
+    {"and", asm_logical, 0},          {"orr", asm_logical, 1},
+    {"eor", asm_logical, 2},          {"ands", asm_logical, 3},
+    {"bic", asm_logical, 4},          {"orn", asm_logical, 5},
+    {"eon", asm_logical, 6},          {"bics", asm_logical, 7},
+    {"tst", asm_logical, 11},
+    {"mov", asm_mov, 0},              {"movz", asm_mov_wide, 2},
+    {"movn", asm_mov_wide, 0},        {"movk", asm_mov_wide, 3},
+    {"ubfm", asm_bitfield_move, 0},   {"sbfm", asm_bitfield_move, 1},
+    {"bfm", asm_bitfield_move, 2},
+    {"lsl", asm_shift, 0},            {"lsr", asm_shift, 1},
+    {"asr", asm_shift, 2},            {"ror", asm_shift, 3},
+    {"ubfx", asm_bitfield_extract, 0}, {"sbfx", asm_bitfield_extract, 1},
+    /* the extend aliases: the move, the top bit of the field, 32 to widen */
+    {"uxtb", asm_extend, 14},         {"uxth", asm_extend, 30},
+    {"sxtb", asm_extend, 15},         {"sxth", asm_extend, 31},
+    {"uxtw", asm_extend, 62},         {"sxtw", asm_extend, 63},
+    {"mvn", asm_unary_op, 0},         {"rev", asm_unary_op, 1},
+    {"rev16", asm_unary_op, 2},       {"rev32", asm_unary_op, 3},
+    {"clz", asm_unary_op, 4},         {"rbit", asm_unary_op, 5},
+    {"csel", asm_conditional, 0},     {"csinc", asm_conditional, 1},
+    {"csinv", asm_conditional, 2},    {"csneg", asm_conditional, 3},
+    {"cset", asm_conditional, 9},     {"cinc", asm_conditional, 5},
+    {"cinv", asm_conditional, 6},     {"cneg", asm_conditional, 7},
+    {"mul", asm_multiply, 0},         {"mneg", asm_multiply, 1},
+    {"madd", asm_multiply, 2},        {"msub", asm_multiply, 3},
+    {"smull", asm_multiply, 4},       {"umull", asm_multiply, 5},
+    {"smnegl", asm_multiply, 6},      {"smaddl", asm_multiply, 7},
+    {"umaddl", asm_multiply, 8},      {"smsubl", asm_multiply, 9},
+    {"umsubl", asm_multiply, 10},     {"smulh", asm_multiply, 11},
+    {"umulh", asm_multiply, 12},      {"sdiv", asm_multiply, 13},
+    {"udiv", asm_multiply, 14},
+    /* loads and stores: size, opc, the data register a load needs, store */
+    {"ldr", asm_load_store, 7},       {"str", asm_load_store, 67},
+    {"ldrb", asm_load_store, 36},     {"strb", asm_load_store, 96},
+    {"ldrh", asm_load_store, 37},     {"strh", asm_load_store, 97},
+    {"ldrsb", asm_load_store, 12},    {"ldrsh", asm_load_store, 13},
+    {"ldrsw", asm_load_store, 26},
+    {"ldur", asm_load_store, 135},    {"stur", asm_load_store, 195},
+    {"ldurb", asm_load_store, 164},   {"sturb", asm_load_store, 224},
+    {"ldurh", asm_load_store, 165},   {"sturh", asm_load_store, 225},
+    {"ldp", asm_load_store_pair, 1},  {"stp", asm_load_store_pair, 0},
+    /* the ordered accesses: the instruction, the size (15 for the data
+     * register's), the form */
+    {"ldxr", asm_ordered, 120},       {"ldaxr", asm_ordered, 121},
+    {"stxr", asm_ordered, 250},       {"stlxr", asm_ordered, 251},
+    {"ldar", asm_ordered, 124},       {"stlr", asm_ordered, 381},
+    {"ldxrb", asm_ordered, 0},        {"ldxrh", asm_ordered, 8},
+    {"ldaxrb", asm_ordered, 1},       {"ldaxrh", asm_ordered, 9},
+    {"stxrb", asm_ordered, 130},      {"stxrh", asm_ordered, 138},
+    {"stlxrb", asm_ordered, 131},     {"stlxrh", asm_ordered, 139},
+    {"ldarb", asm_ordered, 4},        {"ldarh", asm_ordered, 12},
+    {"stlrb", asm_ordered, 261},      {"stlrh", asm_ordered, 269},
+    {"b", asm_branch, 0},             {"bl", asm_branch, 1},
+    {"cbz", asm_branch, 2},           {"cbnz", asm_branch, 3},
+    {"tbz", asm_branch, 4},           {"tbnz", asm_branch, 5},
+    {"adr", asm_address, 0},          {"adrp", asm_address, 1},
+    {"br", asm_register_branch, 0},   {"blr", asm_register_branch, 1},
+    {"ret", asm_register_branch, 2},  {"eret", asm_register_branch, 3},
+    {"drps", asm_register_branch, 4},
+    {"msr", asm_msr_mrs, 0},          {"mrs", asm_msr_mrs, 1},
+    {"dsb", asm_barrier, 0},          {"dmb", asm_barrier, 1},
+    {"isb", asm_barrier, 2},
+    /* hints: the op2, and the CRm of the barrier encoding */
+    {"nop", asm_hint, 0},             {"yield", asm_hint, 1},
+    {"wfe", asm_hint, 2},             {"wfi", asm_hint, 3},
+    {"sev", asm_hint, 4},             {"sevl", asm_hint, 5},
+    {"esb", asm_hint, 512},           {"csdb", asm_hint, 516},
+    {"psb", asm_hint, 513},           {"tsb", asm_hint, 514},
+    {"tlbi", asm_sysop, 0},           {"ic", asm_sysop, 1},
+    {"dc", asm_sysop, 2},
+    {"svc", asm_exception, 0},        {"hvc", asm_exception, 1},
+    {"smc", asm_exception, 2},        {"brk", asm_exception, 3},
+    {"hlt", asm_exception, 4},
+    {NULL, NULL, 0},
+};
+
+static void asm_b_cond(Token **rest, Token *t, Token *stop, char *cond) {
+    int c = asm_cond(cond);
+    if (c < 0) {
+        asm_error(t, strcat2("unknown condition '", strcat2(cond, "'")));
+    }
+    struct AsmVal v;
+    asm_expr(rest, t, &v);
+    asm_pcrel(0x54000000u | (uint32_t)c, R_AARCH64_CONDBR19, &v, t);
+    asm_expect_end(*rest, stop);
+}
+
+static void asm_instruction(Token *t, Token *stop) {
+    if (t->kind != TK_IDENT) {
+        asm_error(t, "expected an instruction");
+    }
+    char *name = t->str;
+    Token *next = t->next;
+    if (equal_tok(next, ".") && !next->has_space && !next->at_bol &&
+        next->next->kind == TK_IDENT && !next->next->has_space) {
+        /* "b.eq" is two spellings of one mnemonic */
+        if (strcmp(name, "b") != 0) {
+            asm_error(t, strcat2("unknown instruction '", strcat2(name, "'")));
+        }
+        asm_code();
+        asm_b_cond(&next, next->next->next, stop, next->next->str);
+        return;
+    }
+    if (strcmp(name, "psb") == 0 || strcmp(name, "tsb") == 0) {
+        /* "psb csync" and "tsb csync" */
+        if (!equal_ident(next, "csync")) {
+            asm_error(next, strcat2("expected 'csync' after '", strcat2(name, "'")));
+        }
+        next = next->next;
+        asm_code();
+        asm_hint(&next, next, stop, name[0] == 'p' ? 513 : 514);
+        asm_expect_end(next, stop);
+        return;
+    }
+    for (int i = 0; insns[i].name; i++) {
+        if (strcmp(insns[i].name, name) == 0) {
+            /* code is marked before the operands are read: the $x comes
+             * before the symbols the operands name for the first time */
+            asm_code();
+            insns[i].fn(&next, next, stop, insns[i].arg);
+            asm_expect_end(next, stop);
+            return;
+        }
+    }
+    asm_error(t, strcat2("unknown instruction '", strcat2(name, "'")));
+}
+
+/* one line: labels, then a directive or an instruction */
+static void asm_line(Token *t, Token *end) {
+    Token *stop = end->next;
+    for (;;) {
+        if (t == stop) {
+            /* a label can be the whole line */
+            break;
+        }
+        Token *next = t->next;
+        if (t->kind == TK_NUM && next != stop && equal_tok(next, ":")) {
+            /* "1:", a numeric label */
+            if (asm_inline) {
+                define_label(asm_inline_define((int)t->val));
+            } else {
+                anums = (struct AsmNum *)asm_grow(anums, &anums_cap, nanums, sizeof(struct AsmNum));
+                anums[nanums].num = (int)t->val;
+                anums[nanums].sec = acur;
+                anums[nanums].off = asm_pos();
+                nanums++;
+            }
+            t = next->next;
+            continue;
+        }
+        Token *after = t;
+        char *name = asm_symbol_name(&after, t, false);
+        if (name && after != stop && equal_tok(after, ":")) {
+            if (asm_inline) {
+                asm_error(t, "a label in inline assembly is numeric: \"1:\"");
+            }
+            asm_define(name, acur, asm_pos());
+            t = after->next;
+            continue;
+        }
+        break;
+    }
+    if (t == stop) {
+        return;
+    }
+    /* "name = expression" defines a symbol, as .set does */
+    Token *after = t;
+    char *set = t->kind == TK_IDENT ? asm_symbol_name(&after, t, false) : NULL;
+    if (set && after != stop && equal_tok(after, "=")) {
+        asm_set_symbol(set, after->next, stop, true);
+        return;
+    }
+    char *dir = asm_directive_name(t);
+    if (dir) {
+        asm_directive(t->next->next, stop, dir);
+        return;
+    }
+    asm_instruction(t, stop);
+}
+
+/* everything, line by line */
+static void asm_lines(Token *tok) {
+    while (tok->kind != TK_EOF) {
+        if (equal_tok(tok, ";")) {
+            tok = tok->next;
+            continue;
+        }
+        Token *end = asm_line_end(tok);
+        Token *stop = end->next;
+        if (!asm_inline && asm_is_directive(tok, "macro")) {
+            tok = asm_read_macro(tok->next->next, stop);
+            continue;
+        }
+        struct AsmMacro *m = tok->kind == TK_IDENT && !asm_inline ? asm_find_macro(tok->str) : NULL;
+        if (m) {
+            asm_expand_macro(m, tok, end);
+            tok = stop;
+            continue;
+        }
+        /* the comments, of the line and of the block kind, ended where the
+         * file was read: GNU as for AArch64 knows no others, "@" included */
+        asm_line(tok, end);
+        tok = stop;
+    }
+}
+
+/* ---- the end of a file ---- */
+
+/* the numeric label that a reference in section `sec` at `off` names: the
+ * last one before it for "Nb", the first one after it for "Nf" */
+static int64_t asm_num_label(int num, int sec, int64_t off, int dir) {
+    bool found = false;
+    int64_t best = 0;
+    for (int i = 0; i < nanums; i++) {
+        if (anums[i].num != num || anums[i].sec != sec) {
+            continue;
+        }
+        if (dir == 'b' ? anums[i].off <= off : anums[i].off > off) {
+            if (!found || (dir == 'b' ? anums[i].off > best : anums[i].off < best)) {
+                best = anums[i].off;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        error_nof(strcat2("numeric label ", strcat2(i2s((long)num), dir == 'b'
+                                                                  ? " is not defined above its use"
+                                                                  : " is not defined below its use")));
+    }
+    return best;
+}
+
+/* a word of a section with the displacement written in */
+static void asm_patch_word(int sec, int64_t off, int form, int64_t delta) {
+    uint8_t *p = asecs[sec].data.data + off;
+    uint32_t bits;
+    if (!asm_disp(form, delta, &bits)) {
+        error_nof("a branch or address in the assembly does not reach its target");
+    }
+    bb_write_le(p, 4, bb_read_le(p, 4) | bits);
+}
+
+/* every word that named something gets its value or its relocation: a
+ * branch to a place in the same section is written in, a name that
+ * another file or the linker settles stays a relocation, and a local
+ * symbol in one is replaced by its section and offset, as GNU as does */
+static void asm_resolve(void) {
+    for (int i = 0; i < narefs; i++) {
+        struct AsmRef *r = &arefs[i];
+        int64_t value;
+        int tsec;
+        if (r->sym2 >= 0) {
+            /* "a - b" of two symbols of one file: a constant once both are
+             * defined, in one section or both absolute */
+            struct AsmSym *a = &asyms[r->sym], *b = &asyms[r->sym2];
+            bool a_undef = a->sec == -1 && !a->global, b_undef = b->sec == -1 && !b->global;
+            if (a_undef || b_undef) {
+                error_nof(strcat2("undefined symbol '", strcat2(a_undef ? a->name : b->name,
+                                                                 "' in the assembly")));
+            }
+            if (a->sec == -1 || b->sec == -1 || (a->sec == -2) != (b->sec == -2) ||
+                (a->sec >= 0 && a->sec != b->sec)) {
+                error_nof(strcat2("'", strcat2(a->name, strcat2("' and '", strcat2(
+                    b->name, "' cannot be subtracted from each other")))));
+            }
+            uint8_t bytes[8];
+            bb_write_le(bytes, 8, (uint64_t)(a->value - b->value + r->addend));
+            int size = r->rtype == R_AARCH64_ABS64 ? 8 : r->rtype == R_AARCH64_ABS32 ? 4 : 2;
+            memcpy(asecs[r->sec].data.data + r->off, bytes, (size_t)size);
+            r->rtype = R_AARCH64_NONE;
+            continue;
+        }
+        if (r->lit >= 0) {
+            tsec = alits[r->lit].sec;
+            value = alits[r->lit].off;
+        } else if (r->num) {
+            tsec = r->sec;
+            value = asm_num_label(r->num, r->sec, r->off, r->dir);
+        } else {
+            struct AsmSym *s = &asyms[r->sym];
+            if (s->sec == -1) {
+                /* defined in another file: the relocation names it, and a
+                 * symbol nothing defines is global, as ELF has no local
+                 * undefined symbol */
+                s->global = true;
+                r->ssec = -1;
+                continue;
+            }
+            tsec = s->sec;
+            value = s->value + r->addend;
+        }
+        bool local = r->sym < 0 || !asyms[r->sym].global;
+        bool relative = r->rtype == R_AARCH64_JUMP26 || r->rtype == R_AARCH64_CALL26 ||
+                        r->rtype == R_AARCH64_CONDBR19 || r->rtype == R_AARCH64_TSTBR14 ||
+                        r->rtype == R_AARCH64_ADR_PREL_LO21 || r->rtype == R_AARCH64_LD_PREL_LO19;
+        bool absolute = r->rtype == R_AARCH64_ABS64 || r->rtype == R_AARCH64_ABS32 ||
+                        r->rtype == R_AARCH64_ABS16;
+        if (relative && tsec == r->sec && local) {
+            asm_patch_word(r->sec, r->off, asm_form(r->rtype), value - r->off);
+            r->rtype = R_AARCH64_NONE;
+            continue;
+        }
+        if (absolute && tsec == -2) {
+            uint8_t bytes[8];
+            bb_write_le(bytes, 8, (uint64_t)value);
+            int size = r->rtype == R_AARCH64_ABS64 ? 8 : r->rtype == R_AARCH64_ABS32 ? 4 : 2;
+            memcpy(asecs[r->sec].data.data + r->off, bytes, (size_t)size);
+            r->rtype = R_AARCH64_NONE;
+            continue;
+        }
+        if (tsec >= 0 && (r->num || (local && r->sym >= 0))) {
+            /* a local symbol or a numeric label in data: the relocation
+             * names its section and carries the offset */
+            r->ssec = tsec;
+            r->addend = value;
+            r->sym = -1;
+        }
+    }
+}
+
+/* ---- string tables ---- */
+
+static bool str_ends_with(char *s, char *suffix);
+
+/* a string table as GNU as's: a name that an entry ends with takes the end
+ * of that entry, as ".text" takes the end of ".rela.text"; and an entry
+ * that ends with a name that comes later gives way to it, so "_start" is
+ * written once, at the end of "__bss_start" */
+struct StrTab {
+    char **strs;        /* the names, in the order they came */
+    int *into;          /* the name an entry gave way to; -1 while it stays */
+    size_t *offs;       /* where each name begins, once the table is laid out */
+    int n, cap;
+    struct ByteBuf buf; /* the bytes, once the table is laid out */
+};
+
+static void strtab_init(struct StrTab *tab) {
+    memset(tab, 0, sizeof(*tab));
+    bb_init(&tab->buf);
+    bb_put8(&tab->buf, 0);
+}
+
+/* the entry of a name: one that ends with it, or a new one at the end */
+static int strtab_add(struct StrTab *tab, char *name) {
+    for (int i = 0; i < tab->n; i++) {
+        if (str_ends_with(tab->strs[i], name)) {
+            return i;
+        }
+    }
+    if (tab->n == tab->cap) {
+        tab->cap = tab->cap ? tab->cap * 2 : 32;
+        tab->strs = (char **)xrealloc(tab->strs, sizeof(char *) * (size_t)tab->cap);
+        tab->into = (int *)xrealloc(tab->into, sizeof(int) * (size_t)tab->cap);
+        tab->offs = (size_t *)xrealloc(tab->offs, sizeof(size_t) * (size_t)tab->cap);
+    }
+    int n = tab->n++;
+    tab->strs[n] = name;
+    tab->into[n] = -1;
+    /* the entries the new name ends with give way to it */
+    for (int i = 0; i < n; i++) {
+        if (str_ends_with(name, tab->strs[i])) {
+            tab->into[i] = n;
+        }
+    }
+    return n;
+}
+
+/* the bytes of the table: the names that stayed, in the order they came */
+static void strtab_finish(struct StrTab *tab) {
+    for (int i = 0; i < tab->n; i++) {
+        if (tab->into[i] < 0) {
+            tab->offs[i] = tab->buf.len;
+            bb_put(&tab->buf, (uint8_t *)tab->strs[i], strlen(tab->strs[i]) + 1);
+        }
+    }
+    for (int i = 0; i < tab->n; i++) {
+        int j = i;
+        while (tab->into[j] >= 0) {
+            j = tab->into[j];
+        }
+        tab->offs[i] = tab->offs[j] + strlen(tab->strs[j]) - strlen(tab->strs[i]);
+    }
+}
+
+/* where `name` lies: at the entry's end, once the table is laid out */
+static size_t strtab_off(struct StrTab *tab, int entry, char *name) {
+    return tab->offs[entry] + strlen(tab->strs[entry]) - strlen(name);
+}
+
+/* ---- the object file ---- */
+
+/* a symbol the table binds globally: the ones .global named, and the ones
+ * nothing defines, which the linker has to find */
+static bool asm_is_global(struct AsmSym *s) {
+    return s->global || s->sec == -1;
+}
+
+/* the size .size gave a symbol, with the symbols it names now known */
+static int64_t asm_sym_size(struct AsmSym *s) {
+    int64_t v = s->size;
+    int parts[2] = {s->size_a, s->size_b};
+    for (int i = 0; i < 2; i++) {
+        if (parts[i] < 0) {
+            continue;
+        }
+        struct AsmSym *p = &asyms[parts[i]];
+        if (p->sec == -1) {
+            error_nof(strcat2("the size of '", strcat2(s->name, strcat2("' names the symbol '",
+                              strcat2(p->name, "', which nothing defines")))));
+        }
+        v += (i == 0 ? 1 : -1) * p->value;
+    }
+    return v;
+}
+
+/* laid out as GNU as lays it: the sections in the order they were named,
+ * .text, .data and .bss first, each followed by the section of its
+ * relocations; then the symbol table, its strings, the relocation
+ * sections, the section names and the headers */
+static void asm_write_object(char *path) {
+    int nrela_secs = 0;
+    for (int i = 0; i < nasecs; i++) {
+        bool any = false;
+        for (int k = 0; k < narefs && !any; k++) {
+            any = arefs[k].sec == i && arefs[k].rtype != R_AARCH64_NONE;
+        }
+        nrela_secs += any;
+    }
+    int nheaders = 1 + nasecs + nrela_secs + 3;
+    int symtab_idx = 1 + nasecs + nrela_secs;
+    int strtab_idx = symtab_idx + 1;
+    int shstrtab_idx = strtab_idx + 1;
+
+    /* the ELF index of every section and of its relocations (-1 none) */
+    int elf_idx[128];
+    int rela_idx[128];
+    int next_idx = 1;
+    for (int i = 0; i < nasecs; i++) {
+        elf_idx[i] = next_idx++;
+        rela_idx[i] = -1;
+        for (int k = 0; k < narefs; k++) {
+            if (arefs[k].sec == i && arefs[k].rtype != R_AARCH64_NONE) {
+                rela_idx[i] = next_idx++;
+                break;
+            }
+        }
+    }
+
+    /* the symbol table: null, the local symbols in the order they were
+     * named, then the global ones; .L names are not written */
+    int *symtab_order = (int *)xmalloc(sizeof(int) * (size_t)(nasyms + 1));
+    int nsyms = 0;
+    int *emit_index = (int *)xmalloc(sizeof(int) * (size_t)(nasyms ? nasyms : 1));
+    for (int i = 0; i < nasyms; i++) {
+        emit_index[i] = -1;
+    }
+    symtab_order[nsyms++] = -1;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < nasyms; i++) {
+            struct AsmSym *s = &asyms[i];
+            if ((pass == 0) == asm_is_global(s)) {
+                continue;
+            }
+            if (!s->is_section && !asm_is_global(s) && s->name[0] == '.' && s->name[1] == 'L') {
+                continue;
+            }
+            emit_index[i] = nsyms;
+            symtab_order[nsyms++] = i;
+        }
+    }
+    int first_global = 1;
+    while (first_global < nsyms && symtab_order[first_global] >= 0 &&
+           !asm_is_global(&asyms[symtab_order[first_global]])) {
+        first_global++;
+    }
+
+    struct ByteBuf symtab, out;
+    struct StrTab strtab, shstrtab;
+    bb_init(&symtab);
+    bb_init(&out);
+    strtab_init(&strtab);
+    strtab_init(&shstrtab);
+    int *name_ent = (int *)xcalloc((size_t)nsyms, sizeof(int));
+    for (int n = 0; n < nsyms; n++) {
+        int i = symtab_order[n];
+        name_ent[n] = i >= 0 && !asyms[i].is_section ? strtab_add(&strtab, asyms[i].name) : -1;
+    }
+    strtab_finish(&strtab);
+    for (int n = 0; n < nsyms; n++) {
+        int i = symtab_order[n];
+        uint32_t name_off = 0;
+        uint16_t shndx = SHN_UNDEF;
+        uint64_t value = 0;
+        uint64_t value_size = 0;
+        uint8_t info = 0;
+        if (i >= 0) {
+            struct AsmSym *s = &asyms[i];
+            if (s->is_section) {
+                info = (uint8_t)(STB_LOCAL << 4 | STT_SECTION);
+                shndx = (uint16_t)elf_idx[s->sec];
+            } else {
+                name_off = (uint32_t)strtab_off(&strtab, name_ent[n], s->name);
+                info = (uint8_t)((asm_is_global(s) ? STB_GLOBAL : STB_LOCAL) << 4 | s->type);
+                if (s->sec == -2) {
+                    shndx = SHN_ABS;
+                    value = (uint64_t)s->value;
+                } else if (s->sec >= 0) {
+                    shndx = (uint16_t)elf_idx[s->sec];
+                    value = (uint64_t)s->value;
+                }
+                if (s->has_size) {
+                    value_size = (uint64_t)asm_sym_size(s);
+                }
+            }
+        }
+        bb_put32(&symtab, name_off);
+        bb_put8(&symtab, info);
+        bb_put8(&symtab, 0);
+        bb_put16(&symtab, shndx);
+        bb_put64(&symtab, value);
+        bb_put64(&symtab, value_size);
+    }
+
+    /* the names of the sections, in the order of the headers: the three
+     * tables first, as GNU as names them */
+    int *name_of = (int *)xcalloc((size_t)(nheaders + 1), sizeof(int));
+    char **name_is = (char **)xcalloc((size_t)(nheaders + 1), sizeof(char *));
+    name_of[symtab_idx] = strtab_add(&shstrtab, (char *)".symtab");
+    name_is[symtab_idx] = (char *)".symtab";
+    name_of[strtab_idx] = strtab_add(&shstrtab, (char *)".strtab");
+    name_is[strtab_idx] = (char *)".strtab";
+    name_of[shstrtab_idx] = strtab_add(&shstrtab, (char *)".shstrtab");
+    name_is[shstrtab_idx] = (char *)".shstrtab";
+    for (int i = 0; i < nasecs; i++) {
+        if (rela_idx[i] >= 0) {
+            name_is[rela_idx[i]] = strcat2((char *)".rela", asecs[i].name);
+            name_of[rela_idx[i]] = strtab_add(&shstrtab, name_is[rela_idx[i]]);
+        }
+        name_is[elf_idx[i]] = asecs[i].name;
+        name_of[elf_idx[i]] = strtab_add(&shstrtab, asecs[i].name);
+    }
+    strtab_finish(&shstrtab);
+    size_t *names = (size_t *)xcalloc((size_t)(nheaders + 1), sizeof(size_t));
+    for (int i = 0; i < nheaders; i++) {
+        names[i] = name_is[i] ? strtab_off(&shstrtab, name_of[i], name_is[i]) : 0;
+    }
+
+    /* where everything lies in the file */
+    uint64_t offset[128];
+    uint64_t size[128];
+    uint64_t off = 64;
+    for (int i = 0; i < nheaders; i++) {
+        offset[i] = 0;
+        size[i] = 0;
+    }
+    for (int i = 0; i < nasecs; i++) {
+        int e = elf_idx[i];
+        size[e] = asecs[i].data.len;
+        offset[e] = off;
+        if (asecs[i].type != SHT_NOBITS) {
+            off += size[e];
+        }
+    }
+    off = align_up64(off, 8);
+    offset[symtab_idx] = off;
+    size[symtab_idx] = symtab.len;
+    off += symtab.len;
+    offset[strtab_idx] = off;
+    size[strtab_idx] = strtab.buf.len;
+    off += strtab.buf.len;
+    for (int i = 0; i < nasecs; i++) {
+        if (rela_idx[i] < 0) {
+            continue;
+        }
+        uint64_t n = 0;
+        for (int k = 0; k < narefs; k++) {
+            n += arefs[k].sec == i && arefs[k].rtype != R_AARCH64_NONE;
+        }
+        off = align_up64(off, 8);
+        offset[rela_idx[i]] = off;
+        size[rela_idx[i]] = n * 24;
+        off += n * 24;
+    }
+    offset[shstrtab_idx] = off;
+    size[shstrtab_idx] = shstrtab.buf.len;
+    off += shstrtab.buf.len;
+    off = align_up64(off, 8);
+    uint64_t shoff = off;
+
+    /* the header */
+    uint8_t ehdr[64];
+    memset(ehdr, 0, sizeof(ehdr));
+    ehdr[0] = 0x7F;
+    ehdr[1] = 'E';
+    ehdr[2] = 'L';
+    ehdr[3] = 'F';
+    ehdr[4] = ELFCLASS64;
+    ehdr[5] = ELFDATA2LSB;
+    ehdr[6] = EV_CURRENT;
+    bb_write_le(ehdr + 16, 2, ET_REL);
+    bb_write_le(ehdr + 18, 2, EM_AARCH64);
+    bb_write_le(ehdr + 20, 4, EV_CURRENT);
+    bb_write_le(ehdr + 40, 8, shoff);
+    bb_write_le(ehdr + 52, 2, 64);
+    bb_write_le(ehdr + 58, 2, 64);
+    bb_write_le(ehdr + 60, 2, (uint64_t)nheaders);
+    bb_write_le(ehdr + 62, 2, (uint64_t)shstrtab_idx);
+    bb_put(&out, ehdr, 64);
+    for (int i = 0; i < nasecs; i++) {
+        if (asecs[i].type != SHT_NOBITS) {
+            bb_put(&out, asecs[i].data.data, asecs[i].data.len);
+        }
+    }
+    while (out.len < offset[symtab_idx]) {
+        bb_put8(&out, 0);
+    }
+    bb_put(&out, symtab.data, symtab.len);
+    bb_put(&out, strtab.buf.data, strtab.buf.len);
+    for (int i = 0; i < nasecs; i++) {
+        if (rela_idx[i] < 0) {
+            continue;
+        }
+        while (out.len < offset[rela_idx[i]]) {
+            bb_put8(&out, 0);
+        }
+        for (int k = 0; k < narefs; k++) {
+            struct AsmRef *r = &arefs[k];
+            if (r->sec != i || r->rtype == R_AARCH64_NONE) {
+                continue;
+            }
+            int sym = r->sym >= 0 ? emit_index[r->sym] : emit_index[asecs[r->ssec].sym];
+            bb_put64(&out, (uint64_t)r->off);
+            bb_put64(&out, ((uint64_t)(uint32_t)sym << 32) | (uint64_t)(uint32_t)r->rtype);
+            bb_put64(&out, (uint64_t)r->addend);
+        }
+    }
+    bb_put(&out, shstrtab.buf.data, shstrtab.buf.len);
+    while (out.len < shoff) {
+        bb_put8(&out, 0);
+    }
+    for (int i = 0; i < nheaders; i++) {
+        uint64_t type = SHT_NULL, flags = 0, align = i == 0 ? 0 : 1, entsize = 0, link = 0, info = 0;
+        if (i == symtab_idx) {
+            type = SHT_SYMTAB;
+            link = (uint64_t)strtab_idx;
+            info = (uint64_t)first_global;
+            align = 8;
+            entsize = 24;
+        } else if (i == strtab_idx || i == shstrtab_idx) {
+            type = SHT_STRTAB;
+        }
+        for (int s = 0; s < nasecs; s++) {
+            if (elf_idx[s] == i) {
+                type = (uint64_t)asecs[s].type;
+                flags = asecs[s].flags;
+                align = (uint64_t)asecs[s].align;
+            } else if (rela_idx[s] == i) {
+                type = SHT_RELA;
+                flags = 0x40;      /* SHF_INFO_LINK: sh_info names a section */
+                link = (uint64_t)symtab_idx;
+                info = (uint64_t)elf_idx[s];
+                align = 8;
+                entsize = 24;
+            }
+        }
+        bb_put32(&out, (uint32_t)names[i]);
+        bb_put32(&out, (uint32_t)type);
+        bb_put64(&out, flags);
+        bb_put64(&out, 0);
+        bb_put64(&out, offset[i]);
+        bb_put64(&out, size[i]);
+        bb_put32(&out, (uint32_t)link);
+        bb_put32(&out, (uint32_t)info);
+        bb_put64(&out, align);
+        bb_put64(&out, entsize);
+    }
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) {
+        error_nof(strcat2("cannot create '", strcat2(path, "'")));
+    }
+    ssize_t wn = write(fd, out.data, out.len);
+    if (wn != (ssize_t)out.len) {
+        close(fd);
+        error_nof("write failed");
+    }
+    close(fd);
+}
+
+/* a .S file: through the preprocessor, as GNU as gets it from gcc, then
+ * through the assembler */
+static void assemble_unit(char *src_path, char *obj_path) {
+    nasecs = nasyms = narefs = nalits = nanums = nlazy = 0;
+    npool_order = 0;
+    amacros = NULL;
+    amacro_depth = 0;
+    asm_inline = false;
+    acur = 0;
+
+    memset(macro_tab, 0, sizeof(macro_tab));
+    n_once_files = 0;
+    incl_depth = 0;
+    enter_scope();
+    seed_builtin_macros();
+    for (int i = 0; i < n_cmdline_defs; i++) {
+        add_cmdline_macro(cmdline_defs[i]);
+    }
+    /* a header included from assembly can tell where it is included */
+    struct Macro *assembler = (struct Macro *)xcalloc(1, sizeof(struct Macro));
+    assembler->name = xstrdup((char *)"__ASSEMBLER__");
+    Token *one = (Token *)xcalloc(1, sizeof(Token));
+    one->kind = TK_NUM;
+    one->val = 1;
+    assembler->body = one;
+    add_macro(assembler);
+
+    lex_asm = true;
+    Token *root = tokenize(src_path);
+    lex_asm = false;
+    root = preprocess(root);
+    for (asm_eof = root; asm_eof->kind != TK_EOF; asm_eof = asm_eof->next) {
+    }
+
+    /* GNU as begins every object with these three sections */
+    asm_new_section((char *)".text", SHF_ALLOC | SHF_EXECINSTR, SHT_PROGBITS);
+    asm_new_section((char *)".data", SHF_ALLOC | SHF_WRITE, SHT_PROGBITS);
+    asm_new_section((char *)".bss", SHF_ALLOC | SHF_WRITE, SHT_NOBITS);
+
+    asm_lines(root);
+    /* the pools still open go behind their sections' contents, in the order
+     * GNU as empties them: the section that began its pool last comes first */
+    for (int o = npool_order - 1; o >= 0; o--) {
+        for (int i = 0; i < nasecs; i++) {
+            if (asecs[i].pool_order == o) {
+                asm_pool_dump(i);
+            }
+        }
+    }
+    asm_lazy_flush();
+    asm_resolve();
+    asm_write_object(obj_path);
+    leave_scope();
+}
+
+/* ================= inline assembly =================
+ *
+ * An __asm__ statement is assembled where the function's code has got to,
+ * by the encoder of .S files with asm_inline set: its words go to the
+ * function's code, its numeric labels are labels of the function, and a
+ * branch between them is completed with the function's other jumps. */
+
+/* the registers of the operands, outputs first, then inputs.  No value of
+ * the function is in a register where a statement begins, so all of these
+ * are free, and the operands are all the assembly may touch: x29, x30 and
+ * sp keep the frame */
+static const int asm_op_regs[ASM_MAX_OPS] = {R_X0, R_X1, R_X2, R_X8, R_X9, R_X10, R_X16, R_X17};
+
+/* every "1f" of the statement found its "1:" by the end of it */
+static void asm_forward_labels_ok(Node *node) {
+    for (int i = 0; i < nalabfwd; i++) {
+        char *name = asm_inline_label_name(alabfwd[i].num, alabfwd[i].count);
+        bool found = false;
+        for (int l = 0; l < nlabels && !found; l++) {
+            found = strcmp(label_names[l], name) == 0;
+        }
+        if (!found) {
+            error_tok(node->tok, strcat2("numeric label ", strcat2(i2s((long)alabfwd[i].num),
+                                                              " is not defined below its use")));
+        }
+    }
+}
+
+static void gen_asm(Node *node) {
+    Node *ops[ASM_MAX_OPS];
+    int nops = 0;
+    for (Node *op = node->lhs; op; op = op->next) {
+        ops[nops++] = op;
+    }
+    for (Node *op = node->rhs; op; op = op->next) {
+        ops[nops++] = op;
+    }
+
+    /* what the assembly reads: onto the stack, then into the registers,
+     * the last operand first */
+    for (int i = 0; i < nops; i++) {
+        if (ops[i]->val & ASMOP_IN) {
+            gen_expr(ops[i]->lhs);
+            e_push_x0();
+        }
+    }
+    for (int i = nops - 1; i >= 0; i--) {
+        if (ops[i]->val & ASMOP_IN) {
+            e_pop(asm_op_regs[i]);
+        }
+    }
+
+    /* the template with the names of the registers in place of "%2" and
+     * "%w2", and "%" for "%%" */
+    struct ByteBuf b;
+    bb_init(&b);
+    char *p = node->asm_text;
+    while (*p) {
+        if (*p != '%') {
+            bb_put8(&b, (uint8_t)*p++);
+            continue;
+        }
+        p++;
+        char *name;
+        if (*p == '%') {
+            name = (char *)"%";
+            p++;
+        } else {
+            bool w = *p == 'w';
+            p += w;
+            if (!is_digit(*p)) {
+                error_tok(node->tok, "after '%' in the assembly comes an operand's number, "
+                                     "as in \"%2\" or \"%w2\", or another '%'");
+            }
+            int n = 0;
+            do {
+                n = n * 10 + (*p - '0');
+                p++;
+            } while (is_digit(*p));
+            if (n >= nops) {
+                error_tok(node->tok, strcat2("the assembly names operand ", strcat2(i2s((long)n),
+                                   nops ? ", and the statement has fewer" : ", and the statement has none")));
+            }
+            name = strcat2(w ? (char *)"w" : (char *)"x", i2s((long)asm_op_regs[n]));
+        }
+        bb_put(&b, name, strlen(name));
+    }
+    bb_put8(&b, 0);
+
+    /* the tokens of the assembly, placed at the statement for errors'
+     * sake; the assembler reads ";" as it reads a newline */
+    lex_asm = true;
+    Token *toks = tokenize_file(node->tok->file, (char *)b.data);
+    lex_asm = false;
+    Token *eof;
+    for (Token *t = toks; ; t = t->next) {
+        t->line += node->tok->line - 1;
+        if (t->kind == TK_EOF) {
+            eof = t;
+            break;
+        }
+    }
+
+    asm_stmt_id++;
+    nalabdefs = nalabfwd = 0;
+    asm_eof = eof;
+    asm_inline = true;
+    asm_lines(toks);
+    asm_inline = false;
+    asm_forward_labels_ok(node);
+
+    /* what the assembly wrote goes back to its operands: onto the stack
+     * first, since an address is made in x0 */
+    for (int i = 0; i < nops; i++) {
+        if (ops[i]->val & ASMOP_OUT) {
+            e_push_xreg(asm_op_regs[i]);
+        }
+    }
+    for (int i = nops - 1; i >= 0; i--) {
+        if (ops[i]->val & ASMOP_OUT) {
+            e_pop(R_X1);
+            gen_addr(ops[i]->lhs);
+            gen_store(ops[i]->lhs->ty, R_X0, R_X1);
+        }
+    }
+}
+
 /* ================= driver ================= */
 
 
@@ -8741,12 +13099,20 @@ int main(int argc, char **argv) {
         }
     }
     if (ninputs == 0) {
-        dprintf(STDERR_FILENO, "usage: mcc [-c] [-o out] [-Idir] [-Ddef] <input.c|input.o>...\n");
+        dprintf(STDERR_FILENO, "usage: mcc [-c] [-o out] [-Idir] [-Ddef] <input.c|input.S|input.o>...\n");
         return 1;
     }
     if (compile_only && ninputs > 1) {
         dprintf(STDERR_FILENO, "mcc: -c with -o takes one input file\n");
         return 1;
+    }
+    if (compile_only) {
+        char *in = inputs[0];
+        size_t len = strlen(in);
+        if (!(len > 2 && in[len - 2] == '.' && (in[len - 1] == 'c' || in[len - 1] == 'S'))) {
+            dprintf(STDERR_FILENO, "mcc: -c compiles a .c or a .S file, not '%s'\n", in);
+            return 1;
+        }
     }
 
     /* default include search dirs (after -I dirs) */
@@ -8762,7 +13128,8 @@ int main(int argc, char **argv) {
         char *in = inputs[i];
         size_t len = strlen(in);
         bool is_c = len > 2 && in[len - 2] == '.' && in[len - 1] == 'c';
-        if (is_c) {
+        bool is_s = len > 2 && in[len - 2] == '.' && in[len - 1] == 'S';
+        if (is_c || is_s) {
             if (!first_src) {
                 first_src = in;
             }
@@ -8773,7 +13140,11 @@ int main(int argc, char **argv) {
             } else {
                 tmp = strcat2(strcat2((char *)out_path, i2s(i)), ".tmpobj");
             }
-            compile_unit(in, tmp);
+            if (is_c) {
+                compile_unit(in, tmp);
+            } else {
+                assemble_unit(in, tmp);
+            }
             if (!compile_only) {
                 objs[nobjs++] = tmp;
             }
@@ -8788,7 +13159,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* add the gcc-built runtime objects */
+    /* add the runtime objects */
     static const char *const rt_dirs[] = {
         "build/obj/user/lib", "/lib/mcc", NULL
     };

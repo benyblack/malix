@@ -147,7 +147,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
-        mcc-host test-mcc-native test-all \
+        mcc-host test-mcc-native test-as test-mcc-kernel test-all \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -247,6 +247,12 @@ mcc-host: build
 
 test-mcc-native: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc-native
+
+test-as: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-as
+
+test-mcc-kernel: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc-kernel
 
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
@@ -388,6 +394,14 @@ $(MCC_HOST): $(BUILD_DIR)/obj/user/bin/mcc.o $(BUILD_DIR)/obj/host/rt_linux.o $(
 test-mcc-native: $(MCC_HOST)
 	python3 scripts/test_mcc_native.py --mcc $(MCC_HOST)
 
+# The assembler against GNU as: the same files both ways, the same bytes
+test-as: $(MCC_HOST)
+	python3 scripts/test_as.py --mcc $(MCC_HOST)
+
+# Every C source of the kernel reads with mcc, for every board
+test-mcc-kernel: $(MCC_HOST)
+	python3 scripts/test_mcc_kernel.py --mcc $(MCC_HOST)
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -404,7 +418,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
