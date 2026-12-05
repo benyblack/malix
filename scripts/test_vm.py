@@ -15,7 +15,8 @@ import tty
 
 
 class VmSession:
-    def __init__(self, launcher: str, kernel_img: str, cpus: int = 2, mem_mib: int = 128) -> None:
+    def __init__(self, launcher: str, kernel_img: str, cpus: int = 2, mem_mib: int = 128,
+                 extra_args=None) -> None:
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -23,7 +24,7 @@ class VmSession:
             "--kernel", kernel_img,
             "--cpus", str(cpus),
             "--mem", str(mem_mib),
-        ]
+        ] + (extra_args or [])
         self.proc = subprocess.Popen(
             cmd,
             stdin=slave_fd,
@@ -243,6 +244,77 @@ def run_2cpu_suite(launcher: str, kernel_img: str) -> None:
         sess.close()
 
 
+def run_usb_input(launcher: str, kernel_img: str) -> None:
+    """The USB keyboard and pointer Apple's Virtualization.framework attaches
+    with the GPU: enumerated by the xHCI driver and read through /dev/input,
+    with events injected the way the desktop test's --inject does it."""
+    with tempfile.TemporaryDirectory(prefix="malix_usb_input_") as tmp:
+        inject = os.path.join(tmp, "inject.txt")
+        with open(inject, "w", encoding="utf-8") as f:
+            # 'E' is typed as Shift, e, release: the modifier check
+            f.write("wait 2\nkey e\nwait 0.5\nkey E\nwait 0.5\nmove 256 192\n"
+                    "wait 0.5\nclick\n")
+
+        sess = VmSession(launcher, kernel_img, cpus=2, mem_mib=128,
+                         extra_args=["--gpu", "--inject", inject])
+        started = time.monotonic()
+        try:
+            print("\n[test-vm] Booting Malix natively with the USB keyboard and pointer...")
+            boot = sess.read_until("malix:/# ", timeout=15.0)
+            assert "[KERNEL PANIC]" not in boot, f"Kernel panic during boot:\n{boot}"
+            assert "(Apple Virtualization xHCI)" in boot, f"Apple xHCI not probed:\n{boot}"
+            assert "-> HID keyboard (report protocol)" in boot, f"No HID keyboard:\n{boot}"
+            assert "-> HID pointer (absolute, X 0..32767" in boot, f"No HID pointer:\n{boot}"
+            assert "[usb] HID: 2 device(s) feeding /dev/input (poll-driven)" in boot, boot
+            assert "Virtualization error" not in boot, f"The VM stopped:\n{boot}"
+            print("[pass] Apple Virtualization xHCI: USB keyboard (report protocol) "
+                  "and absolute pointer enumerated")
+
+            free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+
+            # the replay clock starts with the window, just after the launch;
+            # the last action (the click) is at 3.5 s
+            time.sleep(max(0.0, started + 5.5 - time.monotonic()))
+            out = sess.run_cmd("gfx --input-nb 64", ["nothing waiting"], timeout=15.0)
+            assert "[input] type=1 code=18 value=1" in out, f"no KEY_E press in:\n{out}"
+            assert "[input] type=1 code=18 value=0" in out, f"no KEY_E release in:\n{out}"
+            # the modifier is a bit in the same report as the key
+            shift_down = out.find("[input] type=1 code=42 value=1")
+            assert shift_down >= 0, f"no KEY_LEFTSHIFT press in:\n{out}"
+            shifted = out[shift_down:]
+            assert "[input] type=1 code=18 value=1" in shifted, \
+                f"no KEY_E pressed under Shift in:\n{out}"
+            assert "[input] type=1 code=18 value=0" in shifted, \
+                f"no KEY_E release under Shift in:\n{out}"
+            assert "[input] type=1 code=42 value=0" in shifted, \
+                f"no KEY_LEFTSHIFT release in:\n{out}"
+            # 256 of 1024 px and 192 of 768 px, scaled to 0..32767
+            xs = [int(v) for v in re.findall(r"\[input\] type=3 code=0 value=(\d+)", out)]
+            ys = [int(v) for v in re.findall(r"\[input\] type=3 code=1 value=(\d+)", out)]
+            assert any(abs(v - 8192) <= 8 for v in xs), f"no ABS_X near 8192 in {xs}:\n{out}"
+            assert any(abs(v - 8192) <= 8 for v in ys), f"no ABS_Y near 8192 in {ys}:\n{out}"
+            assert "[input] type=1 code=272 value=1" in out, f"no BTN_LEFT press in:\n{out}"
+            assert "[input] type=1 code=272 value=0" in out, f"no BTN_LEFT release in:\n{out}"
+            print("[pass] injected keys (plain and Shift), pointer move and click "
+                  "reached /dev/input through Apple's USB devices")
+
+            free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+            assert free_before == free_after, (
+                f"Memory leak detected with USB input: before={free_before}, after={free_after}"
+            )
+            print(f"[pass] Zero leaked physical pages ({free_after} free pages)")
+
+            sess.send("poweroff")
+            rc = sess.wait_exit(timeout=10.0)
+            assert rc == 0, f"Expected malix-vm exit code 0, got {rc}"
+            full = "".join(sess.transcript)
+            assert "[KERNEL PANIC]" not in full, f"Kernel panic detected:\n{full}"
+            assert "Virtualization error" not in full, f"The VM stopped:\n{full}"
+            print("[pass] PSCI poweroff with the USB devices attached (exit code 0)")
+        finally:
+            sess.close()
+
+
 def run_4cpu_smp_check(launcher: str, kernel_img: str) -> None:
     sess = VmSession(launcher, kernel_img, cpus=4, mem_mib=128)
     try:
@@ -309,6 +381,7 @@ def main() -> int:
     verify_image_header(kernel_img)
     verify_inject_dry_run(launcher)
     run_2cpu_suite(launcher, kernel_img)
+    run_usb_input(launcher, kernel_img)
     run_4cpu_smp_check(launcher, kernel_img)
 
     print("\nAll Malix Apple Silicon Virtualization.framework tests passed!")
