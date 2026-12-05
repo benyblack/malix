@@ -402,6 +402,44 @@ def main() -> int:
         print(f"[pass] typed 'echo typed-ok > /dev/console' into the terminal "
               f"({cnt} foreground pixels, text on the console)")
 
+        def wait_console(pattern, count=1, timeout=20.0):
+            """Read the serial line until `pattern` has matched `count` times
+            in what arrived since the last call."""
+            nonlocal buf
+            start = len(buf)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and \
+                    len(re.findall(pattern, buf[start:])) < count:
+                rlist, _, _ = select.select([master_fd], [], [], 0.2)
+                if rlist:
+                    chunk = read_chunk()
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+            text = buf[start:]
+            found = len(re.findall(pattern, text))
+            assert found >= count, f"{pattern!r} reached the console {found}x, expected {count}"
+
+        # --- 4b. the arrow keys in the terminal reach the shell's line editor:
+        # a stray x comes out of the middle of the line with Left and Delete,
+        # and Up brings the command back once it has run ---
+        arrows = [("e", None), ("c", None), ("h", None), ("o", None), ("spc", None),
+                  ("a", None), ("r", None), ("r", None), ("o", None), ("w", None),
+                  ("s", None), ("minus", None), ("o", None), ("k", None), ("x", None),
+                  ("left", None), ("delete", None), ("spc", None), ("shift-dot", None),
+                  ("spc", None), ("slash", None), ("d", None), ("e", None), ("v", None),
+                  ("slash", None), ("c", None), ("o", None), ("n", None), ("s", None),
+                  ("o", None), ("l", None), ("e", None), ("ret", None)]
+        for key, _ in arrows:
+            sendkey(key)
+        expect(r"\[desktop\] char 13(?=[\r\n])", timeout=45.0)
+        wait_console(r"arrows-ok\r*\n")
+        sendkey("up")   # the command that just ran
+        sendkey("ret")
+        wait_console(r"arrows-ok\r*\n")
+        print("[pass] arrow keys in the terminal: Left and Delete take a stray "
+              "character out, Up recalls the command")
+
         # --- 5. close the Terminal with its close box; nothing must linger ---
         click(t1[0] + t1[2] - 11, t1[1] + 11)  # centre of Terminal's close box
         expect(r"\[desktop\] window 1 'Terminal' closed(?=[\r\n])", timeout=45.0)
@@ -565,11 +603,26 @@ def main() -> int:
         click(40, 70)  # the third entry: Monitor
         expect(r"\[desktop\] window \d+ 'Monitor' at "
                r"\((-?\d+),(-?\d+)\) (\d+)x(\d+)(?=[\r\n])", timeout=90.0)
+        # The screen a desktop leaves behind: wallpaper everywhere, the panel
+        # included, and the white notice in the middle (the theme's text
+        # colour, 0xE8EAF0 in desktop.c).  Its last frame used to stay up,
+        # windows and all, so a desktop that left on Ctrl-Alt-Backspace looked
+        # like one that froze.
+        def stopped_screen(p):
+            lit = sum(1 for y in range(340, 420) for x in range(0, 1024, 2)
+                      if p(x, y) == (0xE8, 0xEA, 0xF0))
+            return p(5, 10) == wall_c and p(900, 700) == wall_c and lit > 300
+
         click(20, 10)  # the Menu button again
         expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
         click(40, 88)  # the fourth entry: Exit
         expect(r"\[desktop\] menu close 'Exit'(?=[\r\n])", timeout=45.0)
         expect(r"\[desktop\] exited(?=[\r\n])", timeout=45.0)
+        pixel = wait_frame(stopped_screen)
+        assert stopped_screen(pixel), \
+            f"Menu -> Exit did not leave the stopped screen: panel pixel {pixel(5, 10)} " \
+            f"(wallpaper {wall_c}), corner {pixel(900, 700)}"
+        print("[pass] Menu -> Exit leaves the 'desktop has stopped' screen")
         time.sleep(2.0)  # the clients see EOF and leave
         send("ps")
         read_until("PID", timeout=30.0)
@@ -598,7 +651,10 @@ def main() -> int:
         expect(r"\[desktop\] window 1 'Terminal' at ", timeout=90.0)
         sendkey("ctrl-alt-backspace")
         expect(r"\[desktop\] exited(?=[\r\n])", timeout=45.0)
-        print("[pass] Ctrl-Alt-Backspace ended the second session")
+        pixel = wait_frame(stopped_screen)
+        assert stopped_screen(pixel), \
+            f"Ctrl-Alt-Backspace did not leave the stopped screen: panel pixel {pixel(5, 10)}"
+        print("[pass] Ctrl-Alt-Backspace ended the second session on the stopped screen")
         time.sleep(2.0)
         send("free")
         read_until("Cached:", timeout=60.0)

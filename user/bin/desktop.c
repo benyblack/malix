@@ -1448,6 +1448,27 @@ static void reap_children(void) {
     }
 }
 
+/* What is left on the screen once the desktop is gone.  Without it the last
+ * frame stays up, windows and all, and a desktop that left on
+ * Ctrl-Alt-Backspace looks like one that froze. */
+static void paint_stopped(void) {
+    static const char *lines[] = {
+        "The Malix desktop has stopped.",
+        "The serial console still answers.",
+        "Start it again from there:  desktop gterm gmon &",
+    };
+    int n = (int)(sizeof(lines) / sizeof(lines[0]));
+    fill_px(canvas, (int)sw, (int)sh, 0, 0, (int)sw, (int)sh, C_WALLPAPER, NULL);
+    int y = (int)sh / 2 - n * 12;
+    for (int i = 0; i < n; i++) {
+        int len = (int)strlen(lines[i]);
+        text_px(canvas, (int)sw, (int)sh, ((int)sw - len * 8) / 2, y, lines[i], len,
+                C_TITLETEXT, NULL);
+        y += 24;
+    }
+    fb_show(0, 0, (int)sw, (int)sh);
+}
+
 static void shutdown_desktop(void) {
     /* closing the sockets hands every client an EOF, which is the gui.h
      * contract: the apps wake, print their exit line and leave */
@@ -1464,6 +1485,7 @@ static void shutdown_desktop(void) {
         close(inpf);
     }
     if (fbfd >= 0) {
+        paint_stopped();
         close(fbfd);
     }
     dprintf(STDERR_FILENO, "[desktop] exited\n");
