@@ -27,7 +27,15 @@
  * A waker cannot complete between the sleeper's gen re-check and its
  * registration (both hold the gen lock), so no wakeup can be lost.  The
  * caller must re-scan after every return from poll_block, including
- * timeouts (the tick may race with a wakeup). */
+ * timeouts (the tick may race with a wakeup).
+ *
+ * The generation is shared by every pollable object of every process, so a
+ * sleeper is woken for changes it has no interest in.  A "rescan" return
+ * refreshes the caller's saved generation to the one it just saw: a caller
+ * whose descriptors are still not ready then sleeps on its next call rather
+ * than rescanning against the same wake forever.  The wake of any pollable
+ * object can land in the window between another process's scan and its
+ * re-check, so on a second CPU this path runs all the time. */
 
 static struct spinlock poll_gen_lk = SPINLOCK_INIT;
 static uint64_t        poll_gen;
@@ -125,6 +133,7 @@ int poll_block(uint64_t deadline_tick, uint64_t *gen0_inout) {
     uint64_t daif = spin_lock_irqsave(&poll_gen_lk);
     if (poll_gen != *gen0_inout) {
         /* A wakeup raced with the caller's scan: rescan immediately */
+        *gen0_inout = poll_gen;
         spin_unlock_irqrestore(&poll_gen_lk, daif);
         return 1;
     }
@@ -140,6 +149,7 @@ int poll_block(uint64_t deadline_tick, uint64_t *gen0_inout) {
      * relies on intena to restore them after the switch. */
     proc_lock_take();
     if (poll_gen != *gen0_inout) {
+        *gen0_inout = poll_gen;
         proc_lock_give();
         return 1;
     }

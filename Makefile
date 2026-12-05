@@ -212,6 +212,9 @@ test-gpu: build
 test-desktop: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-desktop
 
+test-desktop-smp: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-desktop-smp
+
 test-apps: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-apps
 
@@ -326,6 +329,12 @@ test-desktop: $(KERNEL_ELF)
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input virtio
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input usb
 
+# The desktop under -smp 2 with a stream of USB input: every poll wake from
+# one CPU must let a poller on the other sleep again (a livelock here froze
+# the system), and the shell must keep answering throughout
+test-desktop-smp: $(KERNEL_ELF)
+	python3 scripts/test_desktop_smp.py $(KERNEL_ELF)
+
 test-apps: $(KERNEL_ELF)
 	python3 scripts/test_apps.py $(KERNEL_ELF)
 
@@ -392,7 +401,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
