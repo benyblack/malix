@@ -211,6 +211,14 @@ def run_2cpu_suite(launcher: str, kernel_img: str) -> None:
         ])
         print("[pass] Interactive VirtIO-PCI shell (ls /bin, /etc/hostname, ps CPU col, /proc/cpuinfo)")
 
+        # The tick is armed from the deadline that passed, so the late wake-ups
+        # of a hypervisor do not stretch it: a second used to last 1.22 here
+        t0 = time.monotonic()
+        sess.run_cmd("sleep 3", ["malix:/# "])
+        slept = time.monotonic() - t0
+        assert 2.9 <= slept <= 3.7, f"sleep 3 lasted {slept:.2f} s of host time"
+        print(f"[pass] sleep 3 keeps time ({slept:.2f} s of host time)")
+
         sess.run_cmd("t1test", [
             "[t1test] PASS heap_and_mmap",
             "[t1test] PASS cow_fork",

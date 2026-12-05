@@ -196,6 +196,15 @@ def main() -> int:
         sess.run_cmd("echo reaped_killed", ["reaped_killed"])
         print(f"[pass] sleep -m 50 and kill -9 on background sleep (pid {bg_pid})")
 
+        # A tick counts from the deadline that passed, not from when the CPU
+        # got to it: a hypervisor wakes the CPU out of wfi a few milliseconds
+        # late, and a tick armed from "now" made every second last 1.23 of them
+        t0 = time.monotonic()
+        sess.run_cmd("sleep 5", ["malix:/# "])
+        slept = time.monotonic() - t0
+        assert 4.9 <= slept <= 5.9, f"sleep 5 lasted {slept:.2f} s of host time"
+        print(f"[pass] sleep 5 keeps time ({slept:.2f} s of host time)")
+
         # Verify interactive vi editing via TTY input (insert + ESC + :wq)
         sess.send("vi /tmp/vi_test.txt")
         sess.read_until("/tmp/vi_test.txt", timeout=5.0)

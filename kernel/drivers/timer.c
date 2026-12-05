@@ -18,8 +18,24 @@ static inline uint64_t read_cntfrq(void) {
     return v;
 }
 
+static inline uint64_t read_cntpct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
 static inline void write_cntp_tval(uint64_t v) {
     __asm__ volatile("msr cntp_tval_el0, %0" :: "r"(v));
+}
+
+static inline uint64_t read_cntp_cval(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntp_cval_el0" : "=r"(v));
+    return v;
+}
+
+static inline void write_cntp_cval(uint64_t v) {
+    __asm__ volatile("msr cntp_cval_el0, %0" :: "r"(v));
 }
 
 static inline void write_cntp_ctl(uint64_t v) {
@@ -46,13 +62,30 @@ void timer_init(void) {
 
 void timer_handle_irq(void) {
     struct cpu *c = smp_cpu();
-    c->ticks++;
+
+    /* The next deadline counts from the one that just passed, not from now.
+     * A hypervisor wakes a CPU out of wfi a few milliseconds after its timer
+     * expires (seen under Virtualization.framework and under QEMU), and the
+     * interrupts a CPU takes with the interrupts masked add to that.  Arming
+     * one tick from "now" added every such delay to the period, and guest
+     * time ran about a fifth slow: ten sleeps of one second took 12.3.  A
+     * deadline that is already past means whole ticks were missed; they are
+     * counted, and the next free one is aimed at. */
+    uint64_t now = read_cntpct();
+    uint64_t next = read_cntp_cval() + tick_interval;
+    uint64_t missed = 0;
+    if (next <= now) {
+        missed = (now - next) / tick_interval + 1;
+        next += missed * tick_interval;
+    }
+
+    c->ticks += 1 + missed;
     if (c->id == 0) {
-        g_ticks++;
+        g_ticks += 1 + missed;
         uart_poll_rx();
         input_tick(); /* poll-driven input devices (USB) */
     }
-    write_cntp_tval(tick_interval);
+    write_cntp_cval(next);
     proc_tick();
 }
 
@@ -69,12 +102,6 @@ uint64_t timer_uptime_ms(void) {
 #ifndef BUILD_EPOCH
 #define BUILD_EPOCH 1700000000UL
 #endif
-
-static inline uint64_t read_cntpct(void) {
-    uint64_t v;
-    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
-    return v;
-}
 
 uint64_t timer_mono_ns(void) {
     uint64_t pct = read_cntpct();
