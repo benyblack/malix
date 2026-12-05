@@ -327,6 +327,76 @@ def run_usb_input(launcher: str, kernel_img: str) -> None:
             sess.close()
 
 
+def run_desktop_right_click(launcher: str, kernel_img: str) -> None:
+    """The desktop on Apple's virtual hardware.  A right click sent into the
+    macOS window - what a trackpad's two-finger click arrives as - opens the
+    menu where the pointer is, and a left click on its Exit entry ends the
+    desktop without leaking a page.  The serial log is the only witness on
+    this path: there is no screendump."""
+    with tempfile.TemporaryDirectory(prefix="malix_desktop_") as tmp:
+        inject = os.path.join(tmp, "inject.txt")
+        with open(inject, "w", encoding="utf-8") as f:
+            # The replay clock starts with the window, just after the launch;
+            # 6 s in, the desktop started below is up.  (Were it later, it
+            # would still find the events: /dev/input keeps what nobody has
+            # read.)  The menu is 100x80 with its corner at the pointer, so
+            # its Exit entry is at (704..800, 558..574).
+            f.write("wait 6\nmove 700 500\nwait 0.5\nclick right\n"
+                    "wait 1\nmove 710 566\nwait 0.5\nclick\n")
+
+        sess = VmSession(launcher, kernel_img, cpus=2, mem_mib=128,
+                         extra_args=["--gpu", "--inject", inject])
+        try:
+            print("\n[test-vm] The desktop natively, a right click into the macOS window...")
+            boot = sess.read_until("malix:/# ", timeout=15.0)
+            assert "[KERNEL PANIC]" not in boot, f"Kernel panic during boot:\n{boot}"
+            assert "(Apple Virtualization xHCI)" in boot, f"Apple xHCI not probed:\n{boot}"
+            assert "framebuffer ready (/dev/fb0)" in boot, f"No framebuffer:\n{boot}"
+            free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+
+            # Terminal is 642x422 at (24,34): (700,500) is wallpaper
+            sess.send("desktop -v gterm &")
+            out = sess.read_until("[desktop] exited", timeout=25.0)
+            assert "[desktop] window 1 'Terminal' at" in out, \
+                f"The desktop did not come up:\n{out}"
+            down = out.find("[desktop] button 3 down")
+            assert down >= 0, f"The right click did not reach the desktop:\n{out}"
+            opened = re.search(r"\[desktop\] menu open at \((\d+),(\d+)\)", out[down:])
+            assert opened, f"A right click on the wallpaper opened no menu:\n{out}"
+            mx, my = int(opened.group(1)), int(opened.group(2))
+            # the pointer's position is scaled twice on its way (pixels to a
+            # USB report, back to pixels), which may land next to the line
+            assert abs(mx - 700) <= 1 and abs(my - 500) <= 1, \
+                f"The menu opened at ({mx},{my}), not at the pointer (700,500):\n{out}"
+            print(f"[pass] a right click into the macOS window opened the desktop's "
+                  f"menu at the pointer ({mx},{my})")
+            assert "[desktop] menu close 'Exit'" in out, f"Menu -> Exit was not taken:\n{out}"
+
+            # what the desktop left behind: no gterm, and the pages back
+            ps_out = sess.run_cmd("ps", ["PID", "NAME"])
+            rows = re.findall(
+                r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+([A-Z]+)\s+\d+\s+(\S+)\s*$", ps_out, re.M)
+            # a ZOMBIE row is one the shell has not reaped yet: not "alive"
+            alive = [name for state, name in rows if state != "ZOMBIE"]
+            for name in ("gterm", "desktop"):
+                assert name not in alive, f"{name} outlived the desktop: {rows}"
+            free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+            assert free_after >= free_before - 128, (
+                f"pages leaked by the desktop: before={free_before}, after={free_after}"
+            )
+            print(f"[pass] Menu -> Exit on Apple's virtual hardware: desktop and gterm gone "
+                  f"(free pages before={free_before}, after={free_after})")
+
+            sess.send("poweroff")
+            rc = sess.wait_exit(timeout=10.0)
+            assert rc == 0, f"Expected malix-vm exit code 0, got {rc}"
+            full = "".join(sess.transcript)
+            assert "[KERNEL PANIC]" not in full, f"Kernel panic detected:\n{full}"
+            print("[pass] PSCI poweroff after the desktop (exit code 0)")
+        finally:
+            sess.close()
+
+
 def run_4cpu_smp_check(launcher: str, kernel_img: str) -> None:
     sess = VmSession(launcher, kernel_img, cpus=4, mem_mib=128)
     try:
@@ -394,6 +464,7 @@ def main() -> int:
     verify_inject_dry_run(launcher)
     run_2cpu_suite(launcher, kernel_img)
     run_usb_input(launcher, kernel_img)
+    run_desktop_right_click(launcher, kernel_img)
     run_4cpu_smp_check(launcher, kernel_img)
 
     print("\nAll Malix Apple Silicon Virtualization.framework tests passed!")

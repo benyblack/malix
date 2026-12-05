@@ -27,6 +27,7 @@ extern const uint8_t font8x16[95][16];
 #define MENU_W      100
 #define MENU_ITEMS  4
 #define MENU_ITEM_H 18
+#define MENU_H      (MENU_ITEMS * MENU_ITEM_H + 8)
 
 /* Theme in 0xRRGGBB; the startup line reports the four main colours */
 #define C_PANEL     0x232733u
@@ -104,6 +105,7 @@ static int pend_btn_n;
 static int wheel_steps;              /* pending wheel detents, + up / - down */
 
 static int menu_open;
+static int menu_x, menu_y;           /* the menu's top-left corner */
 static int kb_shift, kb_ctrl, kb_alt, kb_caps;
 static int rep_code = -1;            /* held key that auto-repeats */
 static uint64_t rep_deadline;
@@ -388,18 +390,51 @@ static void paint_panel(const struct rect *clip) {
     text_px(canvas, (int)sw, (int)sh, (int)sw - 72, 3, ub, 8, C_PANELTEXT, clip);
 }
 
+static void menu_rect(struct rect *r) {
+    r->x = menu_x;
+    r->y = menu_y;
+    r->w = MENU_W;
+    r->h = MENU_H;
+}
+
+/* Mark the menu's place for repainting: also what clears it once closed,
+ * since its corner stays where the menu was */
+static void menu_dirty(void) {
+    struct rect r;
+    menu_rect(&r);
+    dirty_add(r.x, r.y, r.w, r.h);
+}
+
+/* Bring the menu up with its corner at (x, y), kept on the screen.  From
+ * the Menu button that is right below the panel; the right mouse button
+ * puts it where the pointer is, wherever the menu was before. */
+static void menu_open_at(int x, int y) {
+    if (menu_open) {
+        menu_dirty(); /* clear it where it was */
+    }
+    menu_x = imin(imax(x, 0), (int)sw - MENU_W);
+    menu_y = imin(imax(y, 0), (int)sh - MENU_H);
+    menu_open = 1;
+    menu_dirty();
+    dprintf(STDERR_FILENO, "[desktop] menu open at (%d,%d)\n", menu_x, menu_y);
+}
+
+static int menu_hit(int x, int y) {
+    struct rect r;
+    menu_rect(&r);
+    return menu_open && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
 static void menu_entry_rect(int i, struct rect *r) {
-    r->x = 4;
-    r->y = PANEL_H + 4 + i * MENU_ITEM_H;
+    r->x = menu_x + 4;
+    r->y = menu_y + 4 + i * MENU_ITEM_H;
     r->w = MENU_W - 8;
     r->h = 16;
 }
 
 static void paint_menu(const struct rect *clip) {
-    fill_px(canvas, (int)sw, (int)sh, 0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8,
-            C_POPUP, clip);
-    outline_px(canvas, (int)sw, (int)sh, 0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8,
-               C_BORDER, clip);
+    fill_px(canvas, (int)sw, (int)sh, menu_x, menu_y, MENU_W, MENU_H, C_POPUP, clip);
+    outline_px(canvas, (int)sw, (int)sh, menu_x, menu_y, MENU_W, MENU_H, C_BORDER, clip);
     for (int i = 0; i < MENU_ITEMS; i++) {
         struct rect r;
         menu_entry_rect(i, &r);
@@ -421,8 +456,12 @@ static void repaint_region(const struct rect *clip) {
     if (clip->y < PANEL_H) {
         paint_panel(clip);
     }
-    if (menu_open && rects_touch(clip, 0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8)) {
-        paint_menu(clip);
+    if (menu_open) {
+        struct rect mr;
+        menu_rect(&mr);
+        if (rects_touch(clip, mr.x, mr.y, mr.w, mr.h)) {
+            paint_menu(clip);
+        }
     }
 }
 
@@ -1076,7 +1115,7 @@ static void handle_key(uint16_t code, int val) {
     if (menu_open) {
         if (code == KEY_ESC && val == 1) {
             menu_open = 0;
-            dirty_add(0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8);
+            menu_dirty();
             dprintf(STDERR_FILENO, "[desktop] menu close\n");
         }
         return;
@@ -1193,7 +1232,7 @@ static void launch_program(const char *name);
 
 static void menu_choose(int idx) {
     menu_open = 0;
-    dirty_add(0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8);
+    menu_dirty();
     if (idx == MENU_ITEMS - 1) {
         dprintf(STDERR_FILENO, "[desktop] menu close 'Exit'\n");
         running = 0;
@@ -1215,16 +1254,14 @@ static void menu_click(int x, int y) {
         }
     }
     menu_open = 0;
-    dirty_add(0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8);
+    menu_dirty();
     dprintf(STDERR_FILENO, "[desktop] menu close\n");
 }
 
 /* Click on the panel: the Menu button or a task button */
 static void panel_click(int x, int y) {
     if (x < MENU_BTN_W) {
-        menu_open = 1;
-        dirty_add(0, PANEL_H, MENU_W, MENU_ITEMS * MENU_ITEM_H + 8);
-        dprintf(STDERR_FILENO, "[desktop] menu open\n");
+        menu_open_at(0, PANEL_H);
         return;
     }
     int order[MAX_WIN];
@@ -1253,12 +1290,25 @@ static void handle_button(uint16_t code, int val) {
 
     if (val) {
         /* press */
+        if (drag >= 0) {
+            return; /* one desktop interaction at a time */
+        }
+        if (grab >= 0) {
+            /* a client holds the pointer until every button is up again: one
+             * more pressed meanwhile is the client's as well */
+            send_mouse(grab);
+            win_event(grab, GUI_EV_BUTTON, btn, 1);
+            return;
+        }
+        if (btn == 3 && (menu_hit(px, py) || (py >= PANEL_H && win_at(px, py) < 0))) {
+            /* The right button on the wallpaper - or on the menu it brought
+             * up - puts the menu at the pointer */
+            menu_open_at(px, py);
+            return;
+        }
         if (menu_open) {
             menu_click(px, py);
             return;
-        }
-        if (drag >= 0) {
-            return; /* one desktop interaction at a time */
         }
         if (py < PANEL_H) {
             panel_click(px, py);
@@ -1270,6 +1320,15 @@ static void handle_button(uint16_t code, int val) {
         }
         raise_win(wi);
         focus_set(wi);
+        if (btn == 3) {
+            /* On a window the right button is the app's, now that the window
+             * has the focus; the desktop itself moves and closes windows
+             * with the left button only */
+            grab = wi;
+            send_mouse(wi);
+            win_event(wi, GUI_EV_BUTTON, btn, 1);
+            return;
+        }
         struct rect cb;
         win_close_box(wi, &cb);
         if (px >= cb.x && px < cb.x + cb.w && py >= cb.y && py < cb.y + cb.h) {

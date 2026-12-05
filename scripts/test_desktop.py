@@ -6,8 +6,9 @@ through QMP input-send-event (HMP mouse_move does not reach an
 absolute tablet headless), pixels via HMP screendump.  Asserts on the
 desktop's serial log lines and on screenshot pixels: startup colours,
 title bars, focus, typing into the terminal, window drag, the close
-box, the menu launching Files, the cursor and a clean Ctrl-Alt-Bksp
-shutdown without leaked pages.  Must pass twice in a row under load.
+box, the menu launching Files, the right button opening the menu at the
+pointer, the cursor and a clean Ctrl-Alt-Bksp shutdown without leaked
+pages.  Must pass twice in a row under load.
 
 NOTE for the QEMU line: do NOT put `desktop` on the kernel cmdline
 (-append): init would start a second desktop that fights this test's
@@ -162,13 +163,17 @@ def main() -> int:
                 break
         raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf[-3000:]}")
 
-    def expect(pattern: str, timeout: float = 45.0, lookback: int = 1024):
+    def expect(pattern: str, timeout: float = 45.0, lookback: int = 1024,
+               since: "int | None" = None):
         """Regex over the recent output (a backtrack of several lines: one
         read chunk often carries every line a previous expect stepped over,
-        so a match must not be lost just because it arrived early)."""
+        so a match must not be lost just because it arrived early).  With
+        `since` there is no backtrack: only text after that buffer offset
+        counts, so a line identical to an earlier one is not taken for it."""
         nonlocal buf
         deadline = time.monotonic() + timeout
-        start = max(0, len(buf) - lookback)  # several lines can land in one read chunk
+        # several lines can land in one read chunk
+        start = max(0, len(buf) - lookback) if since is None else since
         rx = re.compile(pattern)
         while time.monotonic() < deadline:
             m = rx.search(buf, start)
@@ -470,7 +475,7 @@ def main() -> int:
 
         # --- 6. menu -> Files (gfile): launch and window ---
         click(20, 10)  # the Menu button
-        expect(r"\[desktop\] menu open", timeout=45.0)
+        expect(r"\[desktop\] menu open at \(0,22\)(?=[\r\n])", timeout=45.0)
         time.sleep(1.0)
         pixel = dump()
         popup_c = hexrgb(0x2C3140)
@@ -483,6 +488,119 @@ def main() -> int:
         expect(r"\[desktop\] window 3 'Files[^']*' at \((-?\d+),(-?\d+)\) "
                     r"(\d+)x(\d+)(?=[\r\n])", timeout=90.0)
         print("[pass] menu launched Files")
+
+        # --- 6b. the right mouse button.  A trackpad's two-finger click
+        # arrives as this button, so it has to do something one can see: on
+        # the wallpaper it opens the menu at the pointer.  On a window the
+        # button is the app's - it neither drags nor closes ---
+        def rbutton(down: bool):
+            qmp_cmd(QMP_SOCK, ("input-send-event",
+                               {"events": [{"type": "btn",
+                                            "data": {"down": down, "button": "right"}}]}))
+
+        def rclick(x: int, y: int):
+            mouse_move(x, y)
+            rbutton(True)
+            rbutton(False)
+
+        def menu_shown(p, mx: int, my: int) -> bool:
+            """Three rows of a menu whose corner is at (mx, my).  x = mx+90 is
+            past every entry's text and clear of the cursor at the corner"""
+            return all(p(mx + 90, my + dy) == popup_c for dy in (12, 40, 68))
+
+        def rclick_menu(x: int, y: int, at: tuple):
+            """A right click on (x, y) must put the menu's corner at `at`"""
+            pos = len(buf)
+            rclick(x, y)
+            m = expect(r"\[desktop\] button 3 down", since=pos)
+            m = expect(r"\[desktop\] menu open at \((\d+),(\d+)\)(?=[\r\n])",
+                       since=m.end())
+            assert (int(m.group(1)), int(m.group(2))) == at, \
+                f"right click at ({x},{y}): the menu opened at " \
+                f"({m.group(1)},{m.group(2)}), expected {at}"
+            expect(r"\[desktop\] button 3 up", since=m.end())
+
+        # Files (72,82) 562x422 is the only window left: everything from
+        # x=634 on, and below y=504, is wallpaper
+        first = dpx(800, 600)
+        rclick_menu(800, 600, first)
+        pixel = wait_frame(lambda p: menu_shown(p, *first))
+        assert menu_shown(pixel, *first), \
+            f"right click at (800,600): no menu with its corner at {first}"
+        assert pixel(85, 30) == wall_c, \
+            f"the Menu button's place is {pixel(85, 30)} with the menu elsewhere"
+        print("[pass] right click on the wallpaper opens the menu at the pointer")
+
+        # a right click elsewhere moves the menu there; its old place is
+        # wallpaper again
+        second = dpx(700, 520)
+        rclick_menu(700, 520, second)
+        old = (first[0] + 90, first[1] + 12)
+
+        def moved(p):
+            return menu_shown(p, *second) and p(*old) == wall_c
+
+        pixel = wait_frame(moved)
+        assert menu_shown(pixel, *second), \
+            f"right click at (700,520): no menu with its corner at {second}"
+        assert pixel(*old) == wall_c, \
+            f"the menu's old place still shows {pixel(*old)}, not wallpaper {wall_c}"
+        print("[pass] a right click elsewhere moves the menu")
+
+        # near the screen's corner the menu stays on it: 100x80, so its
+        # corner stops at (924,688)
+        corner = (1024 - 100, 768 - 80)
+        rclick_menu(1010, 760, corner)
+        old = (second[0] + 90, second[1] + 12)
+
+        def at_corner(p):
+            return menu_shown(p, *corner) and p(*old) == wall_c
+
+        pixel = wait_frame(at_corner)
+        assert menu_shown(pixel, *corner), \
+            f"right click at (1010,760): no menu with its corner at {corner}"
+        assert pixel(*old) == wall_c, \
+            f"the menu's old place still shows {pixel(*old)}, not wallpaper {wall_c}"
+
+        # a left click outside closes it, and its place is wallpaper again
+        pos = len(buf)
+        click(500, 600)
+        m = expect(r"\[desktop\] button 1 down", since=pos)
+        expect(r"\[desktop\] menu close(?=[\r\n])", since=m.end())
+        gone = (corner[0] + 90, corner[1] + 12)
+        pixel = wait_frame(lambda p: p(*gone) == wall_c)
+        assert pixel(*gone) == wall_c, \
+            f"the closed menu's place still shows {pixel(*gone)}, not wallpaper {wall_c}"
+        print("[pass] the menu keeps on the screen and closes on a left click")
+
+        # on a window the right button is the app's: pressed on the title
+        # bar and dragged, it does not move the window...
+        pos = len(buf)
+        mouse_move(200, 92)  # Files' title bar
+        rbutton(True)
+        mouse_move(230, 122)
+        rbutton(False)
+        m = expect(r"\[desktop\] button 3 down", since=pos)
+        up = expect(r"\[desktop\] button 3 up", since=m.end())
+        between = buf[m.end():up.start()]
+        for word in ("menu", "moved to"):
+            assert word not in between, \
+                f"the right button dragged over Files' title bar: {word!r} in {between!r}"
+        time.sleep(0.5)
+        pixel = dump()
+        assert pixel(400, 92) in (focus_c, unfocus_c), \
+            f"Files' title bar is gone from (400,92): {pixel(400, 92)}"
+        # ...and pressed on the close box, it does not close it
+        pos = len(buf)
+        rclick(72 + 562 - 11, 82 + 11)  # the centre of Files' close box
+        m = expect(r"\[desktop\] button 3 down", since=pos)
+        expect(r"\[desktop\] button 3 up", since=m.end())
+        drain(0.5)  # a client asked to leave takes a moment to report it
+        after = buf[pos:]
+        for word in ("menu", "closed"):
+            assert word not in after, \
+                f"the right button on Files' close box: {word!r} in {after!r}"
+        print("[pass] on a window the right button is the app's: no drag, no close")
 
         # --- 7. the cursor: white tip at a known empty spot ---
         mouse_move(900, 700)
@@ -566,7 +684,7 @@ def main() -> int:
             assert (int(m.group(2)), int(m.group(3))) == exp, \
                 f"Files moved to ({m.group(2)},{m.group(3)}), expected {exp}"
             click(20, 10)  # the Menu button
-            expect(r"\[desktop\] menu open(?=[\r\n])", timeout=90.0)
+            expect(r"\[desktop\] menu open at \(0,22\)(?=[\r\n])", timeout=90.0)
             click(40, 34)  # the first entry: Terminal
             expect(r"\[desktop\] window 5 'Terminal' at "
                    r"\((-?\d+),(-?\d+)\) (\d+)x(\d+)(?=[\r\n])",
@@ -599,7 +717,7 @@ def main() -> int:
         # too (the first Monitor left through its close box with its own
         # exit line, as every client does now)
         click(20, 10)
-        expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
+        expect(r"\[desktop\] menu open at \(0,22\)(?=[\r\n])", timeout=45.0)
         click(40, 70)  # the third entry: Monitor
         expect(r"\[desktop\] window \d+ 'Monitor' at "
                r"\((-?\d+),(-?\d+)\) (\d+)x(\d+)(?=[\r\n])", timeout=90.0)
@@ -614,7 +732,7 @@ def main() -> int:
             return p(5, 10) == wall_c and p(900, 700) == wall_c and lit > 300
 
         click(20, 10)  # the Menu button again
-        expect(r"\[desktop\] menu open(?=[\r\n])", timeout=45.0)
+        expect(r"\[desktop\] menu open at \(0,22\)(?=[\r\n])", timeout=45.0)
         click(40, 88)  # the fourth entry: Exit
         expect(r"\[desktop\] menu close 'Exit'(?=[\r\n])", timeout=45.0)
         expect(r"\[desktop\] exited(?=[\r\n])", timeout=45.0)

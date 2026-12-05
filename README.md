@@ -91,7 +91,7 @@ There is no display inside Docker, so `make test-desktop` runs the headless form
 **What you get**
 
 - A 1024x768 desktop: wallpaper, a top panel with a Menu button (Terminal, Files, Monitor, Exit), one task button per window and an uptime clock, windows with a title bar and a close button, and a mouse cursor.
-- Mouse: click to focus and raise, drag a title bar to move a window, click the close box to close it, click outside the menu to dismiss it, the wheel goes to the window under the pointer. Keyboard: US layout with Shift, Caps and Ctrl, Ctrl+letter as a control character, software auto-repeat; Menu → Exit or Ctrl-Alt-Backspace leaves the desktop, and a notice on the screen says so (the serial console still works, and `desktop gterm` starts it again).
+- Mouse: click to focus and raise, drag a title bar to move a window, click the close box to close it, click outside the menu to dismiss it; a right click on the empty desktop (a two-finger click on a trackpad) opens the menu where the pointer is; the wheel goes to the window under the pointer. Keyboard: US layout with Shift, Caps and Ctrl, Ctrl+letter as a control character, software auto-repeat; Menu → Exit or Ctrl-Alt-Backspace leaves the desktop, and a notice on the screen says so (the serial console still works, and `desktop gterm` starts it again).
 - **Terminal** (`gterm`): an 80x25 terminal running `/bin/sh` on a pseudo-terminal, with a scrollback (Shift-PgUp/PgDn), colours, scroll regions and the alternate screen, enough for `vi`, `sh` and Debian's programs. The shell's line editor takes the arrow keys (Left and Right in the line, Up and Down through the command history), Home/End, Delete, Ctrl-A and Ctrl-E; the same keys work on the serial console.
 - **Files** (`gfile`): a directory listing to navigate with the keyboard or the mouse, and a text preview pane.
 - **Monitor** (`gmon`): memory use and the process list, refreshed every second.
@@ -105,7 +105,7 @@ There is no display inside Docker, so `make test-desktop` runs the headless form
 - The same driver drives the xHCI that Apple's `Virtualization.framework` attaches its keyboard and pointer to. Its model is stricter than QEMU's and stops the whole VM on a violation, so the driver writes `CONFIG` before `DCBAAP`, never chains the stages of a control transfer, and sends the virtual devices no HID class request and no `SET_INTERFACE`: a keyboard is configured with `SET_CONFIGURATION` alone and read in report protocol, as Linux does it.
 - The desktop's `poll` is what a second CPU exercises: the poll engine keeps one generation counter for every pollable object, and a wake that raced another process's scan used to send that process into a busy loop that froze the system. `poll_block` now refreshes the saved generation on its "rescan" return.
 
-`make test-desktop` drives it under QEMU in both input configurations (virtio keyboard and tablet, then `qemu-xhci` with USB keyboard and tablet) and checks pixels, the event log and page leaks; `make test-apps` does the same for the two apps; `make test-usb` covers the USB driver on its own, `make test-desktop-smp` the desktop on two CPUs under a stream of USB input, and `make test-vm` (native) that injected keys and clicks reach `/dev/input` through Apple's USB devices.
+`make test-desktop` drives it under QEMU in both input configurations (virtio keyboard and tablet, then `qemu-xhci` with USB keyboard and tablet) and checks pixels, the event log and page leaks; `make test-apps` does the same for the two apps; `make test-usb` covers the USB driver on its own, `make test-desktop-smp` the desktop on two CPUs under a stream of USB input, and `make test-vm` (native) that injected keys and clicks reach `/dev/input` through Apple's USB devices, that a right click into the macOS window opens the desktop's menu at the pointer, and that Menu → Exit gives every page back.
 
 **Honest limits**: no window resize or minimise; a client cannot blit pixels, only fill rectangles and draw text in the one font; the panel shows uptime, not the time of day (the kernel has no RTC driver); US keyboard layout only. The USB driver handles HID keyboards and pointers and nothing else (no storage, no hubs), and it polls instead of taking interrupts.
 
@@ -182,7 +182,7 @@ make test-net       # Tier 2 virtio-net: ICMP ping, outbound wget, inbound httpd
 make test-gpu       # Tier 2 virtio-gpu (pinned 640x480): raycaster, rectangle blits, keyboard + tablet
 make test-usb       # Tier 2 xHCI + USB HID keyboard and tablet on /dev/input
 make test-poll-sock # Tier 2 poll(), named unix sockets, fcntl, tty ioctls, /proc/cmdline
-make test-desktop   # Desktop: windows, focus, drag, typing and arrow keys, close box, menu, cursor (virtio and USB input)
+make test-desktop   # Desktop: windows, focus, drag, typing and arrow keys, close box, menu (its button, a right click), cursor (virtio and USB input)
 make test-desktop-smp # Desktop on 2 CPUs under a stream of USB input: poll wakes across CPUs, shell stays responsive
 make test-busybox   # Tier 3 unmodified Debian busybox-static
 make test-dyn       # Tier 3 unmodified Debian bash and dash, dynamically linked
@@ -195,7 +195,7 @@ make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)
 make test-apps      # Desktop apps: Files and Monitor under real input, exit paths, page leaks
 make test-sdcard    # Tier 4 Raspberry Pi 4B SD card boot: SDHCI/SD card driver, MBR, FAT /boot, ext2 /disk
-make test-vm        # Tier 4 native Apple Silicon VM (2 & 4 vCPUs)
+make test-vm        # Tier 4 native Apple Silicon VM (2 & 4 vCPUs, USB input, a right click in the desktop)
 make test-vm-full   # Tier 4 native Apple Silicon VM with disk, network and GPU, persistence across reboot
 
 make test-all       # Every suite above that runs in Docker; on an Apple Silicon Mac also test-vm and test-vm-full
