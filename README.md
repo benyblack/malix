@@ -31,7 +31,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - **Standard ARM64 Linux `Image` + FDT/DTB**: 64-byte `ARM\x64` boot header (`build/malix.img`), EL2-to-EL1 drop, position-independent self-relocation with DTB overlap protection, and live Flattened Device Tree parsing (`kernel/fdt.c`, `kernel/board.c`).
 - **Pluggable GICv2 & GICv3**: runtime-selected GICv2 (QEMU `virt`, Raspberry Pi 4B GIC-400) and GICv3 system-register + per-CPU redistributor backend (Apple Silicon `Virtualization.framework` and QEMU `virt,gic-version=3`).
 - **Raspberry Pi 4B (`BOARD=raspi4b`)**: boots in `qemu-system-aarch64 -M raspi4b` with 4 Cortex-A72 cores brought online via spin-table, PL011 UART0 (`0xFE201000`, IRQ 153), GIC-400 (`0xFF841000`/`0xFF842000`), live BCM2711 DTB support, and an SD card stack (next section).
-- **Native Apple Silicon macOS VM (`BOARD=applevz` + `tools/malix-vm`)**: Swift `Virtualization.framework` launcher (`build/malix-vm`) booting Malix natively on Apple Silicon hardware virtualization: split 2 MiB L2 early page tables, GICv3, PCIe ECAM with VirtIO-PCI Modern devices (console, block, network, entropy, GPU), multi-core SMP via PSCI `hvc`, and clean PSCI poweroff. `make vm-gui` opens a native macOS window and boots into the desktop.
+- **Native Apple Silicon macOS VM (`BOARD=applevz` + `tools/malix-vm`)**: Swift `Virtualization.framework` launcher (`build/malix-vm`) booting Malix natively on Apple Silicon hardware virtualization: split 2 MiB L2 early page tables, GICv3, PCIe ECAM with VirtIO-PCI Modern devices (console, block, network, entropy, GPU), multi-core SMP via PSCI `hvc`, clean PSCI poweroff, and the framework's USB keyboard and pointer through the xHCI driver. `make vm-gui` opens a native macOS window, boots into the desktop and takes the Mac's keyboard and mouse.
 
 ### Honest limits
 - The Linux ABI layer implements the syscalls the Debian binaries above call, not the whole Linux surface; a program that steps outside it fails at that call.
@@ -39,7 +39,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - `ext2` is the only writable filesystem; the FAT boot partition on the Raspberry Pi is read-only.
 - The self-hosting loop closes for the compiler, not for the C library: `ulibc` is still built by gcc on the host (details in the Self-hosting section).
 - On the Raspberry Pi 4B only the QEMU path is tested; nothing has been verified against physical hardware.
-- The desktop is small by design (no window resize or minimise, text and solid rectangles only, no wall clock), and its keyboard and mouse do not work in the native macOS window yet: see the desktop section.
+- The desktop is small by design (no window resize or minimise, text and solid rectangles only, no wall clock): see the desktop section.
 
 ## Raspberry Pi 4B SD card boot (`make sdcard`, `make test-sdcard`)
 
@@ -101,11 +101,13 @@ There is no display inside Docker, so `make test-desktop` runs the headless form
 
 - `/bin/desktop` keeps a screen-sized canvas and one backing store per window. Clients only send drawing requests (`FILL`, `TEXT`); the server composites dirty rectangles and uploads them with two framebuffer ioctls, `FBIO_BLIT` and `FBIO_FLUSH_RECT` (`<malix/fb.h>`). Text is an 8x16 bitmap font (Unscii 16, public domain).
 - The protocol (`user/lib/gui.h`, `user/lib/gui.c`): 32-byte requests and 16-byte events over an AF_UNIX stream socket bound to the name `/tmp/.malix-gui`; events are key presses, characters, pointer moves, buttons, wheel, focus and close. The server never waits on a client: its sockets are non-blocking (`fcntl`), undelivered events wait in a per-client queue, and a client that stops reading them is dropped.
-- The kernel pieces it needed are the readiness and socket bullet in Tier 1, every virtio-input device feeding one `/dev/input`, rectangle blits at the host's resolution, `/proc/cmdline`, and the USB driver (`kernel/drivers/xhci.c`, `kernel/drivers/usbhid.c`): xHCI without interrupts, its event ring serviced from the timer tick and from `/dev/input` reads and `poll` scans; boot-protocol keyboards and a HID report-descriptor parser for absolute and relative pointers.
+- The kernel pieces it needed are the readiness and socket bullet in Tier 1, every virtio-input device feeding one `/dev/input`, rectangle blits at the host's resolution, `/proc/cmdline`, and the USB driver (`kernel/drivers/xhci.c`, `kernel/drivers/usbhid.c`): xHCI without interrupts, its event ring serviced from the timer tick and from `/dev/input` reads and `poll` scans; keyboards and pointers alike are driven from their HID report descriptors, the boot layouts being the fallback when one cannot be parsed.
+- The same driver drives the xHCI that Apple's `Virtualization.framework` attaches its keyboard and pointer to. Its model is stricter than QEMU's and stops the whole VM on a violation, so the driver writes `CONFIG` before `DCBAAP`, never chains the stages of a control transfer, and sends the virtual devices no HID class request and no `SET_INTERFACE`: a keyboard is configured with `SET_CONFIGURATION` alone and read in report protocol, as Linux does it.
+- The desktop's `poll` is what a second CPU exercises: the poll engine keeps one generation counter for every pollable object, and a wake that raced another process's scan used to send that process into a busy loop that froze the system. `poll_block` now refreshes the saved generation on its "rescan" return.
 
-`make test-desktop` drives it under QEMU in both input configurations (virtio keyboard and tablet, then `qemu-xhci` with USB keyboard and tablet) and checks pixels, the event log and page leaks; `make test-apps` does the same for the two apps; `make test-usb` covers the USB driver on its own.
+`make test-desktop` drives it under QEMU in both input configurations (virtio keyboard and tablet, then `qemu-xhci` with USB keyboard and tablet) and checks pixels, the event log and page leaks; `make test-apps` does the same for the two apps; `make test-usb` covers the USB driver on its own, `make test-desktop-smp` the desktop on two CPUs under a stream of USB input, and `make test-vm` (native) that injected keys and clicks reach `/dev/input` through Apple's USB devices.
 
-**Honest limits**: no window resize or minimise; a client cannot blit pixels, only fill rectangles and draw text in the one font; the panel shows uptime, not the time of day (the kernel has no RTC driver); US keyboard layout only. In the native macOS window the desktop starts and draws, but **the keyboard and mouse do not work there yet**: Apple's `Virtualization.framework` attaches them as USB devices behind its own xHCI controller, and on the current macOS that controller stops the virtual machine as soon as the driver addresses a device, so the driver detects it and leaves it alone. The serial console is the interactive path there; a `usbforce` token on the kernel command line makes the driver try anyway.
+**Honest limits**: no window resize or minimise; a client cannot blit pixels, only fill rectangles and draw text in the one font; the panel shows uptime, not the time of day (the kernel has no RTC driver); US keyboard layout only. The USB driver handles HID keyboards and pointers and nothing else (no storage, no hubs), and it polls instead of taking interrupts.
 
 ## Supported Boards
 
@@ -181,6 +183,7 @@ make test-gpu       # Tier 2 virtio-gpu (pinned 640x480): raycaster, rectangle b
 make test-usb       # Tier 2 xHCI + USB HID keyboard and tablet on /dev/input
 make test-poll-sock # Tier 2 poll(), named unix sockets, fcntl, tty ioctls, /proc/cmdline
 make test-desktop   # Desktop: windows, focus, drag, typing, close box, menu, cursor (virtio and USB input)
+make test-desktop-smp # Desktop on 2 CPUs under a stream of USB input: poll wakes across CPUs, shell stays responsive
 make test-busybox   # Tier 3 unmodified Debian busybox-static
 make test-dyn       # Tier 3 unmodified Debian bash and dash, dynamically linked
 make test-python    # Tier 3 unmodified Debian python3: threads, sockets, subprocess, ptys (1 and 4 vCPUs)
