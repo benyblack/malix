@@ -123,17 +123,17 @@ Malix ships a C compiler, and the compiler is written in the C it compiles. Insi
 
 ### The compiler (`user/bin/mcc.c`)
 
-A single freestanding file of about 8,300 lines, written on top of `ulibc` and runnable two ways: as `/bin/mcc` inside Malix and as a native Linux binary (`make mcc-host`). Pipeline: preprocessor, lexer, typed AST, AArch64 code generation, a standard ELF64 relocatable object, then an integrated linker that turns the object plus the runtime in `/lib/mcc` (`crt0.o`, `syscall.o`, `ulibc.o`, built by gcc on the host) into a static Malix executable (entry `_start`, image base `0x400000`).
+A single freestanding file of about 8,800 lines, written on top of `ulibc` and runnable two ways: as `/bin/mcc` inside Malix and as a native Linux binary (`make mcc-host`). Pipeline: preprocessor, lexer, typed AST, AArch64 code generation, a standard ELF64 relocatable object, then an integrated linker that turns the object plus the runtime in `/lib/mcc` (`crt0.o`, `syscall.o`, `ulibc.o`, built by gcc on the host) into a static Malix executable (entry `_start`, image base `0x400000`).
 
 - **Preprocessor**: `#include`, object-like and function-like macros with `#`, `##`, nested calls and self-reference, variadic macros (`__VA_ARGS__`, GNU `, ## __VA_ARGS__`), `#if`/`#ifdef`/`#elif` with typed constant expressions and `defined`, `#error`, `#pragma once`, `__FILE__`/`__LINE__`.
-- **Declarations**: `char`, `short`, `int`, `long`, `unsigned`, `_Bool`, pointers, arrays of any dimension, structs, unions, enums, typedefs, function pointers in every position, `const`/`volatile`/`restrict`, `static`/`extern` at file and block scope, initializers with brace elision and designators, flexible array members.
+- **Declarations**: `char`, `short`, `int`, `long`, `unsigned`, `_Bool`, pointers, arrays of any dimension, structs, unions, enums, typedefs, function pointers in every position, `const`/`volatile`/`restrict`, `static`/`extern` at file and block scope, initializers with brace elision and designators, flexible array members, `_Static_assert`, compound literals, `__attribute__((packed))`, `__attribute__((aligned))`, `__attribute__((noreturn))`, and `offsetof` in constant expressions.
 - **Statements and expressions**: C89 control flow plus declarations in `for`; the usual operators with C's integer promotions and usual arithmetic conversions, 64-bit arithmetic, comparisons that respect signedness.
-- **Calls**: the AAPCS64 integer convention — eight arguments in registers, the rest on the stack, variadic calls (`printf`).
-- **Not supported**: floating point, bit-fields, variable-length arrays, variadic function *definitions*, anonymous struct/union members, compound literals, K&R definitions. Code generation is a plain stack machine with no optimization beyond constant folding.
+- **Calls**: the AAPCS64 integer convention — eight arguments in registers, the rest on the stack, variadic calls and variadic definitions (`va_list` from `stdarg.h`).
+- **Not supported**: floating point, bit-fields, variable-length arrays, anonymous struct/union members, K&R definitions. Code generation is a plain stack machine with no optimization beyond constant folding.
 
 ### What is in the image
 
-The initrd carries a small sysroot so that the target can rebuild itself: `/include` (`stdint.h`, `stddef.h`, `stdbool.h`, `ulibc.h`, `malix/*.h`), the runtime objects in `/lib/mcc`, and the source of every userland program in `/src`.
+The initrd carries a small sysroot so that the target can rebuild itself: `/include` (`stdint.h`, `stddef.h`, `stdbool.h`, `stdarg.h`, `ulibc.h`, `malix/*.h`), the runtime objects in `/lib/mcc`, and the source of every userland program in `/src`.
 
 ```sh
 mcc /src/cat.c -o /tmp/cat.mcc      # compile on Malix
@@ -143,7 +143,7 @@ mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
 
 ### What the tests prove
 
-- **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 101 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
+- **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 108 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
 - **`make test-bootstrap`** (`scripts/test_bootstrap.py`) boots Malix and checks the story on the target:
   1. `/bin/mcc` compiles a program to an object and an executable.
   2. `/bin/mcc` compiles `/src/mcc.c` into `mcc2`; `mcc2` compiles it into `mcc3`; `cmp` on Malix finds the two identical.
@@ -154,7 +154,7 @@ mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
 
 Under QEMU TCG on an Apple Silicon host the two self-compiles take about 1.5 and 3 minutes.
 
-**Honest limits**: the loop closes for the compiler, not for the C library. `ulibc`, `crt0` and the syscall stubs are built by gcc on the host and linked as objects, because `ulibc` defines variadic functions (`printf`), which `mcc` does not support; everything above them, the shell and all utilities included, is rebuilt by `mcc`. Structs are passed by value through a reference to a copy and returned through a buffer of the caller: mcc's own convention, not the AAPCS64 register one (nothing in the gcc-built runtime takes or returns a struct). `test-bootstrap` compares stdout and exit status only; the Malix shell cannot redirect stderr.
+**Honest limits**: the loop closes for the compiler, not for the C library. `ulibc`, `crt0` and the syscall stubs are built by gcc on the host and linked as objects; everything above them, the shell and all utilities included, is rebuilt by `mcc`. `ulibc.c` itself is now within `mcc`'s reach, but `crt0` and the syscall stubs are assembly files, which `mcc` does not read yet. Structs are passed by value through a reference to a copy and returned through a buffer of the caller: mcc's own convention, not the AAPCS64 register one (nothing in the gcc-built runtime takes or returns a struct). `test-bootstrap` compares stdout and exit status only; the Malix shell cannot redirect stderr.
 
 ## Quick Start
 
@@ -189,7 +189,7 @@ make test-dyn       # Tier 3 unmodified Debian bash and dash, dynamically linked
 make test-python    # Tier 3 unmodified Debian python3: threads, sockets, subprocess, ptys (1 and 4 vCPUs)
 make test-mcc       # Tier 3 /bin/mcc compiling programs inside Malix
 make test-bootstrap # Tier 3 self-hosting on Malix: mcc -> mcc2 -> mcc3 byte-identical, the userland rebuilt
-make test-mcc-native # Tier 3 the 101 programs of tests/mcc compiled by mcc and by gcc behave the same (native)
+make test-mcc-native # Tier 3 the 108 programs of tests/mcc compiled by mcc and by gcc behave the same (native)
 make test-fdt       # Tier 4 FDT/DTB parser (virt, raspi4b, applevz)
 make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)

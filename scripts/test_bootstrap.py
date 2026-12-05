@@ -44,7 +44,8 @@ CMD_TIMEOUT = 300
 
 # (program, args, comparison, setup, observe): the setup command runs before
 # the program in both variants; the observe command's output is appended to
-# the capture.  "digits" compares with every number blanked.
+# the capture.  "digits" compares with every number blanked; "ps" blanks the
+# process state as well.
 RUNS = [
     ("echo", ["hello", "mcc", "world"], "exact", None, None),
     ("uname", [], "exact", None, None),
@@ -61,7 +62,7 @@ RUNS = [
     ("mkdir", ["/tmp/dir"], "exact", "/bin/rm /tmp/dir", "/bin/ls /tmp/dir"),
     ("rm", ["/tmp/dir"], "exact", "/bin/mkdir /tmp/dir", "/bin/ls /tmp"),
     ("free", [], "digits", None, None),
-    ("ps", [], "digits", None, None),
+    ("ps", [], "ps", None, None),
     ("t1test", [], "exact", None, None),
     # the shell is interactive only: it reads a few commands from a file
     ("sh", ["<", "/tmp/s.txt"], "exact",
@@ -205,9 +206,13 @@ def readelf_check(path, what):
 
 
 def normalize(text, mode):
-    if mode == "digits":
+    if mode == "digits" or mode == "ps":
         text = text.replace(".mcc", "")
-        return re.sub(r"\d+", "#", text)
+        text = re.sub(r"\d+", "#", text)
+    if mode == "ps":
+        # the waiting shell is caught RUNNABLE or SLEEPING depending on when
+        # the scheduler ran it, which is not a property of either ps
+        text = re.sub(r"RUNNABLE|RUNNING|SLEEPING|STOPPED|ZOMBIE", "STATE", text)
     return text
 
 

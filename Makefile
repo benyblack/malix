@@ -458,6 +458,7 @@ LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 MCC_SYSROOT := $(BUILD_DIR)/rootfs/include/stdint.h \
                $(BUILD_DIR)/rootfs/include/stddef.h \
                $(BUILD_DIR)/rootfs/include/stdbool.h \
+               $(BUILD_DIR)/rootfs/include/stdarg.h \
                $(BUILD_DIR)/rootfs/include/ulibc.h \
                $(BUILD_DIR)/rootfs/include/gui.h \
                $(BUILD_DIR)/rootfs/include/malix/types.h \
