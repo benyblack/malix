@@ -56,7 +56,9 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
                                                 Backspace, \\e Escape, \\t Tab
                             move <x> <y>        pointer position, pixels from
                                                 the top-left of the screen
-                            down | up | click   left mouse button
+                            down | up | click   the mouse button: the left one,
+                                                or the right one when the line
+                                                ends in "right"
       --inject-dry-run <file>
                           Parse an --inject script, print one line per action
                           with its absolute time in seconds, and exit without
@@ -177,9 +179,9 @@ private struct InjectAction {
         case wait(seconds: Double)
         case key(text: String)             // escapes already decoded
         case move(x: Double, y: Double)    // guest screen pixels, top-left origin
-        case mouseDown
-        case mouseUp
-        case click
+        case mouseDown(button: Int)       // 1 left, 2 right
+        case mouseUp(button: Int)
+        case click(button: Int)
     }
 
     let time: Double
@@ -198,14 +200,19 @@ private struct InjectAction {
             return "\(clock) key \(escapeKeyText(text))"
         case .move(let x, let y):
             return "\(clock) move \(injectNumberText(x)) \(injectNumberText(y))"
-        case .mouseDown:
-            return "\(clock) down"
-        case .mouseUp:
-            return "\(clock) up"
-        case .click:
-            return "\(clock) click"
+        case .mouseDown(let button):
+            return "\(clock) down\(injectButtonText(button))"
+        case .mouseUp(let button):
+            return "\(clock) up\(injectButtonText(button))"
+        case .click(let button):
+            return "\(clock) click\(injectButtonText(button))"
         }
     }
+}
+
+// The button as a script line spells it: nothing for the left one
+private func injectButtonText(_ button: Int) -> String {
+    button == 2 ? " right" : ""
 }
 
 private func injectNumberText(_ value: Double) -> String {
@@ -351,14 +358,25 @@ private func parseInjectScript(at path: String) -> [InjectAction] {
                 injectError(path, lineNo, "invalid move '\(argument)' (expected 'move <x> <y>' within 0..<\(guestScreenWidth), 0..<\(guestScreenHeight))")
             }
             actions.append(InjectAction(time: time, kind: .move(x: x, y: y)))
-        case "down" where argument.isEmpty:
-            actions.append(InjectAction(time: time, kind: .mouseDown))
-        case "up" where argument.isEmpty:
-            actions.append(InjectAction(time: time, kind: .mouseUp))
-        case "click" where argument.isEmpty:
-            actions.append(InjectAction(time: time, kind: .click))
         case "down", "up", "click":
-            injectError(path, lineNo, "unexpected '\(argument)' after \(command)")
+            // the left button unless the line names the right one
+            let button: Int
+            switch argument {
+            case "", "left":
+                button = 1
+            case "right":
+                button = 2
+            default:
+                injectError(path, lineNo, "unknown button '\(argument)' (expected left or right)")
+            }
+            switch command {
+            case "down":
+                actions.append(InjectAction(time: time, kind: .mouseDown(button: button)))
+            case "up":
+                actions.append(InjectAction(time: time, kind: .mouseUp(button: button)))
+            default:
+                actions.append(InjectAction(time: time, kind: .click(button: button)))
+            }
         default:
             injectError(path, lineNo, "unknown action '\(command)' (expected wait, key, move, down, up or click)")
         }
@@ -545,7 +563,7 @@ private func runAppWindow(vm: VZVirtualMachine, options: Options, injectActions:
 
 private final class InputReplayState {
     var mouseLocation: NSPoint = .zero    // view coordinates
-    var mouseButtonIsDown = false
+    var mouseDownButton = 0               // 0 none, 1 left, 2 right
 }
 
 // Deliver the parsed --inject actions the way a user's input arrives: AppKit
@@ -592,31 +610,37 @@ private func perform(_ action: InjectAction, view: VZVirtualMachineView, window:
         }
     case .move(let x, let y):
         state.mouseLocation = viewLocation(x: x, y: y, in: view)
-        let drag = state.mouseButtonIsDown
-        guard let event = mouseEvent(
-            drag ? .leftMouseDragged : .mouseMoved,
-            at: state.mouseLocation,
-            clickCount: 0,
-            pressure: 0,
-            window: window
-        ) else { return }
-        if drag {
-            view.mouseDragged(with: event)
-        } else {
+        let down = state.mouseDownButton
+        let right = down == 2
+        let dragged: NSEvent.EventType = right ? .rightMouseDragged : .leftMouseDragged
+        let event = right
+            ? rightPointerEvent(dragged, at: state.mouseLocation)
+            : mouseEvent(down != 0 ? dragged : .mouseMoved, at: state.mouseLocation,
+                         clickCount: 0, pressure: 0, window: window)
+        guard let event else { return }
+        if down == 0 {
             view.mouseMoved(with: event)
+        } else if right {
+            view.rightMouseDragged(with: event)
+        } else {
+            view.mouseDragged(with: event)
         }
-    case .mouseDown:
-        state.mouseButtonIsDown = true
-        sendMouseButton(.leftMouseDown, at: state.mouseLocation, view: view, window: window)
-    case .mouseUp:
-        state.mouseButtonIsDown = false
-        sendMouseButton(.leftMouseUp, at: state.mouseLocation, view: view, window: window)
-    case .click:
+    case .mouseDown(let button):
+        state.mouseDownButton = button
+        sendMouseButton(button == 2 ? .rightMouseDown : .leftMouseDown,
+                        at: state.mouseLocation, view: view, window: window)
+    case .mouseUp(let button):
+        state.mouseDownButton = 0
+        sendMouseButton(button == 2 ? .rightMouseUp : .leftMouseUp,
+                        at: state.mouseLocation, view: view, window: window)
+    case .click(let button):
         // A click is one action: button down then up in the same turn.
-        state.mouseButtonIsDown = true
-        sendMouseButton(.leftMouseDown, at: state.mouseLocation, view: view, window: window)
-        state.mouseButtonIsDown = false
-        sendMouseButton(.leftMouseUp, at: state.mouseLocation, view: view, window: window)
+        state.mouseDownButton = button
+        sendMouseButton(button == 2 ? .rightMouseDown : .leftMouseDown,
+                        at: state.mouseLocation, view: view, window: window)
+        state.mouseDownButton = 0
+        sendMouseButton(button == 2 ? .rightMouseUp : .leftMouseUp,
+                        at: state.mouseLocation, view: view, window: window)
     }
 }
 
@@ -707,18 +731,53 @@ private func mouseEvent(_ type: NSEvent.EventType, at location: NSPoint,
     )
 }
 
+// NSEvent.mouseEvent makes every event a left-button one, whatever its type:
+// the button number comes out 0, and the view goes by that number (a drag
+// made that way while the right button is held comes out as a left one).  An
+// event built from a CGEvent keeps its button.  It has no window, so its
+// location counts from the bottom-left corner of the main display; the view
+// reads that location as its own point either way, so the point is given to
+// it as is.
+private func rightPointerEvent(_ type: NSEvent.EventType, at location: NSPoint) -> NSEvent? {
+    let mainHeight = NSScreen.screens.first?.frame.height ?? 0
+    let point = CGPoint(x: location.x, y: mainHeight - location.y)
+    let cgType: CGEventType
+    switch type {
+    case .rightMouseDown:
+        cgType = .rightMouseDown
+    case .rightMouseUp:
+        cgType = .rightMouseUp
+    default:
+        cgType = .rightMouseDragged
+    }
+    guard let cg = CGEvent(mouseEventSource: nil, mouseType: cgType,
+                           mouseCursorPosition: point, mouseButton: .right) else {
+        return nil
+    }
+    return NSEvent(cgEvent: cg)
+}
+
 private func sendMouseButton(_ type: NSEvent.EventType, at location: NSPoint,
                              view: VZVirtualMachineView, window: NSWindow) {
-    let isDown = type == .leftMouseDown
-    guard let event = mouseEvent(type, at: location, clickCount: 1,
-                                 pressure: isDown ? 1.0 : 0.0, window: window) else {
+    let left = type == .leftMouseDown || type == .leftMouseUp
+    let isDown = type == .leftMouseDown || type == .rightMouseDown
+    let event = left
+        ? mouseEvent(type, at: location, clickCount: 1, pressure: isDown ? 1.0 : 0.0, window: window)
+        : rightPointerEvent(type, at: location)
+    guard let event else {
         writeStderr("malix-vm: warning: could not synthesize a \(type) event\n")
         return
     }
-    if isDown {
-        view.mouseDown(with: event)
+    if left {
+        if isDown {
+            view.mouseDown(with: event)
+        } else {
+            view.mouseUp(with: event)
+        }
+    } else if isDown {
+        view.rightMouseDown(with: event)
     } else {
-        view.mouseUp(with: event)
+        view.rightMouseUp(with: event)
     }
 }
 

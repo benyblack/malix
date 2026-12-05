@@ -134,10 +134,11 @@ def verify_inject_dry_run(launcher: str) -> None:
         "key uname -a\\n\n"
         "move 512 384\n"
         "click\n"
+        "click right\n"
         "wait 1\n"
-        "down\n"
+        "down right\n"
         "# pause between down and up\n"
-        "up\n"
+        "up right\n"
     )
     with tempfile.TemporaryDirectory(prefix="malix_inject_") as tmp:
         path = os.path.join(tmp, "inject.txt")
@@ -151,14 +152,15 @@ def verify_inject_dry_run(launcher: str) -> None:
             "0.500 key uname -a\\n",
             "0.500 move 512 384",
             "0.500 click",
+            "0.500 click right",
             "1.500 wait 1.000",
-            "1.500 down",
-            "1.500 up",
+            "1.500 down right",
+            "1.500 up right",
         ]
         got = [ln for ln in res.stdout.splitlines() if ln]
         assert res.returncode == 0, f"--inject-dry-run failed: {res.returncode}\n{res.stderr}"
         assert got == expected, f"unexpected --inject-dry-run output:\n{res.stdout}"
-        print("[pass] --inject-dry-run schedule (7 actions, absolute times)")
+        print("[pass] --inject-dry-run schedule (9 actions, absolute times, both buttons)")
 
         bad = os.path.join(tmp, "bad.txt")
         with open(bad, "w", encoding="utf-8") as f:
@@ -261,7 +263,7 @@ def run_usb_input(launcher: str, kernel_img: str) -> None:
         with open(inject, "w", encoding="utf-8") as f:
             # 'E' is typed as Shift, e, release: the modifier check
             f.write("wait 2\nkey e\nwait 0.5\nkey E\nwait 0.5\nmove 256 192\n"
-                    "wait 0.5\nclick\n")
+                    "wait 0.5\nclick\nwait 0.5\nclick right\n")
 
         sess = VmSession(launcher, kernel_img, cpus=2, mem_mib=128,
                          extra_args=["--gpu", "--inject", inject])
@@ -281,8 +283,8 @@ def run_usb_input(launcher: str, kernel_img: str) -> None:
             free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
 
             # the replay clock starts with the window, just after the launch;
-            # the last action (the click) is at 3.5 s
-            time.sleep(max(0.0, started + 5.5 - time.monotonic()))
+            # the last action (the right click) is at 4 s
+            time.sleep(max(0.0, started + 6.0 - time.monotonic()))
             out = sess.run_cmd("gfx --input-nb 64", ["nothing waiting"], timeout=15.0)
             assert "[input] type=1 code=18 value=1" in out, f"no KEY_E press in:\n{out}"
             assert "[input] type=1 code=18 value=0" in out, f"no KEY_E release in:\n{out}"
@@ -303,8 +305,10 @@ def run_usb_input(launcher: str, kernel_img: str) -> None:
             assert any(abs(v - 8192) <= 8 for v in ys), f"no ABS_Y near 8192 in {ys}:\n{out}"
             assert "[input] type=1 code=272 value=1" in out, f"no BTN_LEFT press in:\n{out}"
             assert "[input] type=1 code=272 value=0" in out, f"no BTN_LEFT release in:\n{out}"
-            print("[pass] injected keys (plain and Shift), pointer move and click "
-                  "reached /dev/input through Apple's USB devices")
+            assert "[input] type=1 code=273 value=1" in out, f"no BTN_RIGHT press in:\n{out}"
+            assert "[input] type=1 code=273 value=0" in out, f"no BTN_RIGHT release in:\n{out}"
+            print("[pass] injected keys (plain and Shift), pointer move, left and right "
+                  "clicks reached /dev/input through Apple's USB devices")
 
             free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
             assert free_before == free_after, (
