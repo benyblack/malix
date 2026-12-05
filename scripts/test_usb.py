@@ -149,8 +149,9 @@ def main() -> int:
         send(line)
         return read_until("malix:/# ", timeout=timeout)
 
-    def read_events(n_runs: int, timeout: float = 4.0) -> list:
-        """Run gfx --input n_runs times, collecting every event line.
+    def read_events(n_runs: int, timeout: float = 4.0, stop: str = "") -> list:
+        """Run gfx --input n_runs times, collecting every event line, and stop
+        early once `stop` is among them.
 
         gfx --input prints exactly one event and exits; when the ring is
         drained the run blocks on the read, so interrupt it with ^C and
@@ -172,6 +173,8 @@ def main() -> int:
                 ln = ln.strip()
                 if "[input] type=" in ln:
                     seen.append(ln)
+            if stop in seen:
+                break
         return seen
 
     def abs_move(x: int, y: int) -> None:
@@ -191,10 +194,12 @@ def main() -> int:
         assert "[KERNEL PANIC]" not in boot, f"Kernel panic during boot:\n{boot}"
         assert "[usb] xhci @ 0:" in boot, f"Missing xHCI probe line:\n{boot}"
         assert "poll mode" in boot, f"xHCI not in poll mode:\n{boot}"
-        assert "-> HID keyboard (boot protocol)" in boot, f"No HID keyboard:\n{boot}"
+        # The keyboard is driven from its report descriptor (the boot layout
+        # is only the fallback), like Linux does it
+        assert "-> HID keyboard (report protocol)" in boot, f"No HID keyboard:\n{boot}"
         assert "-> HID pointer (absolute, X 0..32767" in boot, f"No absolute HID pointer:\n{boot}"
         assert "[usb] HID: 2 device(s) feeding /dev/input (poll-driven)" in boot, boot
-        print("[pass] xHCI probe + enumeration (keyboard boot protocol, absolute pointer)")
+        print("[pass] xHCI probe + enumeration (keyboard in report protocol, absolute pointer)")
 
         free_before = parse_free_pages(run_cmd("free"))
 
@@ -222,6 +227,26 @@ def main() -> int:
                 f"expected the release of '{key}' as code {code} in {evs}"
         print("[pass] usb-kbd letters carry their AT scancode numbers "
               "(e=18, c=46, z=44, q=16, m=50, n=49)")
+
+        # A shifted key is a modifier bit next to the key usage, in one report
+        # or in the one just before it.  The modifier usages are declared as a
+        # range from 0xE0 (Usage Minimum, an unsigned item), so this is what a
+        # parser that reads that item as signed loses: every Shift/Ctrl/Alt,
+        # silently.
+        monitor_cmd(mon_sock, "sendkey shift-a")
+        time.sleep(0.5)
+        shift_up = "[input] type=1 code=42 value=0"
+        evs = read_events(10, stop=shift_up)
+        shift_down = "[input] type=1 code=42 value=1"
+        a_down = "[input] type=1 code=30 value=1"
+        assert shift_down in evs, f"expected KEY_LEFTSHIFT press in {evs}"
+        assert a_down in evs, f"expected KEY_A pressed under Shift in {evs}"
+        assert evs.index(shift_down) < evs.index(a_down), \
+            f"the Shift press must reach the reader before the key: {evs}"
+        assert "[input] type=1 code=30 value=0" in evs, \
+            f"expected KEY_A release in {evs}"
+        assert shift_up in evs, f"expected KEY_LEFTSHIFT release in {evs}"
+        print("[pass] usb-kbd Shift+a: KEY_LEFTSHIFT press, KEY_A press, both released")
 
         # Absolute pointer: QMP abs events are 0..32767, the tablet's logical
         # range is 0..0x7FFF, so they round-trip 1:1 (small tolerance for

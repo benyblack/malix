@@ -21,7 +21,10 @@
 #define RING_TRBS     256U            /* one 4 KiB page of TRBs per ring */
 #define RING_LINK_IDX (RING_TRBS - 1U)
 #define XHCI_REPORT_MAX 64U           /* reports larger than this are truncated */
-#define XHCI_NUM_CTXS  33U            /* slot context + 32 endpoint contexts */
+/* Slot context + 32 endpoint contexts, padded to an even number: the slots'
+ * device contexts sit XHCI_NUM_CTXS * ctx_sz bytes apart, and the controller
+ * requires each on a 64- or 128-byte boundary. */
+#define XHCI_NUM_CTXS  34U
 
 /* --- Capability registers (BAR0-relative) --- */
 #define XHCI_CAP_CAPLENGTH  0x00U
@@ -81,7 +84,7 @@
 #define XHCI_TRB_TC    (1U << 1)   /* link TRB: toggle cycle on wrap */
 #define XHCI_TRB_IOC   (1U << 5)
 #define XHCI_TRB_IDT   (1U << 6)   /* setup stage: payload is inline */
-#define XHCI_TRB_CH    (1U << 4)
+#define XHCI_TRB_ISP   (1U << 2)   /* IN data stage: event on a short packet */
 #define XHCI_TRB_TYPE(t)     ((uint32_t)(t) << 10)
 #define XHCI_TRB_SLOT(s)     ((uint32_t)(s) << 24)
 #define XHCI_TRB_DIR_IN      (1U << 16) /* data/status stage: 1 = IN */
@@ -197,7 +200,6 @@ struct xhci_state {
 };
 
 static struct xhci_state xhc;
-static bool xhc_vz_forced; /* usbforce on an Apple VZ controller */
 
 /* --- Register access --- */
 
@@ -501,6 +503,10 @@ int xhci_control_transfer(uint8_t slot_id, const void *setup, void *data,
 
     struct xhci_trb t;
     memset(&t, 0, sizeof(t));
+    /* The stages form one transfer on their own and must not carry the Chain
+     * bit: a controller walks setup -> data -> status itself, and Apple's
+     * stops the VM on a chained Setup Stage TRB.  Only the status stage
+     * raises an event; an IN data stage raises one just for a short packet. */
     /* Setup stage: 8-byte payload inline (IDT); TRT rides in the control
      * dword's bits 17:16 */
     t.p0  = (uint32_t)su->bmRequestType |
@@ -508,7 +514,7 @@ int xhci_control_transfer(uint8_t slot_id, const void *setup, void *data,
             ((uint32_t)su->wValue << 16);
     t.p1  = (uint32_t)su->wIndex | ((uint32_t)su->wLength << 16);
     t.p2  = 8U;
-    t.ctl = XHCI_TRB_TYPE(XHCI_TRB_SETUP) | trt | XHCI_TRB_IDT | XHCI_TRB_CH;
+    t.ctl = XHCI_TRB_TYPE(XHCI_TRB_SETUP) | trt | XHCI_TRB_IDT;
     ring_put(&s->ctl, &t);
     /* Data stage */
     if (len > 0) {
@@ -516,20 +522,20 @@ int xhci_control_transfer(uint8_t slot_id, const void *setup, void *data,
         t.p0  = (uint32_t)buf_pa;
         t.p1  = (uint32_t)(buf_pa >> 32);
         t.p2  = len;
-        t.ctl = XHCI_TRB_TYPE(XHCI_TRB_DATA) | XHCI_TRB_CH | XHCI_TRB_IOC;
+        t.ctl = XHCI_TRB_TYPE(XHCI_TRB_DATA);
         if (data_in) {
-            t.ctl |= XHCI_TRB_DIR_IN;
+            t.ctl |= XHCI_TRB_DIR_IN | XHCI_TRB_ISP;
         }
         ring_put(&s->ctl, &t);
     }
-    /* Status stage: direction opposite the data stage; its IOC event is the
-     * one the waiter sees end the transfer. */
+    /* Status stage: opposite in direction to the data stage, IN when there
+     * was none; its IOC event is the one the waiter sees end the transfer. */
     t.p0  = 0;
     t.p1  = 0;
     t.p2  = 0;
     t.ctl = XHCI_TRB_TYPE(XHCI_TRB_STATUS) | XHCI_TRB_IOC;
-    if (!data_in && len > 0) {
-        t.ctl |= XHCI_TRB_DIR_IN; /* status is IN after an OUT data stage */
+    if (!(data_in && len > 0)) {
+        t.ctl |= XHCI_TRB_DIR_IN;
     }
     s->ctl_status_pa = ring_trb_pa(&s->ctl);
     ring_put(&s->ctl, &t);
@@ -767,44 +773,25 @@ uint32_t xhci_init(void) {
     xhc.fn = fn;
 
     /* Apple's Virtualization.framework exposes its own xHCI at 00:08.0
-     * (0x106b:0x1a06, class 0x0C0330).  Measured on macOS 27.0.1 (26A434):
-     * config reads and BAR writes work, but Address Device -- the first
-     * command that reaches the VZ USB device model -- terminates the whole
-     * VM ("Internal Virtualization error") regardless of speed or BSR,
-     * inside the doorbell write where VZ runs its device model
-     * synchronously.  Enumerating it would therefore boot-kill every native
-     * VM, so the controller is detected, logged, and left alone.  A
-     * "usbforce" kernel command-line token overrides the gate. */
+     * (0x106b:0x1a06, class 0x0C0330), measured on macOS 27.0.1 (26A434).
+     * Its model is stricter than QEMU's, and every violation is fatal to the
+     * whole VM ("Internal Virtualization error"): a 32-bit write to the
+     * command register (hence the BAR path below), CONFIG after DCBAAP and
+     * a control transfer whose stage TRBs are chained (see those sites).
+     * Its virtual devices also take no HID class request and no SET_INTERFACE
+     * (see usbhid.c). */
     bool apple_vz = (vid == 0x106bU);
-    bool usbforce = false;
-    for (const char *p = g_board.cmdline;
-         p != NULL && !usbforce; p = strchr(p, ' ')) {
-        while (*p == ' ') {
-            p++;
-        }
-        if (*p == '\0') {
-            break;
-        }
-        usbforce = (*p == 'u' && strncmp(p, "usbforce", 8) == 0 &&
-                    (p[8] == '\0' || p[8] == ' '));
-    }
-    if (apple_vz && !usbforce) {
-        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI): detected but not enumerated -- Address Device terminates the VM on this Virtualization.framework build (cmdline usbforce overrides)\n",
-                pci_dev, fn, vid, did);
-        return 0;
-    }
 
     uint64_t bar_pa[6];
     uint64_t bar_sz[6];
     uint64_t bar0;
     uint64_t bar0_sz;
     if (apple_vz) {
-        xhc_vz_forced = true;
-        /* Forced path: VZ owns this device's config space -- 32-bit writes
-         * to the command/status register terminate the VM -- so the BARs
-         * are programmed by hand (32-bit BAR0 from the MMIO32 window) and
-         * decode is enabled with a narrow 16-bit command write. */
-        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI): usbforce given, enumerating anyway\n",
+        /* VZ owns this device's config space -- 32-bit writes to the
+         * command/status register terminate the VM -- so the BARs are
+         * programmed by hand (32-bit BAR0 from the MMIO32 window) and decode
+         * is enabled with a narrow 16-bit command write. */
+        kprintf("[usb] xhci @ 0:%02x.%d: %04x:%04x (Apple Virtualization xHCI)\n",
                 pci_dev, fn, vid, did);
         memset(bar_pa, 0, sizeof(bar_pa));
         memset(bar_sz, 0, sizeof(bar_sz));
@@ -937,6 +924,10 @@ uint32_t xhci_init(void) {
     erst[0] = xhc.ev_pa;
     erst[1] = RING_TRBS;
 
+    /* CONFIG goes before DCBAAP: Apple's controller takes its copy of the
+     * device context array when DCBAAP is written, sized by the MaxSlotsEn
+     * in force at that moment, and asserts on a slot beyond it. */
+    op_write(XHCI_OP_CONFIG, xhc.slots_en);
     op_write(XHCI_OP_DCBAAP + 0, (uint32_t)xhc.dcbaa);
     op_write(XHCI_OP_DCBAAP + 4, (uint32_t)(xhc.dcbaa >> 32));
     {
@@ -944,7 +935,6 @@ uint32_t xhci_init(void) {
         op_write(XHCI_OP_CRCR + 0, (uint32_t)cr);
         op_write(XHCI_OP_CRCR + 4, (uint32_t)(cr >> 32));
     }
-    op_write(XHCI_OP_CONFIG, xhc.slots_en);
 
     rt_write(XHCI_IR_ERSTSZ, 1);
     {

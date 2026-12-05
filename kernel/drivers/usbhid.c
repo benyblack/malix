@@ -7,14 +7,20 @@
 #include <malix/input.h>
 
 /* USB HID (see usbhid.h).  Descriptor formats: USB 2.0 spec chapter 9; HID
- * spec chapter 6 (reports, boot protocol) and appendix B (boot layouts).
+ * spec chapter 6 (reports) and appendix B (boot layouts).
  *
- * Keyboards use the boot protocol (8-byte reports: modifiers, reserved, six
- * usage slots) so no report-descriptor parsing is needed.  Pointers get a
- * small HID report-descriptor parser that extracts the X/Y/button/wheel
- * fields (bit offset, size, relative flag, logical range); when it cannot
- * make sense of a descriptor but the interface is a boot mouse, the boot
- * report layout (button byte, two signed 8-bit relatives) is used instead. */
+ * Every device is driven by its report descriptor, which a small parser
+ * reduces to the fields this driver needs: for a keyboard the modifier bits
+ * and the key array, for a pointer the X/Y/button/wheel fields (bit offset,
+ * size, relative flag, logical range).
+ *
+ * No HID class request is sent unless there is no way around it: Apple's
+ * virtual keyboard implements none and stops the whole VM on one.  The one
+ * exception is a boot keyboard whose descriptor cannot be parsed -- it is
+ * switched to the boot report layout (8 bytes: modifiers, reserved, six
+ * usage slots) with SET_PROTOCOL.  A pointer whose descriptor cannot be
+ * parsed falls back to the boot mouse layout (button byte, two signed 8-bit
+ * relatives) if the interface is a boot mouse. */
 
 #define USB_DESC_DEVICE    0x01U
 #define USB_DESC_CONFIG    0x02U
@@ -25,9 +31,11 @@
 #define USB_DESC_REPORT    0x22U
 
 #define HID_PAGE_GD     0x01U /* generic desktop */
+#define HID_PAGE_KEYS   0x07U /* keyboard/Keypad */
 #define HID_PAGE_BUTTON 0x09U
 
 #define USB_MAX_CONFIG_LEN 1024U
+#define HID_MAX_KEYS        16U /* key slots tracked from one report */
 
 /* --- USB descriptors (little-endian, packed) --- */
 
@@ -115,6 +123,18 @@ struct hid_pointer_desc {
     bool     ok;              /* X or Y found */
 };
 
+/* The parts of a keyboard report the driver reads: the eight modifier bits
+ * (usages 0xE0..0xE7) and the array of key-usage slots */
+struct hid_kbd_desc {
+    uint16_t mod_bit[8];      /* 0xFFFF = absent */
+    uint16_t key_bit;         /* first bit of the key array */
+    uint16_t key_size;        /* bits per slot */
+    uint8_t  key_count;       /* slots */
+    uint8_t  report_id;       /* id of the key report (0 = no ids) */
+    bool     has_report_id;
+    bool     ok;              /* a key array was found */
+};
+
 enum hid_kind {
     HID_NONE = 0,
     HID_KEYBOARD,
@@ -126,9 +146,12 @@ struct hid_dev {
     enum hid_kind kind;
     uint8_t  slot;
     bool     absolute;
-    /* keyboard: boot report layout */
+    /* keyboard: the report layout (ok = taken from the descriptor, else the
+     * boot layout) and the previous report, so only changes are emitted */
+    struct hid_kbd_desc kb;
     uint8_t  kmod;
-    uint8_t  keys[6];
+    uint8_t  keys[HID_MAX_KEYS];
+    uint8_t  nkeys;
     /* pointer */
     struct hid_pointer_desc ptr;
     uint8_t  prev_buttons;
@@ -136,8 +159,8 @@ struct hid_dev {
 
 static struct hid_dev hid_devs[XHCI_MAX_DEV_SLOTS];
 
-/* Keyboard modifier bits in byte 0 of the boot report; the same table maps
- * usages 0xE0..0xE7 for devices that report them as plain usages. */
+/* Keyboard modifier bits: usages 0xE0..0xE7, the bit order of byte 0 in the
+ * boot report */
 static const uint16_t kbd_mod_codes[8] = {
     KEY_LEFTCTRL,  KEY_LEFTSHIFT, KEY_LEFTALT,  KEY_LEFTMETA,
     KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_RIGHTALT, KEY_RIGHTMETA,
@@ -233,9 +256,21 @@ static int32_t hid_item_value(const uint8_t *d, uint32_t size) {
     return v;
 }
 
-static void hid_record_field(struct hid_pointer_desc *p, uint16_t page,
-                             uint32_t usage, uint16_t bit, uint16_t size,
-                             bool rel, int32_t lmin, int32_t lmax,
+/* Usages and usage pages are unsigned: a Usage Minimum of 0xE0 (LeftControl)
+ * is the start of the eight modifier usages, not a negative number */
+static uint32_t hid_item_unsigned(int32_t v, uint32_t size) {
+    if (size == 1U) {
+        return (uint32_t)(uint8_t)v;
+    }
+    if (size == 2U) {
+        return (uint32_t)(uint16_t)v;
+    }
+    return (uint32_t)v;
+}
+
+static void hid_record_field(struct hid_pointer_desc *p, struct hid_kbd_desc *k,
+                             uint16_t page, uint32_t usage, uint16_t bit,
+                             uint16_t size, bool rel, int32_t lmin, int32_t lmax,
                              uint8_t report_id) {
     if (size == 0U || size > 32U) {
         return;
@@ -268,15 +303,49 @@ static void hid_record_field(struct hid_pointer_desc *p, uint16_t page,
         p->btn_bit[usage - 1U] = bit;
         p->btn_size = size;
         p->btn_report_id = report_id;
+    } else if (page == HID_PAGE_KEYS && usage >= 0xE0U && usage <= 0xE7U &&
+               k->mod_bit[usage - 0xE0U] == 0xFFFFU) {
+        /* LeftControl..RightGUI, one bit each */
+        k->mod_bit[usage - 0xE0U] = bit;
+        if (report_id != 0U) {
+            k->has_report_id = true;
+            k->report_id = report_id;
+        }
+    }
+}
+
+/* An array of key usages, one per slot.  Adjacent arrays with the same slot
+ * size are one longer array. */
+static void hid_record_keys(struct hid_kbd_desc *k, uint16_t bit, uint16_t size,
+                            uint16_t count, uint8_t report_id) {
+    if (size == 0U || size > 8U || count == 0U || count > HID_MAX_KEYS) {
+        return;
+    }
+    if (k->ok) {
+        if (k->key_size == size && k->key_count + count <= HID_MAX_KEYS &&
+            (uint32_t)k->key_bit + (uint32_t)k->key_count * size == bit) {
+            k->key_count = (uint8_t)(k->key_count + count);
+        }
+        return;
+    }
+    k->key_bit   = bit;
+    k->key_size  = size;
+    k->key_count = (uint8_t)count;
+    k->ok        = true;
+    if (report_id != 0U) {
+        k->has_report_id = true;
+        k->report_id = report_id;
     }
 }
 
 /* Minimal HID report-descriptor parser (spec 6.2.2): tracks the global item
  * state (with push/pop), the local usage state and a running input bit
- * offset; records the fields a pointer needs.  Output/feature reports and
- * collections are skipped (they do not advance the input bit offset). */
-static void hid_parse_pointer(const uint8_t *d, uint32_t len,
-                              struct hid_pointer_desc *p) {
+ * offset; records the fields a pointer or a keyboard needs.  Output/feature
+ * reports and collections are skipped (they do not advance the input bit
+ * offset). */
+static void hid_parse_report(const uint8_t *d, uint32_t len,
+                             struct hid_pointer_desc *p,
+                             struct hid_kbd_desc *k) {
     struct hid_global {
         uint16_t usage_page;
         int32_t  lmin;
@@ -299,6 +368,10 @@ static void hid_parse_pointer(const uint8_t *d, uint32_t len,
     p->btn_bit[0] = 0xFFFFU;
     p->btn_bit[1] = 0xFFFFU;
     p->btn_bit[2] = 0xFFFFU;
+    memset(k, 0, sizeof(*k));
+    for (uint8_t m = 0; m < 8U; m++) {
+        k->mod_bit[m] = 0xFFFFU;
+    }
 
     while (pos < len) {
         uint8_t prefix = d[pos++];
@@ -324,7 +397,7 @@ static void hid_parse_pointer(const uint8_t *d, uint32_t len,
 
         if (type == 1U) { /* global */
             switch (tag) {
-            case 0x0: g.usage_page = (uint16_t)v; break; /* Usage Page */
+            case 0x0: g.usage_page = (uint16_t)hid_item_unsigned(v, size); break; /* Usage Page */
             case 0x1: g.lmin = v; break;                 /* Logical Min */
             case 0x2: g.lmax = v; break;                 /* Logical Max */
             case 0x7: g.size = (uint16_t)v; break;       /* Report Size */
@@ -338,12 +411,12 @@ static void hid_parse_pointer(const uint8_t *d, uint32_t len,
             switch (tag) {
             case 0x0:                       /* Usage */
                 if (l_n < 16U) {
-                    l_usages[l_n++] = (uint32_t)v;
+                    l_usages[l_n++] = hid_item_unsigned(v, size);
                 }
                 l_range = false;
                 break;
-            case 0x1: l_umin = (uint32_t)v; l_range = true; break; /* Min */
-            case 0x2: l_umax = (uint32_t)v; l_range = true; break; /* Max */
+            case 0x1: l_umin = hid_item_unsigned(v, size); l_range = true; break; /* Min */
+            case 0x2: l_umax = hid_item_unsigned(v, size); l_range = true; break; /* Max */
             default: break;
             }
         } else if (type == 0U && tag == 0x8U) { /* main INPUT */
@@ -358,12 +431,16 @@ static void hid_parse_pointer(const uint8_t *d, uint32_t len,
                     } else if (l_n > 0U) {
                         usage = (i < l_n) ? l_usages[i] : l_usages[l_n - 1U];
                     }
-                    hid_record_field(p, g.usage_page, usage,
+                    hid_record_field(p, k, g.usage_page, usage,
                                      (uint16_t)in_bit, g.size, is_rel,
                                      g.lmin, g.lmax, g.report_id);
                     in_bit += g.size;
                 }
             } else {
+                if (!is_const && !is_var && g.usage_page == HID_PAGE_KEYS) {
+                    hid_record_keys(k, (uint16_t)in_bit, g.size, g.count,
+                                    g.report_id);
+                }
                 /* constant/array fields still occupy their bits */
                 in_bit += (uint32_t)g.size * g.count;
             }
@@ -442,14 +519,11 @@ static struct hid_dev *hid_dev_by_slot(uint8_t slot) {
 
 /* --- Report decoding (runs outside every lock) --- */
 
-static void hid_decode_keyboard(struct hid_dev *st, const uint8_t *r,
-                                uint32_t len) {
-    if (len < 2U) {
-        return;
-    }
-    uint8_t mod = r[0];
-    uint8_t nkeys = (len >= 8U) ? 6U : (uint8_t)(len - 2U);
-    const uint8_t *keys = r + 2;
+/* Emits what changed between the previous report and this one: `mod` holds
+ * the eight modifier bits in boot-report order, `keys` the HID key usages
+ * with 0 for an empty slot */
+static void hid_emit_keys(struct hid_dev *st, uint8_t mod, const uint8_t *keys,
+                          uint8_t nkeys) {
     for (uint8_t i = 0; i < nkeys; i++) {
         if (keys[i] >= 1U && keys[i] <= 3U) {
             return; /* ErrorRollOver etc.: drop the report */
@@ -458,18 +532,16 @@ static void hid_decode_keyboard(struct hid_dev *st, const uint8_t *r,
 
     bool any = false;
 
-    /* Modifiers (byte 0) */
-    uint8_t diff = (uint8_t)(mod ^ st->kmod);
     for (uint8_t b = 0; b < 8U; b++) {
-        if (diff & (1U << b)) {
-            input_push(EV_KEY, kbd_mod_codes[b],
-                       (mod & (1U << b)) ? 1 : 0);
+        uint8_t mask = (uint8_t)(1U << b);
+        if (((mod ^ st->kmod) & mask) != 0U) {
+            input_push(EV_KEY, kbd_mod_codes[b], (mod & mask) ? 1 : 0);
             any = true;
         }
     }
 
     /* Released usage slots */
-    for (uint8_t i = 0; i < 6U; i++) {
+    for (uint8_t i = 0; i < st->nkeys; i++) {
         uint8_t old = st->keys[i];
         if (old == 0U) {
             continue;
@@ -496,7 +568,7 @@ static void hid_decode_keyboard(struct hid_dev *st, const uint8_t *r,
             continue;
         }
         bool was = false;
-        for (uint8_t i = 0; i < 6U; i++) {
+        for (uint8_t i = 0; i < st->nkeys; i++) {
             if (st->keys[i] == u) {
                 was = true;
                 break;
@@ -514,13 +586,51 @@ static void hid_decode_keyboard(struct hid_dev *st, const uint8_t *r,
     /* Unchanged reports stay silent so readers see press then release */
     if (any) {
         input_sync();
-        uint8_t cur[6] = { 0, 0, 0, 0, 0, 0 };
-        for (uint8_t j = 0; j < nkeys && j < 6U; j++) {
-            cur[j] = keys[j];
-        }
-        memcpy(st->keys, cur, sizeof(cur));
+        memset(st->keys, 0, sizeof(st->keys));
+        memcpy(st->keys, keys, nkeys);
+        st->nkeys = nkeys;
         st->kmod = mod;
     }
+}
+
+/* Boot layout: modifier byte, reserved byte, then six usage slots */
+static void hid_decode_boot_keyboard(struct hid_dev *st, const uint8_t *r,
+                                     uint32_t len) {
+    if (len < 2U) {
+        return;
+    }
+    uint8_t nkeys = (len >= 8U) ? 6U : (uint8_t)(len - 2U);
+    hid_emit_keys(st, r[0], r + 2, nkeys);
+}
+
+/* The layout taken from the report descriptor */
+static void hid_decode_keyboard(struct hid_dev *st, const uint8_t *r,
+                                uint32_t len) {
+    const struct hid_kbd_desc *k = &st->kb;
+    if (k->has_report_id) {
+        if (len == 0U || r[0] != k->report_id) {
+            return; /* a different report type (e.g. consumer controls) */
+        }
+        r++;
+        len--;
+    }
+
+    uint8_t mod = 0;
+    for (uint8_t m = 0; m < 8U; m++) {
+        if (k->mod_bit[m] != 0xFFFFU &&
+            (hid_get_bits(r, len, k->mod_bit[m], 1U) & 1U) != 0U) {
+            mod |= (uint8_t)(1U << m);
+        }
+    }
+
+    uint8_t keys[HID_MAX_KEYS];
+    for (uint8_t i = 0; i < k->key_count; i++) {
+        keys[i] = (uint8_t)hid_get_bits(r, len,
+                                       (uint16_t)(k->key_bit +
+                                                  (uint16_t)i * k->key_size),
+                                       k->key_size);
+    }
+    hid_emit_keys(st, mod, keys, k->key_count);
 }
 
 static bool hid_push_buttons(struct hid_dev *st, uint8_t cur) {
@@ -629,7 +739,11 @@ static void usbhid_on_report(uint8_t slot, const uint8_t *buf, uint32_t len) {
     }
     switch (st->kind) {
     case HID_KEYBOARD:
-        hid_decode_keyboard(st, buf, len);
+        if (st->kb.ok) {
+            hid_decode_keyboard(st, buf, len);
+        } else {
+            hid_decode_boot_keyboard(st, buf, len);
+        }
         break;
     case HID_POINTER:
         hid_decode_pointer(st, buf, len);
@@ -803,31 +917,65 @@ void usbhid_init(void) {
         memset(st, 0, sizeof(*st));
         st->slot = slot;
 
+        /* The device is configured before its first class request: in the
+         * address state a device stalls those.  SET_CONFIGURATION also
+         * returns every interface to its default alternate setting, so no
+         * SET_INTERFACE follows it: Apple's virtual devices do not implement
+         * that request. */
+        if (usb_control(slot, 0x00U, 0x09U, cd.bConfigurationValue, 0U,
+                        NULL, 0U, NULL, false) < 0) {
+            kprintf("[usb] slot %u: set configuration failed\n", slot);
+            st->kind = HID_NONE;
+            pfree(dma);
+            continue;
+        }
+
+        /* Report descriptor (HID class spec 7.1.1): it tells a keyboard where
+         * its modifier bits and key array are, and a pointer its axes. */
+        if (report_len == 0U) {
+            report_len = 64U;
+        }
+        if (report_len > USB_MAX_CONFIG_LEN) {
+            report_len = USB_MAX_CONFIG_LEN;
+        }
+        uint16_t rgot = 0;
+        if (usb_control(slot, 0x81U, 0x06U, (uint16_t)(USB_DESC_REPORT << 8),
+                        iface.bInterfaceNumber, dma, report_len, &rgot,
+                        true) < 0 || rgot == 0U) {
+            kprintf("[usb] slot %u: get report descriptor failed\n", slot);
+            rgot = 0U;
+        }
+        struct hid_pointer_desc pd;
+        struct hid_kbd_desc kd;
+        hid_parse_report(dma, rgot, &pd, &kd);
+
         if (iface.bInterfaceProtocol == 1U) {
-            /* Keyboard: boot protocol (SET_PROTOCOL boot) */
+            /* Keyboard */
             st->kind = HID_KEYBOARD;
-            if (usb_control(slot, 0x21U, 0x0BU, 0U, iface.bInterfaceNumber,
-                            NULL, 0U, NULL, false) < 0) {
-                kprintf("[usb] slot %u: set protocol boot failed\n", slot);
+            if (kd.ok) {
+                st->kb = kd;
+                kprintf("[usb] slot %u: %04x:%04x -> HID keyboard (report protocol)\n",
+                        slot, ud->vendor, ud->product);
+            } else if (iface.bInterfaceSubClass == 1U) {
+                /* A boot interface whose descriptor is not understood: fall
+                 * back to the boot report layout */
+                kprintf("[usb] slot %u: report desc %u bytes:", slot, rgot);
+                usb_log_hex("", dma, rgot > 48U ? 48U : rgot);
+                if (usb_control(slot, 0x21U, 0x0BU, 0U, iface.bInterfaceNumber,
+                                NULL, 0U, NULL, false) < 0) {
+                    kprintf("[usb] slot %u: set protocol boot failed\n", slot);
+                }
+                kprintf("[usb] slot %u: %04x:%04x -> HID keyboard (boot protocol)\n",
+                        slot, ud->vendor, ud->product);
+            } else {
+                kprintf("[usb] slot %u: %04x:%04x -> HID keyboard with unusable report descriptor (ignored)\n",
+                        slot, ud->vendor, ud->product);
+                st->kind = HID_NONE;
+                pfree(dma);
+                continue;
             }
-            kprintf("[usb] slot %u: %04x:%04x -> HID keyboard (boot protocol)\n",
-                    slot, ud->vendor, ud->product);
         } else {
-            /* Pointer: parse the report descriptor */
-            if (report_len == 0U) {
-                report_len = 64U;
-            }
-            if (report_len > USB_MAX_CONFIG_LEN) {
-                report_len = USB_MAX_CONFIG_LEN;
-            }
-            uint16_t rgot = 0;
-            if (usb_control(slot, 0x81U, 0x06U, (uint16_t)(USB_DESC_REPORT << 8),
-                            iface.bInterfaceNumber, dma, report_len, &rgot,
-                            true) < 0 || rgot == 0U) {
-                kprintf("[usb] slot %u: get report descriptor failed\n", slot);
-            }
-            struct hid_pointer_desc pd;
-            hid_parse_pointer(dma, rgot, &pd);
+            /* Pointer */
             kprintf("[usb] slot %u: report desc %u bytes:", slot, rgot);
             usb_log_hex("", dma, rgot > 48U ? 48U : rgot);
 
@@ -856,19 +1004,6 @@ void usbhid_init(void) {
                 pfree(dma);
                 continue;
             }
-        }
-
-        /* SET_CONFIGURATION(1), then SET_INTERFACE to alt setting 0 */
-        if (usb_control(slot, 0x00U, 0x09U, cd.bConfigurationValue, 0U,
-                        NULL, 0U, NULL, false) < 0) {
-            kprintf("[usb] slot %u: set configuration failed\n", slot);
-            st->kind = HID_NONE;
-            pfree(dma);
-            continue;
-        }
-        if (usb_control(slot, 0x01U, 0x0BU, 0U, iface.bInterfaceNumber,
-                        NULL, 0U, NULL, false) < 0) {
-            /* optional: many devices default to alt 0 anyway */
         }
 
         if (xhci_start_int_ep(slot, ep_num, ep_mps, ep_interval) < 0) {
