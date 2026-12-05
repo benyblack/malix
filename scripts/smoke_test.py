@@ -66,6 +66,12 @@ class QemuSession:
             os.write(self.master_fd, bytes([ch]))
             time.sleep(0.001)
 
+    def send_raw(self, data: bytes) -> None:
+        """Write raw bytes with no trailing newline (key presses, escapes)."""
+        for b in data:
+            os.write(self.master_fd, bytes([b]))
+            time.sleep(0.002)
+
     def run_cmd(self, cmd: str, expect: list[str], prompt: str = "malix:/# ") -> str:
         self.send(cmd)
         out = self.read_until(prompt, timeout=10.0)
@@ -108,6 +114,15 @@ def parse_free_pages(free_output: str) -> int:
     if not m:
         raise AssertionError(f"Could not parse Pages(4K) from free output:\n{free_output}")
     return int(m.group(3))
+
+
+def expect_line(out: str, want: str, ctx: str) -> None:
+    """Assert want appears as an exact output line.  The shell's echo of the
+    editing (backspaces, redraws) stays on the prompt line, so exact-line
+    matching ignores it and only the command output can match."""
+    lines = [ln.replace("\b", "").strip("\r ") for ln in out.splitlines()]
+    if want not in lines:
+        raise AssertionError(f"{ctx}: expected {want!r} as an output line:\n{out}")
 
 
 def main() -> int:
@@ -204,6 +219,64 @@ def main() -> int:
         slept = time.monotonic() - t0
         assert 4.9 <= slept <= 5.9, f"sleep 5 lasted {slept:.2f} s of host time"
         print(f"[pass] sleep 5 keeps time ({slept:.2f} s of host time)")
+
+        # The shell's line editor gets the arrow keys as raw bytes (ESC [ A
+        # etc.), the same on the serial console and in a desktop terminal.
+        # Assertions are on command output only: the echoed redraw carries
+        # backspaces, so expect_line's exact-line match skips it.
+        sess.run_cmd("echo hist-one", ["hist-one"])
+        sess.run_cmd("echo hist-two", ["hist-two"])
+        sess.send_raw(b"\x1b[A\n")               # Up, Return: the last entry
+        expect_line(sess.read_until("malix:/# "), "hist-two", "history Up")
+        sess.send_raw(b"\x1b[A\x1b[A\n")         # Up, Up, Return: one further
+        expect_line(sess.read_until("malix:/# "), "hist-one", "history Up Up")
+        sess.send_raw(b"\x1b[A\x1b[A\x1b[B\n")   # Up, Up, Down: forward again
+        expect_line(sess.read_until("malix:/# "), "hist-two", "history Up Up Down")
+        print("[pass] line editing: history recall with Up/Down")
+
+        sess.send_raw(b"echo dr")                # typing, no Return yet
+        sess.send_raw(b"\x1b[A")                 # Up: the last entry replaces it
+        sess.send_raw(b"\x1b[B")                 # Down: the draft comes back
+        sess.send_raw(b"aft\n")                  # finish the draft
+        expect_line(sess.read_until("malix:/# "), "draft", "history draft restore")
+        print("[pass] line editing: Down restores the draft being typed")
+
+        sess.send_raw(b"echo ab")                # then walk left and insert
+        sess.send_raw(b"\x1b[D\x1b[D")           # Left, Left: before the 'a'
+        sess.send_raw(b"X")
+        sess.send_raw(b"\x1b[F")                 # End
+        sess.send_raw(b"c\n")
+        expect_line(sess.read_until("malix:/# "), "Xabc", "insert in the middle")
+        print("[pass] line editing: Left/End insert at the cursor")
+
+        sess.send_raw(b"echo abcd")
+        sess.send_raw(b"\x1b[D\x1b[D")           # Left, Left: before the 'c'
+        sess.send_raw(b"\x7f\n")                 # Backspace: drop the 'b'
+        expect_line(sess.read_until("malix:/# "), "acd", "backspace in the middle")
+        print("[pass] line editing: Backspace closes the gap mid-line")
+
+        sess.send_raw(b"echo abcd")
+        sess.send_raw(b"\x1b[H")                 # Home
+        sess.send_raw(b"\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C")  # Right x5: before the 'a'
+        sess.send_raw(b"\x1b[3~\n")              # Delete: drop the 'a'
+        expect_line(sess.read_until("malix:/# "), "bcd", "delete under the cursor")
+        print("[pass] line editing: Home/Delete remove under the cursor")
+
+        sess.send_raw(b"ab")                     # Ctrl-A / Ctrl-E build around it
+        sess.send_raw(b"\x01")                   # Ctrl-A: column 0
+        sess.send_raw(b"echo ")                  # lands before the 'a'
+        sess.send_raw(b"c")                      # lands mid-line
+        sess.send_raw(b"\x05")                   # Ctrl-E: end of line
+        sess.send_raw(b"d\n")                    # lands at the end
+        expect_line(sess.read_until("malix:/# "), "cabd", "Ctrl-A / Ctrl-E")
+        print("[pass] line editing: Ctrl-A / Ctrl-E")
+
+        sess.send_raw(b"\x1b[Z\x1bOP")           # unknown CSI + keypad F1
+        sess.send_raw(b"\n")                     # the line must still be empty
+        stray_out = sess.read_until("malix:/# ")
+        for junk in ("[Z", "OP", "command not found"):
+            assert junk not in stray_out, f"stray sequence leaked {junk!r}:\n{stray_out}"
+        print("[pass] line editing: stray escape sequences are swallowed")
 
         # Verify interactive vi editing via TTY input (insert + ESC + :wq)
         sess.send("vi /tmp/vi_test.txt")

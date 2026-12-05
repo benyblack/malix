@@ -98,8 +98,188 @@ static void reap_jobs(void) {
     }
 }
 
+/* Control keys and decoded escape sequences (above the byte range) */
+#define K_UP     0x100
+#define K_DOWN   0x101
+#define K_RIGHT  0x102
+#define K_LEFT   0x103
+#define K_HOME   0x104
+#define K_END    0x105
+#define K_DELETE 0x106
+
+/* How long (ms) to wait for the rest of an escape sequence before the ESC
+ * counts as a lone keypress of its own */
+#define ESC_WAIT_MS 100
+
+/* The shell never exits, so its pages are committed up front: the history
+ * ring is permanent, and faulting it in at startup keeps the resident set
+ * fixed instead of it creeping along as lines are executed */
+#define HIST_MAX 32
+
+/* Executed lines, oldest first, browsed with Up/Down while typing */
+static char hist[HIST_MAX][MAX_LINE];
+static int hist_count;
+
+/* Remember an executed line; a repeat of the newest one is not kept */
+static void hist_push(const char *line) {
+    if (hist_count > 0 && strcmp(hist[hist_count - 1], line) == 0) {
+        return;
+    }
+    if (hist_count == HIST_MAX) {
+        /* full: drop the oldest entry and shift the rest down */
+        memmove(hist[0], hist[1], (HIST_MAX - 1) * MAX_LINE);
+        hist_count--;
+    }
+    strncpy(hist[hist_count], line, MAX_LINE - 1);
+    hist[hist_count][MAX_LINE - 1] = '\0';
+    hist_count++;
+}
+
+/* Read one byte, waiting at most timeout_ms; -1 when nothing arrives (the
+ * next blocking read() reports end of file itself) */
+static int wait_byte(int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd      = STDIN_FILENO;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN)) {
+        return -1;
+    }
+    char c = 0;
+    if (read(STDIN_FILENO, &c, 1) != 1) {
+        return -1;
+    }
+    return (int)(unsigned char)c;
+}
+
+/* Decode an escape sequence after the ESC byte: CSI (ESC [ params final)
+ * maps to a K_* key, ESC O <final> (keypad keys) and any other pair are
+ * swallowed.  Every byte is waited for with a bounded timeout, so a lone
+ * ESC never eats the key typed after it.  Unknown sequences yield -1. */
+static int read_escape(void) {
+    int c = wait_byte(ESC_WAIT_MS);
+    if (c < 0) {
+        return -1; /* lone ESC */
+    }
+    if (c == 'O') {
+        wait_byte(ESC_WAIT_MS); /* SS3 (ESC O <final>): swallow it whole */
+        return -1;
+    }
+    if (c != '[') {
+        return -1; /* ESC <other>: ignore the pair */
+    }
+    /* CSI: parameter bytes 0x30..0x3F then one final byte 0x40..0x7E; only
+     * the first number matters (1 = Home, 3 = Delete, 4 = End) */
+    int num = 0;
+    for (;;) {
+        c = wait_byte(ESC_WAIT_MS);
+        if (c < 0x30 || c > 0x3F) {
+            break;
+        }
+        if (c >= '0' && c <= '9' && num < 1000) {
+            num = num * 10 + (c - '0');
+        }
+    }
+    if (c < 0x40 || c > 0x7E) {
+        return -1; /* the sequence never finished */
+    }
+    switch (c) {
+    case 'A': return K_UP;
+    case 'B': return K_DOWN;
+    case 'C': return K_RIGHT;
+    case 'D': return K_LEFT;
+    case 'H': return K_HOME;
+    case 'F': return K_END;
+    case '~':
+        if (num == 1) return K_HOME;
+        if (num == 3) return K_DELETE;
+        if (num == 4) return K_END;
+        return -1; /* other ~ keys (Insert, F1..): ignored */
+    default:
+        return -1; /* e.g. ESC [ Z: swallowed silently */
+    }
+}
+
+/* Move the cursor left n columns */
+static void cursor_back(int n) {
+    for (int i = 0; i < n; i++) {
+        write(STDOUT_FILENO, "\b", 1);
+    }
+}
+
+/* Move the cursor to the end of the line: what lies to its right is
+ * printed again, column by column */
+static void cursor_to_end(const char *buf, int len, int *posp) {
+    while (*posp < len) {
+        putchar(buf[*posp]);
+        (*posp)++;
+    }
+}
+
+/* Insert c at the cursor: echo it with the shifted tail, then walk the
+ * cursor back to its place after the new character */
+static void line_insert(char *buf, int *lenp, int *posp, char c) {
+    int len = *lenp;
+    int pos = *posp;
+    memmove(buf + pos + 1, buf + pos, (size_t)(len - pos));
+    buf[pos] = c;
+    putchar(c);
+    write(STDOUT_FILENO, buf + pos + 1, (size_t)(len - pos));
+    cursor_back(len - pos);
+    *lenp = len + 1;
+    *posp = pos + 1;
+}
+
+/* Delete the character before the cursor and close the gap: reprint the
+ * tail one column to the left, blank the old last column, then walk the
+ * cursor back over the tail just printed */
+static void line_backspace(char *buf, int *lenp, int *posp) {
+    int len = *lenp;
+    int pos = *posp;
+    memmove(buf + pos - 1, buf + pos, (size_t)(len - pos));
+    write(STDOUT_FILENO, "\b", 1);
+    write(STDOUT_FILENO, buf + pos - 1, (size_t)(len - pos));
+    write(STDOUT_FILENO, " \b", 2);
+    cursor_back(len - pos);
+    *lenp = len - 1;
+    *posp = pos - 1;
+}
+
+/* Delete the character under the cursor, closing the gap the same way */
+static void line_delete(char *buf, int *lenp, int *posp) {
+    int len = *lenp;
+    int pos = *posp;
+    memmove(buf + pos, buf + pos + 1, (size_t)(len - pos - 1));
+    write(STDOUT_FILENO, buf + pos, (size_t)(len - pos - 1));
+    write(STDOUT_FILENO, " \b", 2);
+    cursor_back(len - pos - 1);
+    *lenp = len - 1;
+}
+
+/* Swap the displayed line for next (nlen characters): show the tail the
+ * cursor has not passed yet so it sits at the end, erase the old text with
+ * a "\b \b" per column, then print the new text */
+static void line_replace(char *buf, int *lenp, int *posp, const char *next, int nlen) {
+    int len = *lenp;
+    int pos = *posp;
+    write(STDOUT_FILENO, buf + pos, (size_t)(len - pos));
+    for (int i = 0; i < len; i++) {
+        write(STDOUT_FILENO, "\b \b", 3);
+    }
+    write(STDOUT_FILENO, next, (size_t)nlen);
+    memcpy(buf, next, (size_t)nlen);
+    *lenp = nlen;
+    *posp = nlen;
+}
+
 static int read_line(char *buf, int max) {
     int len = 0;
+    int pos = 0;
+    /* Up/Down position in the history; hist_count is the line being typed
+     * (the draft), saved when Up leaves it */
+    int hist_idx = hist_count;
+    char draft[MAX_LINE];
+    int draft_len = 0;
     for (;;) {
         char c = 0;
         ssize_t n = read(STDIN_FILENO, &c, 1);
@@ -115,6 +295,12 @@ static int read_line(char *buf, int max) {
         if (c == '\r' || c == '\n') {
             putchar('\n');
             buf[len] = '\0';
+            /* a line run unchanged straight out of the history is already
+             * in it, so recalling never reshuffles the entries */
+            bool recalled = hist_idx < hist_count && strcmp(buf, hist[hist_idx]) == 0;
+            if (len > 0 && !recalled) {
+                hist_push(buf);
+            }
             return len;
         }
         if (c == 0x03) { /* Ctrl-C */
@@ -125,16 +311,78 @@ static int read_line(char *buf, int max) {
         if (c == 0x04 && len == 0) { /* Ctrl-D at line start: EOF */
             return -1;
         }
+        if (c == 0x01) { /* Ctrl-A: column 0, like Home */
+            cursor_back(pos);
+            pos = 0;
+            continue;
+        }
+        if (c == 0x05) { /* Ctrl-E: end of line, like End */
+            cursor_to_end(buf, len, &pos);
+            continue;
+        }
         if (c == 0x7F || c == '\b') {
-            if (len > 0) {
-                len--;
-                write(STDOUT_FILENO, "\b \b", 3);
+            if (pos > 0) {
+                line_backspace(buf, &len, &pos);
+            }
+            continue;
+        }
+        if (c == 0x1b) {
+            int k = read_escape();
+            switch (k) {
+            case K_LEFT:
+                if (pos > 0) {
+                    pos--;
+                    write(STDOUT_FILENO, "\b", 1);
+                }
+                break;
+            case K_RIGHT:
+                if (pos < len) {
+                    putchar(buf[pos]);
+                    pos++;
+                }
+                break;
+            case K_HOME:
+                cursor_back(pos);
+                pos = 0;
+                break;
+            case K_END:
+                cursor_to_end(buf, len, &pos);
+                break;
+            case K_DELETE:
+                if (pos < len) {
+                    line_delete(buf, &len, &pos);
+                }
+                break;
+            case K_UP:
+            case K_DOWN: {
+                if ((k == K_UP) ? hist_idx <= 0 : hist_idx >= hist_count) {
+                    break; /* past either end: nothing to do */
+                }
+                if (hist_idx == hist_count) {
+                    /* leaving the draft: remember it for the way back */
+                    memcpy(draft, buf, (size_t)len);
+                    draft_len = len;
+                }
+                hist_idx += (k == K_UP) ? -1 : 1;
+                if (hist_idx == hist_count) {
+                    /* past the newest entry: the draft comes back */
+                    line_replace(buf, &len, &pos, draft, draft_len);
+                } else {
+                    int nlen = (int)strlen(hist[hist_idx]);
+                    if (nlen > max - 1) {
+                        nlen = max - 1; /* never write past buf[max - 1] */
+                    }
+                    line_replace(buf, &len, &pos, hist[hist_idx], nlen);
+                }
+                break;
+            }
+            default:
+                break; /* unknown sequence: nothing on the line changes */
             }
             continue;
         }
         if (c >= 0x20 && c < 0x7F && len < max - 1) {
-            buf[len++] = c;
-            putchar(c);
+            line_insert(buf, &len, &pos, c);
         }
     }
 }
@@ -687,6 +935,10 @@ static bool try_kill_job(const char *line) {
 int main(void) {
     char line[MAX_LINE];
     char cwd[PATH_MAX];
+
+    /* Commit the history's pages now (see HIST_MAX): demand paging would
+     * otherwise charge them one by one as lines get executed */
+    memset(hist, 0, sizeof(hist));
 
     /* Classic interactive-shell signal posture: ignore terminal signals so
      * Ctrl-C / Ctrl-Z never kill or stop the shell itself */
