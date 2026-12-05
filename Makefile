@@ -66,10 +66,13 @@ KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUI
 UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
 ASFLAGS := -Iinclude -Ikernel/include -I$(BUILD_DIR)
 
+# The conduits of psci.c are in psci_conduit.S: a .c and a .S of one name
+# would build into one object.
 KERNEL_ASM_SRCS := \
 	kernel/arch/aarch64/boot.S \
 	kernel/arch/aarch64/vectors.S \
-	kernel/arch/aarch64/swtch.S
+	kernel/arch/aarch64/swtch.S \
+	kernel/arch/aarch64/psci_conduit.S
 
 # The BCM2711 SDHCI/SD-card driver only exists on the Raspberry Pi 4B board.
 ifeq ($(BOARD),raspi4b)

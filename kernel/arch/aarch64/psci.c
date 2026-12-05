@@ -17,29 +17,19 @@ bool psci_is_halting(void) {
     return g_halting;
 }
 
-static int64_t psci_invoke(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
-    register uint64_t x0 __asm__("x0") = fn;
-    register uint64_t x1 __asm__("x1") = a1;
-    register uint64_t x2 __asm__("x2") = a2;
-    register uint64_t x3 __asm__("x3") = a3;
+/* The conduits, in psci_conduit.S: the function code and its three
+ * arguments are x0..x3, where the C ABI passes them, and x0 comes back. */
+int64_t psci_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3);
+int64_t psci_hvc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3);
+/* ARM64 semihosting: the operation number and the parameter block's address */
+int64_t semihost_call(uint64_t op, uint64_t param_block);
 
+static int64_t psci_invoke(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_board.psci_method == PSCI_METHOD_SMC) {
-        __asm__ volatile(
-            "smc #0"
-            : "+r"(x0)
-            : "r"(x1), "r"(x2), "r"(x3)
-            : "memory"
-        );
-        return (int64_t)x0;
+        return psci_smc(fn, a1, a2, a3);
     }
     if (g_board.psci_method == PSCI_METHOD_HVC) {
-        __asm__ volatile(
-            "hvc #0"
-            : "+r"(x0)
-            : "r"(x1), "r"(x2), "r"(x3)
-            : "memory"
-        );
-        return (int64_t)x0;
+        return psci_hvc(fn, a1, a2, a3);
     }
     return -ENOSYS;
 }
@@ -51,9 +41,7 @@ static void semihost_exit_or_halt(void) {
     /* Attempt QEMU ARM64 semihosting SYS_EXIT (exits cleanly with code 0 when
      * -semihosting-config is enabled; traps silently into halt when disabled). */
     uint64_t params[2] = { ADP_STOPPED_EXIT, 0 };
-    register uint64_t x0 __asm__("x0") = SEMIHOST_SYS_EXIT;
-    register uint64_t x1 __asm__("x1") = (uint64_t)(uintptr_t)params;
-    __asm__ volatile("hlt #0xF000" : "+r"(x0) : "r"(x1) : "memory");
+    semihost_call(SEMIHOST_SYS_EXIT, (uint64_t)(uintptr_t)params);
 
     for (;;) {
         cpu_wfi();
