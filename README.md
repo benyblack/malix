@@ -91,8 +91,8 @@ There is no display inside Docker, so `make test-desktop` runs the headless form
 **What you get**
 
 - A 1024x768 desktop: wallpaper, a top panel with a Menu button (Terminal, Files, Monitor, Exit), one task button per window and an uptime clock, windows with a title bar and a close button, and a mouse cursor.
-- Mouse: click to focus and raise, drag a title bar to move a window, click the close box to close it, click outside the menu to dismiss it, the wheel goes to the window under the pointer. Keyboard: US layout with Shift, Caps and Ctrl, Ctrl+letter as a control character, software auto-repeat; Menu → Exit or Ctrl-Alt-Backspace leaves the desktop.
-- **Terminal** (`gterm`): an 80x25 terminal running `/bin/sh` on a pseudo-terminal, with a scrollback (Shift-PgUp/PgDn), colours, scroll regions and the alternate screen, enough for `vi`, `sh` and Debian's programs.
+- Mouse: click to focus and raise, drag a title bar to move a window, click the close box to close it, click outside the menu to dismiss it, the wheel goes to the window under the pointer. Keyboard: US layout with Shift, Caps and Ctrl, Ctrl+letter as a control character, software auto-repeat; Menu → Exit or Ctrl-Alt-Backspace leaves the desktop, and a notice on the screen says so (the serial console still works, and `desktop gterm` starts it again).
+- **Terminal** (`gterm`): an 80x25 terminal running `/bin/sh` on a pseudo-terminal, with a scrollback (Shift-PgUp/PgDn), colours, scroll regions and the alternate screen, enough for `vi`, `sh` and Debian's programs. The shell's line editor takes the arrow keys (Left and Right in the line, Up and Down through the command history), Home/End, Delete, Ctrl-A and Ctrl-E; the same keys work on the serial console.
 - **Files** (`gfile`): a directory listing to navigate with the keyboard or the mouse, and a text preview pane.
 - **Monitor** (`gmon`): memory use and the process list, refreshed every second.
 - The serial console keeps working next to it: apps can be started from any shell (`gfile`, `gmon`, `gterm`), and `desktop -v` logs every routed event there, which is what the tests read.
@@ -182,7 +182,7 @@ make test-net       # Tier 2 virtio-net: ICMP ping, outbound wget, inbound httpd
 make test-gpu       # Tier 2 virtio-gpu (pinned 640x480): raycaster, rectangle blits, keyboard + tablet
 make test-usb       # Tier 2 xHCI + USB HID keyboard and tablet on /dev/input
 make test-poll-sock # Tier 2 poll(), named unix sockets, fcntl, tty ioctls, /proc/cmdline
-make test-desktop   # Desktop: windows, focus, drag, typing, close box, menu, cursor (virtio and USB input)
+make test-desktop   # Desktop: windows, focus, drag, typing and arrow keys, close box, menu, cursor (virtio and USB input)
 make test-desktop-smp # Desktop on 2 CPUs under a stream of USB input: poll wakes across CPUs, shell stays responsive
 make test-busybox   # Tier 3 unmodified Debian busybox-static
 make test-dyn       # Tier 3 unmodified Debian bash and dash, dynamically linked
