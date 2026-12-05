@@ -553,6 +553,10 @@ private final class InputReplayState {
 // mouseDown / ... into USB HID reports for the VM's keyboard and pointer.
 // The actions run on the main queue at their absolute times; when the script
 // ends the VM keeps running as a normal headless guest.
+// The replay's timers, kept for the life of the process: a dispatch source
+// must not be released while it is still armed.
+private var replayTimers: [DispatchSourceTimer] = []
+
 private func startInputReplay(view: VZVirtualMachineView, window: NSWindow, actions: [InjectAction]) {
     guard !actions.isEmpty else { return }
 
@@ -561,10 +565,20 @@ private func startInputReplay(view: VZVirtualMachineView, window: NSWindow, acti
 
     writeStderr("malix-vm: replaying \(actions.count) input action(s)\n")
     let start = DispatchTime.now()
+    // One timer per action.  asyncAfter does the same job, but the system
+    // grants a timer a leeway of a twentieth of how far ahead it was armed,
+    // and every action here is armed at once at the start: a replay ran that
+    // far behind its script, 3 s late into a minute.  A leeway of a
+    // millisecond keeps the schedule.
     for action in actions {
-        DispatchQueue.main.asyncAfter(deadline: start + action.time) {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: start + action.time, repeating: .never, leeway: .milliseconds(1))
+        timer.setEventHandler {
             perform(action, view: view, window: window, state: state)
+            timer.cancel()
         }
+        timer.resume()
+        replayTimers.append(timer)
     }
 }
 
