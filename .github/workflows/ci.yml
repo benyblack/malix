@@ -1,0 +1,51 @@
+# Malix built and tried on GitHub, on every push.
+#
+# make test-all as a Linux machine with no QEMU of its own runs it: the image
+# is built from the Dockerfile, and the suites run in it, on a checkout that
+# has none of the build directories a working tree keeps.  The runner is
+# arm64, because the image is built for the machine it runs on and the
+# toolchain the suites put on a disk is the container's own.  The native
+# suites, the test-vm ones, need a Mac, and are not run.
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A run ends when a newer commit lands on its branch or in its pull request:
+# the suite is long, and one of a branch at a time is enough
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-all:
+    name: make test-all
+    runs-on: ubuntu-24.04-arm
+    # A run took 29 minutes on the runner the first time and 23 the second,
+    # and the same command 22 on an Apple Silicon Mac.  Three times the
+    # longer leaves room for a slower runner and a suite grown heavier, and
+    # is short of the six hours at which GitHub ends a job
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Nothing here pushes, and the tree is mounted into the container
+          persist-credentials: false
+      - name: make test-all
+        run: |
+          set -o pipefail
+          make test-all 2>&1 | tee "$RUNNER_TEMP/test-all.log"
+      - name: The log of the run
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-all-log
+          path: ${{ runner.temp }}/test-all.log
+          if-no-files-found: ignore

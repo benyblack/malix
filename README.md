@@ -1,5 +1,7 @@
 # Malix
 
+[![CI](https://github.com/benyblack/malix/actions/workflows/ci.yml/badge.svg)](https://github.com/benyblack/malix/actions/workflows/ci.yml)
+
 A Unix/Linux-like operating system kernel and self-hosting userland written from scratch in **C** and **AArch64 assembly**, running on **QEMU `virt`** (GICv2 & GICv3, up to 4 cores), **Raspberry Pi 4B** (QEMU `raspi4b`, 4 Cortex-A72 cores, booting from an SD card image), and **natively on Apple Silicon macOS** via Apple's `Virtualization.framework`. It runs unmodified Debian 13 binaries (`busybox`, `bash`, `dash`, `python3`) and carries a C compiler, a `make` and a `tar` of its own: on Malix, `make -C /src` rebuilds the whole system, kernel and compiler included, to the bytes the build host builds. Debian's own gcc, binutils and GNU make build it there as well, to the same bytes. On a disk of its own it installs what it built: `make -C /src install`, then `reboot`, and the machine comes back in the kernel Malix built. On top of that sits a small windowing desktop with a terminal, a file manager and a system monitor.
 
 ## Capabilities
@@ -339,3 +341,5 @@ make clean-all      # Remove all board build directories
 ```
 
 `test-net` and `test-python` bind host ports (18080, 18000/18181), so run them one at a time.
+
+On GitHub, every push builds Malix and runs every suite above that runs in Docker (`.github/workflows/ci.yml`): an arm64 runner builds the image from the `Dockerfile` and runs `make test-all` in it, on a clean checkout with no build directory of an earlier day in it.  The result is the check on the commit, and the badge at the top of this page is its last run on `main`.  A run takes about half an hour there at the outside, most of it the one suite in which Debian's gcc builds Malix on Malix under emulation.  The native suites need a Mac and are not run there.
