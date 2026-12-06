@@ -922,7 +922,7 @@ static int64_t do_readlinkat(struct proc *p, int dirfd, uint64_t path_va,
             fs_inode_put(in);
             return -EINVAL; /* regular files are not readable links */
         }
-        ssize_t n = fs_read_inode(in, 0, tmp, sizeof(tmp) - 1);
+        ssize_t n = fs_readlink(in, tmp, sizeof(tmp) - 1);
         fs_inode_put(in);
         if (n < 0) {
             return -EIO;
@@ -1574,12 +1574,15 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     }
 
     case LNR_SYMLINKAT: {
-        struct inode *base = dirfd_base(p, (int)a0);
+        /* symlinkat(target, newdirfd, linkpath): a symlink in the ramfs, the
+         * target being what it holds.  A mounted file system has none, as
+         * ext2 here has not; zlib's build makes two for its shared library */
         char target[PATH_MAX];
         char linkpath[PATH_MAX];
+        if (copy_str_from_user(p, target, a0, sizeof(target)) < 0) { ret = -EFAULT; break; }
+        struct inode *base = dirfd_base(p, (int)a1);
         if (!base) { ret = -EBADF; break; }
-        if (copy_str_from_user(p, target, a1, sizeof(target)) < 0) { ret = -EFAULT; break; }
-        if (copy_str_from_user(p, linkpath, a3, sizeof(linkpath)) < 0) { ret = -EFAULT; break; }
+        if (copy_str_from_user(p, linkpath, a2, sizeof(linkpath)) < 0) { ret = -EFAULT; break; }
         ret = fs_symlink(base, target, linkpath);
         break;
     }

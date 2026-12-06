@@ -120,9 +120,10 @@ struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
 void          fs_inode_put(struct inode *in);
 struct inode *fs_resolve(struct inode *cwd, const char *path);
-/* Like fs_resolve but a symlink is not followed (ELOOP is not returned;
- * the FT_LNK inode itself is returned). */
+/* Like fs_resolve but the last name of the path is not followed through a
+ * symlink: the FT_LNK inode itself is returned. */
 struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path);
+ssize_t       fs_readlink(struct inode *in, char *buf, size_t bufsz);
 struct vfs_mount *vfs_get_mount(const char *mountpoint);
 int           fs_get_path(struct inode *dir, char *buf, size_t size);
 

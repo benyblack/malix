@@ -517,10 +517,47 @@ struct inode *fs_resolve(struct inode *cwd, const char *path) {
 }
 
 struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
+    /* The path to the last name is taken as any path is, links followed;
+     * the last name is taken for what it is, a link included, and is what
+     * lstat, readlink and stat with AT_SYMLINK_NOFOLLOW ask for */
     spin_lock(&fs_lock);
-    struct inode *in = resolve_locked(cwd, path, 0);
+    struct inode *in = NULL;
+    char canon[PATH_MAX];
+    if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
+        spin_unlock(&fs_lock);
+        return NULL;
+    }
+    const char *rel = "";
+    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    if (mnt) {
+        /* a mounted file system's lookup follows nothing, and ext2 keeps a
+         * link as the file the disk was made of it */
+        if (mnt->ops && mnt->ops->lookup && mnt->ops->lookup(mnt, rel, &in) == 0) {
+            in = attach_mount_inode_locked(mnt, rel, in);
+        }
+    } else if (strcmp(canon, "/") == 0) {
+        in = inode_get_locked(root_inode);
+    } else {
+        char leaf[NAME_MAX];
+        struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
+        if (parent && parent->type == FT_DIR) {
+            struct inode *child = find_child(parent, leaf);
+            if (child) {
+                in = inode_get_locked(child);
+            }
+        }
+    }
     spin_unlock(&fs_lock);
     return in;
+}
+
+/* What a symlink holds, its target: what readlink tells of it.  Returns the
+ * length of it, or a negative errno */
+ssize_t fs_readlink(struct inode *in, char *buf, size_t bufsz) {
+    spin_lock(&fs_lock);
+    ssize_t n = symlink_target_locked(in, buf, bufsz);
+    spin_unlock(&fs_lock);
+    return n;
 }
 
 /* Ramfs writes go through the unified page cache: each 4 KiB page is created
