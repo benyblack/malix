@@ -156,7 +156,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         selfhost selfhost-stage test-selfhost-kernel test-selfhost-vm vm-gui-selfhost \
-        test-selfhost test-vm-selfhost test-toolchain test-gcc-build \
+        test-selfhost test-vm-selfhost test-toolchain test-gcc-build test-reboot-host \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
@@ -241,6 +241,11 @@ test-toolchain: docker-ensure
 # the image boots.  The build takes eleven minutes under emulation
 test-gcc-build: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-gcc-build
+
+# A reboot asked of the host (reboot=host): the kernel says so on the
+# console and waits; with no host coming, the firmware's reset follows
+test-reboot-host: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-reboot-host
 
 test-vm-full: vm-build
 	python3 scripts/test_vm_full.py
@@ -386,6 +391,12 @@ test-vm-selfhost:
 test-vm-full:
 	python3 scripts/test_vm_full.py
 
+# The kernel's side of a restart asked of the host (reboot=host), under QEMU
+# with -no-reboot, where the firmware's reset ends the machine: the words
+# come at once, the reset three seconds after them
+test-reboot-host: $(KERNEL_ELF)
+	python3 scripts/test_reboot_host.py $(KERNEL_ELF)
+
 run: $(KERNEL_ELF)
 	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."
 	$(QEMU) $(QEMU_FLAGS) -kernel $(KERNEL_ELF)
@@ -519,7 +530,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-reboot-host test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
