@@ -156,6 +156,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         selfhost selfhost-stage test-selfhost-kernel test-selfhost-vm vm-gui-selfhost \
+        test-selfhost test-vm-selfhost \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
@@ -217,6 +218,19 @@ test-selfhost-vm: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz selfhost
 	$(MAKE) -C tools/malix-vm
 	python3 scripts/test_vm.py build/malix-vm build-selfhost-applevz/src/out/malix.img
+
+# Malix builds all of Malix on Malix, under QEMU: booted from the default
+# image, make -C /src builds the kernel, the library and every program, to
+# the bytes the host builds from the same tree
+test-selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=virt test-selfhost
+
+# The same natively on Apple Silicon, where it is quick, and the fixed
+# point: the image Malix built boots and builds the same bytes again
+test-vm-selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_selfhost.py
 
 test-vm-full: vm-build
 	python3 scripts/test_vm_full.py
@@ -306,7 +320,7 @@ test-sdcard: docker-ensure
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
-		$(MAKE) test-vm test-vm-full; \
+		$(MAKE) test-vm test-vm-full test-vm-selfhost; \
 	fi
 
 clean:
@@ -353,6 +367,11 @@ test-selfhost-vm:
 	$(MAKE) BOARD=applevz selfhost
 	$(MAKE) -C tools/malix-vm
 	python3 scripts/test_vm.py build/malix-vm build-selfhost-applevz/src/out/malix.img
+
+test-vm-selfhost:
+	$(MAKE) BOARD=applevz build selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_selfhost.py
 
 test-vm-full:
 	python3 scripts/test_vm_full.py
@@ -490,7 +509,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -632,6 +651,15 @@ SELFHOST_TESTS := test test-vmjob test-smp test-ext2 test-net test-gpu test-desk
 
 test-selfhost-kernel: selfhost
 	$(MAKE) KERNEL_ELF=$(SELFHOST_ELF) KERNEL_IMG=$(SELFHOST_IMG) $(SELFHOST_TESTS)
+
+# The claim itself.  The default image carries the tree in /src, the tools
+# in /bin and the runtime objects in /lib/mcc.  Booted with a disk, it runs
+# make -C /src, and builds the kernel, the library and every program with
+# /bin/mcc, to the bytes the host builds from the tree (selfhost, above).
+# The image it built is read back from the disk and booted through the
+# smoke suite.  Under emulation the build takes a quarter of a minute
+test-selfhost: build selfhost
+	python3 scripts/test_selfhost.py $(KERNEL_ELF) $(SELFHOST_SRC)/out
 
 # --- Kernel ---
 

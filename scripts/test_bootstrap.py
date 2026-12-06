@@ -40,7 +40,7 @@ import time
 import tty
 
 BOOT_TIMEOUT = 60
-SELFHOST_TIMEOUT = 3600  # the self-compiles are TCG-slow (~1 and ~4 minutes)
+SELFHOST_TIMEOUT = 3600  # ten seconds each under emulation; the rest is room for a slow host
 CMD_TIMEOUT = 300
 
 # (program, args, comparison, setup, observe): the setup command runs before
