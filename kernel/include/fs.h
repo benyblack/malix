@@ -7,7 +7,12 @@
 #define MAX_FILES        128
 #define MAX_PIPES        16
 #define MAX_MOUNTS       16
-#define PIPE_BUF_SIZE    1024
+/* What a pipe holds, as a pipe does on Linux: sixteen pages, taken when the
+ * pipe is made and given back when its last end is closed.  Debian's dash
+ * writes a here document of up to 4096 bytes into a pipe without forking a
+ * writer for it, and waits for ever on a pipe that takes less */
+#define PIPE_BUF_SIZE    65536U
+#define PIPE_PAGES       16
 
 struct inode;
 struct vfs_mount;
@@ -83,7 +88,7 @@ struct inode {
 
 struct pipe {
     bool     used;
-    uint8_t  buf[PIPE_BUF_SIZE];
+    uint8_t *pages[PIPE_PAGES]; /* what it holds, a page at a time */
     uint32_t rpos;
     uint32_t wpos;
     uint32_t readers;

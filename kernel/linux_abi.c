@@ -169,6 +169,12 @@
 #define LNR_IO_URING_SETUP  425
 #define LNR_CLONE3          435
 #define LNR_CLOSE_RANGE     436
+#define LNR_FCHMODAT2       452
+#define LNR_SPLICE          76
+
+/* splice(2) flags */
+#define LINUX_SPLICE_F_MOVE 0x1U
+#define LINUX_SPLICE_F_MORE 0x4U
 
 /* Linux ioctl commands (measured from glibc 2.41 on aarch64) */
 #define LINUX_TCGETS        0x5401U
@@ -213,6 +219,7 @@
 
 #define LINUX_AT_FDCWD      (-100)
 #define LINUX_AT_EMPTY_PATH 0x1000U
+#define LINUX_AT_SYMLINK_NOFOLLOW 0x100U
 #define LINUX_AT_REMOVEDIR  0x200U
 #define LINUX_UTIME_NOW     0x3FFFFFFFUL
 #define LINUX_UTIME_OMIT    0x3FFFFFFEUL
@@ -938,6 +945,40 @@ static int64_t do_readlinkat(struct proc *p, int dirfd, uint64_t path_va,
     return copy_to_user(p, buf_va, target, len) < 0 ? -EFAULT : (int64_t)len;
 }
 
+/* fchmodat(dirfd, path, mode, flags): the permission bits of a file, or
+ * with an empty path and AT_EMPTY_PATH those of what the descriptor has
+ * open.  AT_SYMLINK_NOFOLLOW asks for a symlink's own bits: no file system
+ * here keeps those, and Linux declines them for one that cannot */
+static int64_t do_fchmodat(struct proc *p, int dirfd, uint64_t path_va, uint32_t mode,
+                           uint64_t flags) {
+    char path[PATH_MAX];
+    if (copy_str_from_user(p, path, path_va, sizeof(path)) < 0) {
+        return -EFAULT;
+    }
+    if (path[0] == '\0' && (flags & LINUX_AT_EMPTY_PATH)) {
+        if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) {
+            return -EBADF;
+        }
+        return fs_fchmod(proc_get_file(p, dirfd), mode);
+    }
+    struct inode *base = dirfd_base(p, dirfd);
+    if (!base) {
+        return -EBADF;
+    }
+    if (flags & LINUX_AT_SYMLINK_NOFOLLOW) {
+        struct inode *in = fs_resolve_nofollow(base, path);
+        if (!in) {
+            return -ENOENT;
+        }
+        bool is_link = (in->type == FT_LNK);
+        fs_inode_put(in);
+        if (is_link) {
+            return -EOPNOTSUPP;
+        }
+    }
+    return fs_chmod(base, path, mode);
+}
+
 /* --- poll/pselect/ppoll/epoll true-blocking readiness engine --- */
 
 struct linux_pollfd {
@@ -1438,10 +1479,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = 0; /* locks granted immediately, never blocking */
             break;
         case LINUX_F_SETPIPE_SZ:
-            ret = 1024; /* fixed pipe capacity */
+            ret = PIPE_BUF_SIZE; /* one capacity, that of every pipe */
             break;
         case LINUX_F_GETPIPE_SZ:
-            ret = 1024;
+            ret = PIPE_BUF_SIZE;
             break;
         default:
             ret = -EINVAL;
@@ -1787,6 +1828,39 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         ret = do_readlinkat(p, (int)a0, a1, a2, (size_t)a3);
         break;
 
+    case LNR_SPLICE: {
+        /* splice(fd_in, off_in, fd_out, off_out, len, flags): what one
+         * descriptor has read moved to another through the kernel, a page
+         * at a time, with one of the two a pipe, as Linux has it.  grep
+         * passes the rest of a pipe on this way.  The flags are the two
+         * hints, MOVE and MORE; an offset given, the gift of pages, or two
+         * descriptors that are no pipe, Linux refuses with EINVAL, and so
+         * does this */
+        if (a1 != 0 || a3 != 0 || (a5 & ~(LINUX_SPLICE_F_MOVE | LINUX_SPLICE_F_MORE))) {
+            ret = -EINVAL;
+            break;
+        }
+        struct file *fin = (a0 < NOFILE) ? proc_get_file(p, (int)a0) : NULL;
+        struct file *fout = (a2 < NOFILE) ? proc_get_file(p, (int)a2) : NULL;
+        if (!fin || !fout) { ret = -EBADF; break; }
+        if ((fin->type == FT_PIPE && fin->pipe_write) ||
+            (fout->type == FT_PIPE && !fout->pipe_write) ||
+            (fin->type != FT_PIPE && fout->type != FT_PIPE)) {
+            ret = -EINVAL;
+            break;
+        }
+        if (a4 == 0) { ret = 0; break; }
+        uint8_t *page = palloc();
+        if (!page) { ret = -ENOMEM; break; }
+        ssize_t n = fs_read(fin, page, a4 > PAGE_SIZE ? PAGE_SIZE : (size_t)a4);
+        if (n > 0) {
+            n = fs_write(fout, page, (size_t)n);
+        }
+        pfree(page);
+        ret = n;
+        break;
+    }
+
     case LNR_NEWFSTATAT: {
         int dirfd = (int)a0;
         char path[PATH_MAX];
@@ -2017,22 +2091,18 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
-    case LNR_FCHMODAT: {
-        /* fchmodat(dirfd, path, mode, flags): chmod, or with an empty path
-         * and AT_EMPTY_PATH the descriptor's own file */
-        int dirfd = (int)a0;
-        char path[PATH_MAX];
-        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
-        if (path[0] == '\0' && (a3 & LINUX_AT_EMPTY_PATH)) {
-            if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
-            ret = fs_fchmod(proc_get_file(p, dirfd), (uint32_t)a2);
-            break;
-        }
-        struct inode *base = dirfd_base(p, dirfd);
-        if (!base) { ret = -EBADF; break; }
-        ret = fs_chmod(base, path, (uint32_t)a2);
+    case LNR_FCHMODAT:
+        ret = do_fchmodat(p, (int)a0, a1, (uint32_t)a2, 0);
         break;
-    }
+
+    case LNR_FCHMODAT2:
+        /* fchmodat2(dirfd, path, mode, flags): fchmodat with a flags word.
+         * glibc's chmod asks for it first, and GNU tar sets the bits of
+         * every file it unpacks.  A flag Linux does not know is refused, as
+         * it refuses it */
+        if (a3 & ~(LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW)) { ret = -EINVAL; break; }
+        ret = do_fchmodat(p, (int)a0, a1, (uint32_t)a2, a3);
+        break;
 
     case LNR_EXIT:
         /* exit(2): terminate just the calling thread */
