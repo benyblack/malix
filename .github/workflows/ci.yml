@@ -5,8 +5,7 @@
 # has none of the build directories a working tree keeps.  The runner is
 # arm64, because the image is built for the machine it runs on and the
 # toolchain the suites put on a disk is the container's own.  The native
-# suites (test-vm, test-vm-full, test-vm-selfhost) need a Mac, and are not
-# run.
+# suites, the test-vm ones, need a Mac, and are not run.
 name: CI
 
 on:
