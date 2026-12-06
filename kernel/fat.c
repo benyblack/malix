@@ -565,6 +565,9 @@ static struct inode *fat_make_inode(struct vfs_mount *mnt,
     in->ephemeral = true;
     in->mount     = mnt;
     in->fs_priv   = ki;
+    /* The boot partition is read-only, and says of a file no permission
+     * bits: so its files are 0444 and its directories 0555 */
+    in->mode      = ki->is_dir ? 0555 : 0444;
 
     const char *base = "boot";
     if (relpath && relpath[0] != '\0') {

@@ -8079,7 +8079,11 @@ static void write_object(char *path) {
 
     bb_put(&out, shdrs.data, shdrs.len);
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    /* an object is 0644, an executable 0755: said here, and not left to
+     * whatever a mode that is not passed comes to.  The bits go into the
+     * archive an image is built from, and an image built on Malix must be
+     * the one built on the host */
+    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
@@ -9111,7 +9115,7 @@ static void ld_write_exec(char *path) {
         out.data[i] = ehdr[i];
     }
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
@@ -9375,8 +9379,8 @@ static void ld_pad(struct ByteBuf *out, size_t to) {
     }
 }
 
-static void ld_write_file(char *path, uint8_t *data, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+static void ld_write_file(char *path, uint8_t *data, size_t len, uint32_t mode) {
+    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
@@ -9679,7 +9683,7 @@ static void ld_kernel_write(char *elf_path) {
     bb_write_le(sh + 48, 8, 1);
     bb_put(&out, shdrs, (size_t)nsections * 64);
     bb_write_le(out.data + 40, 8, shoff);
-    ld_write_file(elf_path, out.data, out.len);
+    ld_write_file(elf_path, out.data, out.len, 0755);
 
     /* the image: from the first byte of the kernel to the end of the last
      * section that has bytes, the gaps zero */
@@ -9694,7 +9698,7 @@ static void ld_kernel_write(char *elf_path) {
         ld_pad(&img, data->va - base);
         ld_put(&img, data->buf.data, data->buf.len);
     }
-    ld_write_file(ld_kernel_sibling(elf_path, (char *)".img"), img.data, img.len);
+    ld_write_file(ld_kernel_sibling(elf_path, (char *)".img"), img.data, img.len, 0755);
 
     /* the map, by address */
     for (int i = 1; i < nldmap; i++) {
@@ -9726,7 +9730,7 @@ static void ld_kernel_write(char *elf_path) {
         bb_put(&map, (uint8_t *)m->name, strlen(m->name));
         bb_put8(&map, '\n');
     }
-    ld_write_file(ld_kernel_sibling(elf_path, (char *)".map"), map.data, map.len);
+    ld_write_file(ld_kernel_sibling(elf_path, (char *)".map"), map.data, map.len, 0644);
 }
 
 static void link_kernel(char **inputs, int ninputs, char *out_path) {
@@ -13689,7 +13693,7 @@ static void asm_write_object(char *path) {
         bb_put64(&out, entsize);
     }
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }

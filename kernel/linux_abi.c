@@ -200,6 +200,8 @@
 #define LINUX_AT_FDCWD      (-100)
 #define LINUX_AT_EMPTY_PATH 0x1000U
 #define LINUX_AT_REMOVEDIR  0x200U
+#define LINUX_UTIME_NOW     0x3FFFFFFFUL
+#define LINUX_UTIME_OMIT    0x3FFFFFFEUL
 #define LINUX_ENOTTY        25
 
 #define LINUX_S_IFMT        0170000U
@@ -440,20 +442,34 @@ static struct inode *dirfd_base(struct proc *p, int dirfd) {
     return NULL;
 }
 
-static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
-                                uint32_t size, uint64_t mtime_s,
-                                uint16_t dev_major, uint16_t dev_minor);
-static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
-                                 uint32_t size, uint64_t mtime_s,
-                                 uint16_t dev_major, uint16_t dev_minor);
-
-static void fill_linux_stat(struct linux_stat *lst, uint32_t type, uint32_t ino,
-                            uint32_t size, uint64_t mtime_s) {
-    fill_linux_stat_dev(lst, type, ino, size, mtime_s, 0, 0);
+/* What a descriptor has open that is no file of a file system is taken to
+ * have, a pipe, a socket or a terminal: there is no file to carry its bits.
+ * A file has its own, as it was given, and 0 is one of them */
+static uint32_t linux_anon_bits(uint32_t type) {
+    switch (type) {
+    case FT_PIPE: return 0600U;
+    case FT_SOCK: return 0666U;
+    default:      return 0755U;
+    }
 }
 
+static uint32_t linux_file_kind(uint32_t type) {
+    switch (type) {
+    case FT_DIR:  return LINUX_S_IFDIR;
+    case FT_DEV:  return LINUX_S_IFCHR;
+    case FT_TTY:  return LINUX_S_IFCHR;
+    case FT_PIPE: return LINUX_S_IFIFO;
+    case FT_SOCK: return LINUX_S_IFSOCK;
+    case FT_LNK:  return LINUX_S_IFLNK;
+    default:      return LINUX_S_IFREG;
+    }
+}
+
+/* A file's mode and its time of last change, as Linux tells them of it: the
+ * kind of the file, the bits it was given, and the one time Malix keeps put
+ * to the three (and the fourth, statx's) */
 static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
-                                uint32_t size, uint64_t mtime_s,
+                                uint32_t size, uint32_t mode, uint64_t mtime_ns,
                                 uint16_t dev_major, uint16_t dev_minor) {
     memset(lst, 0, sizeof(*lst));
     lst->st_dev     = 1;
@@ -462,66 +478,49 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
     lst->st_size    = (int64_t)size;
     lst->st_blksize = PAGE_SIZE;
     lst->st_blocks  = (int64_t)((size + 511U) / 512U);
-    lst->st_mtime_sec  = (int64_t)mtime_s;
-    lst->st_atime_sec  = (int64_t)mtime_s;
-    lst->st_ctime_sec  = (int64_t)mtime_s;
+    /* one time for the three Linux keeps: Malix records the last change */
+    int64_t sec = (int64_t)(mtime_ns / 1000000000UL);
+    int64_t nsec = (int64_t)(mtime_ns % 1000000000UL);
+    lst->st_mtime_sec  = sec;
+    lst->st_mtime_nsec = nsec;
+    lst->st_atime_sec  = sec;
+    lst->st_atime_nsec = nsec;
+    lst->st_ctime_sec  = sec;
+    lst->st_ctime_nsec = nsec;
+    lst->st_mode = linux_file_kind(type) | (mode & 07777U);
     switch (type) {
     case FT_DIR:
-        lst->st_mode  = LINUX_S_IFDIR | 0755U;
         lst->st_nlink = 2;
         break;
     case FT_DEV:
-        lst->st_mode  = LINUX_S_IFCHR | 0666U;
+    case FT_TTY:
         if (dev_major != 0 || dev_minor != 0) {
             lst->st_rdev = ((uint64_t)dev_major << 8) | dev_minor;
         } else {
             lst->st_rdev = 0x0501;
         }
         break;
-    case FT_PIPE:
-        lst->st_mode  = LINUX_S_IFIFO | 0600U;
-        break;
-    case FT_SOCK:
-        lst->st_mode  = LINUX_S_IFSOCK | 0666U;
-        break;
-    case FT_LNK:
-        lst->st_mode  = LINUX_S_IFLNK | 0777U;
-        break;
     default:
-        lst->st_mode  = LINUX_S_IFREG | 0755U;
         break;
     }
-}
-
-static void fill_linux_statx(struct linux_statx *sx, uint32_t type, uint32_t ino,
-                             uint32_t size, uint64_t mtime_s) {
-    fill_linux_statx_dev(sx, type, ino, size, mtime_s, 0, 0);
 }
 
 static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
-                                 uint32_t size, uint64_t mtime_s,
+                                 uint32_t size, uint32_t mode, uint64_t mtime_ns,
                                  uint16_t dev_major, uint16_t dev_minor) {
     memset(sx, 0, sizeof(*sx));
-    uint32_t mode;
-    switch (type) {
-    case FT_DIR:  mode = LINUX_S_IFDIR | 0755U; break;
-    case FT_DEV:  mode = LINUX_S_IFCHR | 0666U; break;
-    case FT_PIPE: mode = LINUX_S_IFIFO | 0600U; break;
-    case FT_SOCK: mode = LINUX_S_IFSOCK | 0666U; break;
-    case FT_LNK:  mode = LINUX_S_IFLNK | 0777U; break;
-    default:      mode = LINUX_S_IFREG | 0755U; break;
-    }
+    uint32_t kind = linux_file_kind(type);
     sx->stx_mask            = STATX_BASIC_STATS | STATX_BTIME;
     sx->stx_blksize         = PAGE_SIZE;
     sx->stx_attributes_mask = 0;
     sx->stx_nlink           = (type == FT_DIR) ? 2 : 1;
-    sx->stx_mode            = (uint16_t)mode;
+    sx->stx_mode            = (uint16_t)(kind | (mode & 07777U));
     sx->stx_ino             = ino ? ino : 1;
     sx->stx_size            = size;
     sx->stx_blocks          = (size + 511U) / 512U;
     sx->stx_dev_major       = 0;
     sx->stx_dev_minor       = 1;
-    if (type == FT_DEV) {
+    if (type == FT_DEV || type == FT_TTY) {
         sx->stx_rdev_major = dev_major;
         sx->stx_rdev_minor = dev_minor;
         if (dev_major == 0 && dev_minor == 0) {
@@ -529,18 +528,43 @@ static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t
             sx->stx_rdev_minor = 1;
         }
     }
-    sx->stx_atime.tv_sec  = (int64_t)mtime_s;
-    sx->stx_btime.tv_sec  = (int64_t)mtime_s;
-    sx->stx_ctime.tv_sec  = (int64_t)mtime_s;
-    sx->stx_mtime.tv_sec  = (int64_t)mtime_s;
+    int64_t sec = (int64_t)(mtime_ns / 1000000000UL);
+    int64_t nsec = (int64_t)(mtime_ns % 1000000000UL);
+    sx->stx_atime.tv_sec  = sec;
+    sx->stx_atime.tv_nsec = nsec;
+    sx->stx_btime.tv_sec  = sec;
+    sx->stx_btime.tv_nsec = nsec;
+    sx->stx_ctime.tv_sec  = sec;
+    sx->stx_ctime.tv_nsec = nsec;
+    sx->stx_mtime.tv_sec  = sec;
+    sx->stx_mtime.tv_nsec = nsec;
 }
 
 /* --- time --- */
 
 static void ts_realtime(struct linux_timespec *ts) {
-    uint64_t ms = timer_uptime_ms();
-    ts->tv_sec  = (int64_t)timer_walltime_s();
-    ts->tv_nsec = (int64_t)((ms % 1000UL) * 1000000UL);
+    uint64_t ns = timer_walltime_ns();
+    ts->tv_sec  = (int64_t)(ns / 1000000000UL);
+    ts->tv_nsec = (int64_t)(ns % 1000000000UL);
+}
+
+/* What a descriptor has open, for stat: a file has the bits and the time it
+ * was given, and a terminal the number of its device; a pipe, a socket or
+ * an epoll has its kind's, and now */
+static void stat_of_file(struct linux_stat *lst, const struct file *f) {
+    const struct inode *in = f->inode;
+    fill_linux_stat_dev(lst, f->type, in ? in->ino : 1, in ? in->size : 0,
+                        in ? in->mode : linux_anon_bits(f->type),
+                        in ? in->mtime_ns : timer_walltime_ns(),
+                        in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
+}
+
+static void statx_of_file(struct linux_statx *sx, const struct file *f) {
+    const struct inode *in = f->inode;
+    fill_linux_statx_dev(sx, f->type, in ? in->ino : 1, in ? in->size : 0,
+                         in ? in->mode : linux_anon_bits(f->type),
+                         in ? in->mtime_ns : timer_walltime_ns(),
+                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
 }
 
 static void ts_monotonic(struct linux_timespec *ts) {
@@ -1515,7 +1539,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         char path[PATH_MAX];
         if (!base) { ret = -EBADF; break; }
         if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
-        ret = fs_mkdir(base, path);
+        ret = fs_mkdir(base, path, (uint32_t)a2 & ~proc_get_umask(p));
         break;
     }
 
@@ -1601,7 +1625,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             }
         }
         int err = 0;
-        struct file *f = fs_open(base, path, mflags, &err);
+        /* a new file gets the mode the program gives, less the umask, as on Linux */
+        struct file *f = fs_open(base, path, mflags, (uint32_t)a3 & ~proc_get_umask(p), &err);
         if (!f) {
             ret = err;
             break;
@@ -1752,10 +1777,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         struct linux_stat lst;
         if (path[0] == '\0' && (a3 & LINUX_AT_EMPTY_PATH)) {
             if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
-            struct file *f = proc_get_file(p, dirfd);
-            fill_linux_stat(&lst, f->type, f->inode ? f->inode->ino : 1,
-                            f->inode ? f->inode->size : 0,
-                            f->inode ? inode_mtime_s(f->inode) : timer_walltime_s());
+            stat_of_file(&lst, proc_get_file(p, dirfd));
         } else {
             struct inode *base = dirfd_base(p, dirfd);
             if (!base) { ret = -EBADF; break; }
@@ -1766,8 +1788,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_stat_dev(&lst, in->type, in->ino, in->size,
-                                inode_mtime_s(in), in->rdev_major, in->rdev_minor);
+            fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->mode, in->mtime_ns,
+                                in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a2, &lst, sizeof(lst)) < 0 ? -EFAULT : 0;
@@ -1777,11 +1799,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_FSTAT: {
         int fd = (int)a0;
         if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
-        struct file *f = proc_get_file(p, fd);
         struct linux_stat lst;
-        fill_linux_stat(&lst, f->type, f->inode ? f->inode->ino : 1,
-                        f->inode ? f->inode->size : 0,
-                        f->inode ? inode_mtime_s(f->inode) : timer_walltime_s());
+        stat_of_file(&lst, proc_get_file(p, fd));
         ret = copy_to_user(p, a1, &lst, sizeof(lst)) < 0 ? -EFAULT : 0;
         break;
     }
@@ -1791,13 +1810,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
         struct linux_statx sx;
-        uint64_t mtime = timer_walltime_s();
         if (path[0] == '\0' && (a2 & LINUX_AT_EMPTY_PATH)) {
             if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
-            struct file *f = proc_get_file(p, dirfd);
-            mtime = f->inode ? inode_mtime_s(f->inode) : mtime;
-            fill_linux_statx(&sx, f->type, f->inode ? f->inode->ino : 1,
-                             f->inode ? f->inode->size : 0, mtime);
+            statx_of_file(&sx, proc_get_file(p, dirfd));
         } else {
             struct inode *base = dirfd_base(p, dirfd);
             if (!base) { ret = -EBADF; break; }
@@ -1808,8 +1823,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_statx_dev(&sx, in->type, in->ino, in->size,
-                                 inode_mtime_s(in), in->rdev_major, in->rdev_minor);
+            fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->mode, in->mtime_ns,
+                                 in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a4, &sx, sizeof(sx)) < 0 ? -EFAULT : 0;
@@ -1891,9 +1906,42 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
-    case LNR_UTIMENSAT:
-        ret = 0; /* timestamps accepted but not tracked per-file (documented) */
+    case LNR_UTIMENSAT: {
+        /* utimensat(dirfd, path, times, flags): the time of the last change
+         * set, to the nanosecond.  Malix keeps one time for a file and not
+         * three, so it is the second of the two, the time of modification,
+         * that is taken.  A null times is now for both; UTIME_OMIT in the
+         * field leaves the time as it is; UTIME_NOW sets it.  A null path is
+         * the descriptor's own file, which is futimens */
+        int dirfd = (int)a0;
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
+        uint64_t when = timer_walltime_ns();
+        if (a2 != 0) {
+            struct linux_timespec times[2];
+            if (copy_from_user(p, times, a2, sizeof(times)) < 0) { ret = -EFAULT; break; }
+            int64_t nsec = times[1].tv_nsec;
+            if (nsec == (int64_t)LINUX_UTIME_OMIT) {
+                break;
+            }
+            if (nsec != (int64_t)LINUX_UTIME_NOW) {
+                if (times[1].tv_sec < 0 || nsec < 0 || nsec >= 1000000000LL) {
+                    ret = -EINVAL;
+                    break;
+                }
+                when = (uint64_t)times[1].tv_sec * 1000000000UL + (uint64_t)nsec;
+            }
+        }
+        if (path[0] == '\0') {
+            if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
+            ret = fs_futime(proc_get_file(p, dirfd), when);
+            break;
+        }
+        struct inode *base = dirfd_base(p, dirfd);
+        if (!base) { ret = -EBADF; break; }
+        ret = fs_utime(base, path, when);
         break;
+    }
 
     case LNR_MEMBARRIER:
     case LNR_SIGNALFD4:
@@ -1905,12 +1953,35 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_FCHOWNAT:
     case LNR_FCHOWN:
-    case LNR_FCHMOD:
-    case LNR_FCHMODAT:
-        /* Single-user (root) system: ownership/mode changes are accepted
-         * no-ops */
+        /* Single-user (root) system: an ownership change is accepted as a
+         * no-op */
         ret = 0;
         break;
+
+    case LNR_FCHMOD: {
+        /* fchmod(2): the permission bits of what the descriptor has open */
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        ret = fs_fchmod(proc_get_file(p, fd), (uint32_t)a1);
+        break;
+    }
+
+    case LNR_FCHMODAT: {
+        /* fchmodat(dirfd, path, mode, flags): chmod, or with an empty path
+         * and AT_EMPTY_PATH the descriptor's own file */
+        int dirfd = (int)a0;
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
+        if (path[0] == '\0' && (a3 & LINUX_AT_EMPTY_PATH)) {
+            if (dirfd < 0 || dirfd >= NOFILE || !proc_get_file(p, dirfd)) { ret = -EBADF; break; }
+            ret = fs_fchmod(proc_get_file(p, dirfd), (uint32_t)a2);
+            break;
+        }
+        struct inode *base = dirfd_base(p, dirfd);
+        if (!base) { ret = -EBADF; break; }
+        ret = fs_chmod(base, path, (uint32_t)a2);
+        break;
+    }
 
     case LNR_EXIT:
         /* exit(2): terminate just the calling thread */

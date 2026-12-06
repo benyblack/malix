@@ -798,7 +798,15 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
     }
 
     uint64_t sp = USER_STACK_TOP;
-    uint64_t argv_vas[EXEC_MAX_ARGC + 1];
+    /* The argument pointers go on the heap: this is the deepest chain of
+     * calls a thread makes in the kernel, and a kernel stack is 32 KiB */
+    uint64_t *argv_vas = (uint64_t *)kmalloc((EXEC_MAX_ARGC + 1) * sizeof(uint64_t));
+    if (!argv_vas) {
+        mmu_destroy_user_pt(new_pt);
+        tmp_vmas_release(tmp);
+        fs_inode_put(in);
+        return -ENOMEM;
+    }
     uint64_t envp_vas[EXEC_MAX_ENVS + 1];
 
     uint64_t init_x0 = 0;
@@ -915,12 +923,14 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
     elf_commit(p, path, new_pt, tmp, entry_va, init_x0, init_x1, sp,
                max_elf_vaddr, is_linux_abi);
     p->mm->exec_inode = in; /* resolve() reference transfers to the process */
+    kfree(argv_vas);
     return 0;
 
 fail_stack:
     if (env_from_kernel) {
         exec_vec_free(&envvec);
     }
+    kfree(argv_vas);
     mmu_destroy_user_pt(new_pt);
     tmp_vmas_release(tmp);
     fs_inode_put(in);

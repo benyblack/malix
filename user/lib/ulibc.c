@@ -46,7 +46,12 @@ ssize_t write(int fd, const void *buf, size_t count) {
 }
 
 int open(const char *path, uint32_t flags) {
-    return (int)__malix_syscall(SYS_OPEN, (uint64_t)path, (uint64_t)flags, 0, 0);
+    /* A file this makes gets 0666, less the umask: 0644 as the system starts */
+    return open_mode(path, flags, 0666);
+}
+
+int open_mode(const char *path, uint32_t flags, uint32_t mode) {
+    return (int)__malix_syscall(SYS_OPEN, (uint64_t)path, (uint64_t)flags, (uint64_t)(mode & 07777), 0);
 }
 
 int close(int fd) {
@@ -62,7 +67,20 @@ int readdir(int fd, uint32_t index, struct malix_dirent *de) {
 }
 
 int mkdir(const char *path) {
-    return (int)__malix_syscall(SYS_MKDIR, (uint64_t)path, 0, 0, 0);
+    /* A directory this makes gets 0777, less the umask: 0755 as the system starts */
+    return mkdir_mode(path, 0777);
+}
+
+int mkdir_mode(const char *path, uint32_t mode) {
+    return (int)__malix_syscall(SYS_MKDIR, (uint64_t)path, (uint64_t)(mode & 07777), 0, 0);
+}
+
+int chmod(const char *path, uint32_t mode) {
+    return (int)__malix_syscall(SYS_CHMOD, (uint64_t)path, (uint64_t)(mode & 07777), 0, 0);
+}
+
+int utime(const char *path, const uint64_t *mtime_ns) {
+    return (int)__malix_syscall(SYS_UTIME, (uint64_t)path, (uint64_t)mtime_ns, 0, 0);
 }
 
 int unlink(const char *path) {
@@ -732,6 +750,11 @@ static void vdprintf(int fd, const char *fmt, va_list ap) {
         case 'u': {
             uint64_t v = is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int);
             ob_uint(&ob, v, 10, false, width, pad, left);
+            break;
+        }
+        case 'o': {
+            uint64_t v = is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int);
+            ob_uint(&ob, v, 8, false, width, pad, left);
             break;
         }
         case 'x': {

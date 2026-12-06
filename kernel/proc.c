@@ -136,6 +136,9 @@ static struct fs_ctx *fsx_create(void) {
     }
     spin_init(&fx->lock);
     fx->refcnt = 1;
+    /* A file a process makes without naming its bits is 0644 and a directory
+     * 0755, as on a Unix: the 022 that init's children inherit elsewhere */
+    fx->umask = 022;
     return fx;
 }
 

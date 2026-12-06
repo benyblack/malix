@@ -13,7 +13,11 @@ uint64_t timer_uptime_ms(void);
 
 /* Nanosecond monotonic clock from cntpct_el0/cntfrq_el0 */
 uint64_t timer_mono_ns(void);
-/* Wall-clock seconds: BUILD_EPOCH + uptime (kernel-chosen epoch) */
+/* Wall-clock time: BUILD_EPOCH + uptime (kernel-chosen epoch).  The seconds
+ * are the nanoseconds cut: one clock for a file's time and for the time of
+ * day, so that the two agree and neither runs backwards at the turn of a
+ * second */
+uint64_t timer_walltime_ns(void);
 uint64_t timer_walltime_s(void);
 
 /* Fast non-blocking PRNG (xorshift64, seeded from cntpct_el0) */

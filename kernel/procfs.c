@@ -245,6 +245,10 @@ static struct inode *procfs_alloc_inode(struct vfs_mount *mnt, enum procfs_kind 
     in->ephemeral = true;
     in->mount     = mnt;
     in->fs_priv   = pn;
+    /* /proc is read-only, and its files are made as they are looked up: so
+     * they are 0444 and its directories 0555, and their time is now */
+    in->mode      = (type == FT_DIR) ? 0555 : 0444;
+    in->mtime_ns  = timer_walltime_ns();
     strncpy(in->name, name, NAME_MAX - 1);
     in->name[NAME_MAX - 1] = '\0';
     return in;

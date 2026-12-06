@@ -20,10 +20,21 @@ void         msleep(uint64_t ms);
 ssize_t      read(int fd, void *buf, size_t count);
 ssize_t      write(int fd, const void *buf, size_t count);
 int          open(const char *path, uint32_t flags);
+/* open with what a new file gets, its permission bits, less the umask: the
+ * open above gives 0666, so a file is 0644 as the system starts with its
+ * umask of 022.  An executable is made with 0755 and an archive with 0644 */
+int          open_mode(const char *path, uint32_t flags, uint32_t mode);
 int          close(int fd);
+/* What a file is: its kind, its size, its permission bits and the time of
+ * its last change to the nanosecond (<malix/syscall.h>) */
 int          stat(const char *path, struct malix_stat *st);
 int          readdir(int fd, uint32_t index, struct malix_dirent *de);
 int          mkdir(const char *path);
+int          mkdir_mode(const char *path, uint32_t mode);   /* mkdir gives 0777 */
+int          chmod(const char *path, uint32_t mode);
+/* The time of a file's last change, in nanoseconds since the epoch, or now
+ * when MTIME_NS is NULL: what touch and a tool that keeps times use */
+int          utime(const char *path, const uint64_t *mtime_ns);
 int          unlink(const char *path);
 int          chdir(const char *path);
 int          getcwd(char *buf, size_t size);

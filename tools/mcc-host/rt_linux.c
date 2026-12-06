@@ -73,8 +73,9 @@ void _exit(int code) {
     }
 }
 
-/* open with the Malix/Linux flag values */
-int open(const char *path, uint32_t flags, ...) {
+/* open with what a new file gets, its permission bits: the mode goes to
+ * Linux as it is, for the host's umask to take from it */
+int open_mode(const char *path, uint32_t flags, uint32_t mode) {
     long hflags = (long)(flags & 3u);
     if (flags & 0x40u) {
         hflags |= 0x40;
@@ -88,7 +89,14 @@ int open(const char *path, uint32_t flags, ...) {
     if (flags & 0x400u) {
         hflags |= 0x400;
     }
-    return (int)sys_call(SYS_OPENAT, -100L, (long)path, hflags, 0644L, 0, 0);
+    return (int)sys_call(SYS_OPENAT, -100L, (long)path, hflags, (long)(mode & 07777u), 0, 0);
+}
+
+/* open with the Malix/Linux flag values.  A file this makes gets 0666 less
+ * the umask, as the open of Malix's library gives it: the same number goes
+ * to Linux, and the host's umask takes its share */
+int open(const char *path, uint32_t flags, ...) {
+    return open_mode(path, flags, 0666u);
 }
 
 /* ---- heap: simple brk-bump allocator (mcc never frees live data) ---- */

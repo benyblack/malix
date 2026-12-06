@@ -102,43 +102,56 @@ int64_t sys_exec_impl(struct proc *p, uint64_t path_va, uint64_t argv_va) {
         return -EFAULT;
     }
 
-    /* Build the argv on the heap (kernel stack is 16 KiB; strings do not
-     * belong there).  The Malix exec syscall carries no envp: Linux-ABI
-     * binaries receive the kernel default environment. */
-    char *kargv[EXEC_MAX_ARGC + 1];
+    /* Build the argv on the heap, the pointers and the strings: the kernel
+     * stack is 32 KiB and exec is the deepest call there is.  More than
+     * EXEC_MAX_ARGC arguments is -E2BIG; they used to be dropped in
+     * silence.  The Malix exec syscall carries no envp: Linux-ABI binaries
+     * receive the kernel default environment. */
+    char **kargv = (char **)kmalloc((EXEC_MAX_ARGC + 1) * sizeof(char *));
+    if (!kargv) {
+        return -ENOMEM;
+    }
     int argc = 0;
+    int64_t rc = 0;
 
     if (argv_va != 0) {
-        for (; argc < EXEC_MAX_ARGC; argc++) {
+        for (;;) {
             uint64_t ptr = 0;
             if (copy_from_user(p, &ptr, argv_va + (uint64_t)argc * sizeof(uint64_t), sizeof(ptr)) < 0) {
-                return -EFAULT;
+                rc = -EFAULT;
+                break;
             }
             if (ptr == 0) {
                 break;
             }
+            if (argc == EXEC_MAX_ARGC) {
+                rc = -E2BIG;
+                break;
+            }
             char *s = (char *)kmalloc(PATH_MAX);
             if (!s) {
-                return -ENOMEM;
+                rc = -ENOMEM;
+                break;
             }
             if (copy_str_from_user(p, s, ptr, PATH_MAX) < 0) {
                 kfree(s);
-                return -EFAULT;
+                rc = -EFAULT;
+                break;
             }
-            kargv[argc] = s;
+            kargv[argc++] = s;
         }
     } else {
         kargv[0] = (char *)path;
         argc = 1;
     }
-    kargv[argc] = NULL;
-
-    int64_t rc = elf_exec(p, path, kargv, argc, NULL, 0);
-    for (int i = 0; i < argc; i++) {
-        if (kargv[i] != path) {
-            kfree(kargv[i]);
-        }
+    if (rc == 0) {
+        kargv[argc] = NULL;
+        rc = elf_exec(p, path, kargv, argc, NULL, 0);
     }
+    for (int i = 0; i < argc && kargv[i] != (char *)path; i++) {
+        kfree(kargv[i]);
+    }
+    kfree(kargv);
     return rc;
 }
 
@@ -338,7 +351,9 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         int err = 0;
-        struct file *f = fs_open(proc_get_cwd(p), path, (uint32_t)a1, &err);
+        /* a new file gets the bits the program names, less the umask */
+        uint32_t mode = (uint32_t)a2 & ~proc_get_umask(p);
+        struct file *f = fs_open(proc_get_cwd(p), path, (uint32_t)a1, mode, &err);
         if (!f) {
             ret = err;
             break;
@@ -404,7 +419,34 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -EFAULT;
             break;
         }
-        ret = fs_mkdir(proc_get_cwd(p), path);
+        ret = fs_mkdir(proc_get_cwd(p), path, (uint32_t)a1 & ~proc_get_umask(p));
+        break;
+    }
+
+    case SYS_CHMOD: {
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = fs_chmod(proc_get_cwd(p), path, (uint32_t)a1);
+        break;
+    }
+
+    case SYS_UTIME: {
+        /* the time in nanoseconds since the epoch, read from A1; a null
+         * pointer asks for now */
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        uint64_t when = timer_walltime_ns();
+        if (a1 != 0 && copy_from_user(p, &when, a1, sizeof(when)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = fs_utime(proc_get_cwd(p), path, when);
         break;
     }
 
