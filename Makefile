@@ -143,7 +143,12 @@ GUI_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/gui.o \
 	$(BUILD_DIR)/obj/user/lib/font8x16.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon gstall
+# The tools Malix builds itself with: its make, its tar, and cp and sha256sum
+# to move what is built and to tell whether two builds are the same
+BUILD_TOOLS := make tar cp sha256sum
+
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon gstall \
+             $(BUILD_TOOLS)
 GUI_PROGS  := desktop gterm gfile gmon gstall
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
@@ -154,6 +159,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
+        test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -414,10 +420,11 @@ test-bootstrap: $(KERNEL_ELF) $(MCC_HOST)
 # the Malix target (tools/mcc-host is the freestanding runtime it runs on)
 mcc-host: $(MCC_HOST)
 
-$(BUILD_DIR)/obj/host/rt_linux.o: tools/mcc-host/rt_linux.c
+$(BUILD_DIR)/obj/host/rt_linux.o: tools/mcc-host/rt_linux.c user/lib/ulibc.h sysroot/include/*.h \
+                                     include/malix/*.h
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -mgeneral-regs-only \
-		-fno-stack-protector -c $< -o $@
+		-fno-stack-protector -Iuser/lib -Isysroot/include -Iinclude -c $< -o $@
 
 $(BUILD_DIR)/obj/host/crt0_linux.o: tools/mcc-host/crt0_linux.S
 	@mkdir -p $(dir $@)
@@ -445,6 +452,25 @@ test-mcc-kernel: $(MCC_HOST)
 test-ld: $(MCC_HOST)
 	python3 scripts/test_ld.py --mcc $(MCC_HOST)
 
+# The tools Malix builds itself with, against the GNU tools of their names,
+# natively: each built by gcc and by mcc on the host runtime
+test-make: $(MCC_HOST)
+	python3 scripts/test_make.py --mcc $(MCC_HOST)
+
+test-tools: $(MCC_HOST)
+	python3 scripts/test_tools.py --mcc $(MCC_HOST)
+
+# Malix's make builds the tree an image carries as GNU make builds it: the
+# same words, and out/ the same bytes, after every kind of step
+test-selfhost-build: selfhost-stage $(MCC_HOST)
+	python3 scripts/test_selfhost_build.py --mcc $(MCC_HOST)
+
+# The tools on Malix: a project on a disk is built there by make and
+# /bin/mcc, copied by cp, packed by tar and hashed by sha256sum, and comes
+# to what the host's tools come to
+test-selfhost-tools: $(KERNEL_ELF) $(MCC_HOST) $(MCC_RUNTIME)
+	python3 scripts/test_selfhost_tools.py $(KERNEL_ELF) $(BUILD_DIR)/rootfs/lib/mcc $(MCC_HOST)
+
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
 
@@ -461,7 +487,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)

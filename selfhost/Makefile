@@ -51,7 +51,7 @@ LIB_SRCS     := lib/gui.c lib/font8x16.c
 
 PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot \
          t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest \
-         desktop gterm gfile gmon gstall
+         desktop gterm gfile gmon gstall make tar cp sha256sum
 
 # The programs that link the desktop's client library, and the one that
 # draws with the font as well

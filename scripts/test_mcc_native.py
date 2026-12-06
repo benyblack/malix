@@ -52,10 +52,11 @@ GCC_CFLAGS = [
     "-fno-pie", "-no-pie", "-fno-stack-protector",
 ] + INC
 
+# The runtime includes user/lib/ulibc.h, which includes the system's headers
 RUNTIME_CFLAGS = [
     "-O0", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-nostdlib",
     "-fno-builtin", "-mgeneral-regs-only", "-std=gnu11",
-]
+] + INC
 
 LINKFLAGS = ["-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none"]
 
