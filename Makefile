@@ -563,6 +563,11 @@ $(BUILD_DIR)/rootfs/src/lib/%.c: user/lib/%.c
 	@mkdir -p $(dir $@)
 	cp $< $@
 
+# The archive is the same for the same files: the names in their order, and
+# every file at the epoch.  Malix's clock is the epoch the kernel was built
+# in plus its uptime, so a file of the initrd that kept the time the host
+# built it would be from after a program linked against it the moment it
+# was linked, and make would link it again.
 $(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $(MCC_RUNTIME) $(MCC_SOURCES)
 	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
 	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
@@ -574,7 +579,8 @@ $(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $
 	else \
 		echo "initrd: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
 	fi
-	tar --format=ustar --owner=0 --group=0 -C $(BUILD_DIR)/rootfs -cf $@ .
+	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar \
+		-C $(BUILD_DIR)/rootfs -cf $@ .
 
 # --- Malix built by Malix ---
 
