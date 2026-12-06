@@ -1082,3 +1082,172 @@ foo:
 lbl:
     nop
 
+//////////////////////////////////////////////////////////////////////////////
+// The current position "." in data
+// "symbol - ." is a PC-relative word: a relocation of the PREL kind, 16, 32 or 64
+// bits, with the constant for its addend.  It names a symbol another file defines; a
+// local one elsewhere in the file by its section; and it is settled in the file itself
+// for a symbol of the same section, global or not, or written against no symbol at all
+// for a constant.  "." with constants is the address in its own section.  Each word
+// reads "." as its own address, and a "." at the end of a line is still the position
+// when a label that starts with a dot opens the next line.
+
+=== .text; .word ext - .; .short ext - . + 4; .quad ext - . - 4
+.text
+    .word ext - .
+    .short ext - . + 4
+    .quad ext - . - 4
+
+=== .text; .word ext + 8 - .; .word ext - 4 - .; .word (ext + 8) - .
+.text
+    .word ext + 8 - .
+    .word ext - 4 - .
+    .word (ext + 8) - .
+
+=== .text; .word ext - . + 4, ext - .; nop
+.text
+    .word ext - . + 4, ext - .
+    nop
+
+=== .text; lbl:; nop; .word lbl - .; .word lbl - . + 4
+.text
+lbl:
+    nop
+    .word lbl - .
+    .word lbl - . + 4
+
+=== .text; .word lbl - .; lbl:; nop
+.text
+    .word lbl - .
+lbl:
+    nop
+
+=== .text; .word lbl - .; .section .rodata; lbl:; .quad 0
+.text
+    .word lbl - .
+    .section .rodata
+lbl:
+    .quad 0
+
+=== .text; .global g; .word g - .; g:; nop
+.text
+    .global g
+    .word g - .
+g:
+    nop
+
+=== .section .rodata; .global g; g:; .quad 0; .section .text; .word g - .
+.section .rodata
+    .global g
+g:
+    .quad 0
+    .section .text
+    .word g - .
+
+=== .text; .word .; .word . + 4; .quad . + 8; .short . + 2
+.text
+    .word .
+    .word . + 4
+    .quad . + 8
+    .short . + 2
+
+=== .text; .equ C, 100; .word C - .; .short 6 - .
+.text
+    .equ C, 100
+    .word C - .
+    .short 6 - .
+
+=== .text; .word (. + 4) - .; nop
+.text
+    .word (. + 4) - .
+    nop
+
+=== .text; .word ext - .; .Lnext:; nop
+.text
+    .word ext - .
+.Lnext:
+    nop
+//////////////////////////////////////////////////////////////////////////////
+// Where a section lies in the file
+// A section's offset in the object is aligned as the section is, up to 8 bytes and no
+// further, GNU as aligns a .data of 4096 to 8; a section with no bytes, empty or NOBITS,
+// gets an offset the same way, and the next section starts after it as if it had bytes.
+
+=== .text; nop; .section .data; .align 12; .quad 0
+.text
+    nop
+    .section .data
+    .align 12
+    .quad 0
+
+=== .text; nop; .byte 1; .section .data; .align 1; .quad 0
+.text
+    nop
+    .byte 1
+    .section .data
+    .align 1
+    .quad 0
+
+=== .text; nop; .byte 1; .section .data; .align 4; .quad 0
+.text
+    nop
+    .byte 1
+    .section .data
+    .align 4
+    .quad 0
+
+=== .text; nop; .section .nb,"aw",@nobits; .align 12; .space 4; .section .data; .align 2; .quad 0
+.text
+    nop
+    .section .nb,"aw",@nobits
+    .align 12
+    .space 4
+    .section .data
+    .align 2
+    .quad 0
+
+=== .text; nop; .section .nb,"aw",@nobits; .align 12; .space 4; .section .rodata; .align 12; .byte 7
+.text
+    nop
+    .section .nb,"aw",@nobits
+    .align 12
+    .space 4
+    .section .rodata
+    .align 12
+    .byte 7
+
+=== .text; nop; .section .bss; .align 12; .space 4
+.text
+    nop
+    .section .bss
+    .align 12
+    .space 4
+
+=== .text; nop; .section .data; .byte 1; .section .bss; .align 3; .space 4
+.text
+    nop
+    .section .data
+    .byte 1
+    .section .bss
+    .align 3
+    .space 4
+
+=== .text; nop; .section .rodata; .align 3; .section .bss; .space 4
+.text
+    nop
+    .section .rodata
+    .align 3
+    .section .bss
+    .space 4
+
+=== .text; nop; .section .nb,"aw",@nobits; .align 3; .space 4; .section .nb2,"aw",@nobits; .align 2; .space 4; .section .data; .byte 1
+.text
+    nop
+    .section .nb,"aw",@nobits
+    .align 3
+    .space 4
+    .section .nb2,"aw",@nobits
+    .align 2
+    .space 4
+    .section .data
+    .byte 1

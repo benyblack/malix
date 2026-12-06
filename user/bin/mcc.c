@@ -69,6 +69,8 @@
 
 /* Relocation types (AArch64) */
 #define R_AARCH64_NONE              0
+#define R_AARCH64_PREL64            260
+#define R_AARCH64_PREL16            262
 #define R_AARCH64_ABS64             257
 #define R_AARCH64_ABS32             258
 #define R_AARCH64_ABS16             259
@@ -134,6 +136,21 @@ static char *i2s(long v) {
         buf[pos++] = tmp[--n];
     }
     buf[pos] = '\0';
+    return buf;
+}
+
+/* a 64-bit value as 16 hex digits, lower case: addresses in messages and in
+ * the kernel's symbol map */
+static char *x2s(uint64_t v) {
+    static char pool[4][17];
+    static int idx;
+    char *buf = pool[idx & 3];
+    idx++;
+    for (int i = 15; i >= 0; i--) {
+        buf[i] = (char)("0123456789abcdef"[v & 0xF]);
+        v >>= 4;
+    }
+    buf[16] = '\0';
     return buf;
 }
 
@@ -8076,15 +8093,41 @@ static void write_object(char *path) {
 
 /* ================= integrated linker ================= */
 
+/* an output section of a link: where it lives and its bytes.  The last
+ * one is the section of the boot page tables and stacks, in the kernel
+ * alone */
+#define LD_TEXT     0
+#define LD_RODATA   1
+#define LD_DATA     2
+#define LD_BSS      3
+#define LD_PGTABLES 4
+
+struct LdOutSec {
+    char *name;
+    uint32_t type;    /* SHT_PROGBITS or SHT_NOBITS */
+    uint64_t flags;   /* SHF_* */
+    uint64_t va;
+    uint64_t size;
+    uint64_t align;
+    struct ByteBuf buf;
+};
+
 struct LdInSec {
     uint8_t *data;
     uint64_t size;
     uint64_t align;
-    int out_sec;      /* 0 text, 1 rodata, 2 data, 3 bss, -1 discard */
+    int out_sec;      /* LD_*, -1 discard */
     uint64_t out_va;  /* final VA (assigned during layout) */
     char name[16];
     bool is_text_start;
+    struct LdOutSec *out; /* where the layout put it */
 };
+
+static struct LdOutSec ldouts[5];
+static int nldouts;
+
+static bool ld_kernel;           /* -kernel: the layout of kernel/linker.ld */
+static uint64_t ld_kernel_base;  /* where the loader puts the kernel, physical */
 
 struct LdIn {
     char *path;
@@ -8126,6 +8169,10 @@ struct LdSym {
     bool is_common;
     uint64_t common_size;
     uint64_t common_align;
+    uint8_t type;     /* STT_*, as the object says; NOTYPE for one the link defines */
+    int sec;          /* output section of the definition, LD_*; -1 none */
+    bool absolute;    /* SHN_ABS: a constant of the assembly or of the link */
+    bool by_link;     /* kernel/linker.ld defines it, not an object */
 };
 
 static struct LdSym *ldsyms;
@@ -8146,7 +8193,12 @@ static int ld_find_sym(char *name) {
     return -1;
 }
 
-static struct LdSym *ld_add_sym(char *name) {
+/* the index of the symbol of that name, a new one at the end of the table.
+ * An index comes back and not a pointer into the table: the table moves
+ * each time it grows, and a pointer taken from it in the same expression
+ * as the call, as "ld_add_sym(n) - ldsyms", reads the base from either
+ * side of the move, as the compiler likes */
+static int ld_add_sym(char *name) {
     if (ldsyms_len >= ldsyms_cap) {
         ldsyms_cap = ldsyms_cap ? ldsyms_cap * 2 : 128;
         ldsyms = (struct LdSym *)xrealloc(ldsyms,
@@ -8155,8 +8207,17 @@ static struct LdSym *ld_add_sym(char *name) {
     struct LdSym *s = &ldsyms[ldsyms_len];
     memset(s, 0, sizeof(*s));
     s->name = name;
-    ldsyms_len++;
-    return s;
+    s->sec = -1;
+    return ldsyms_len++;
+}
+
+/* the bytes of the output at the address P of an input section that the
+ * layout placed; NULL where the section occupies memory and no file bytes */
+static uint8_t *ld_place(struct LdInSec *sec, uint64_t P) {
+    if (sec->out->type == SHT_NOBITS || !sec->out->buf.data) {
+        return NULL;
+    }
+    return sec->out->buf.data + (P - sec->out->va);
 }
 
 static int out_sec_for_name(char *name) {
@@ -8174,6 +8235,37 @@ static int out_sec_for_name(char *name) {
     }
     if (str_starts(name, ".bss") || str_starts(name, ".sbss")) {
         return 3;
+    }
+    return -1;
+}
+
+/* the kernel's output section an input section goes to, as
+ * kernel/linker.ld names them.  Everything the script has no place for is
+ * an error rather than a section dropped on the way, save what its
+ * /DISCARD/ throws away */
+static int ld_kernel_out_sec(char *name, uint64_t flags, char *path) {
+    if (str_starts(name, ".comment") || str_starts(name, ".eh_frame") ||
+        str_starts(name, ".note")) {
+        return -1;
+    }
+    if (strcmp(name, ".boot.pgtables") == 0) {
+        return LD_PGTABLES;
+    }
+    if (str_starts(name, ".text")) {
+        return LD_TEXT;
+    }
+    if (str_starts(name, ".rodata")) {
+        return LD_RODATA;
+    }
+    if (str_starts(name, ".data")) {
+        return LD_DATA;
+    }
+    if (str_starts(name, ".bss")) {
+        return LD_BSS;
+    }
+    if (flags & SHF_ALLOC) {
+        error_nof(strcat2("the kernel has no place for section '", strcat2(
+                              name, strcat2("' of '", strcat2(path, "'")))));
     }
     return -1;
 }
@@ -8257,7 +8349,8 @@ static void ld_parse(struct LdIn *o) {
             continue;
         }
         char *nm = (char *)(o->shstr + name_off);
-        int os = out_sec_for_name(nm);
+        int os = ld_kernel ? ld_kernel_out_sec(nm, flags, o->path)
+                           : out_sec_for_name(nm);
         if (os < 0) {
             continue;
         }
@@ -8275,7 +8368,6 @@ static void ld_parse(struct LdIn *o) {
         s->is_text_start = strcmp(nm, ".text.start") == 0;
         strncpy(s->name, nm, sizeof(s->name) - 1);
         s->name[sizeof(s->name) - 1] = '\0';
-        (void)flags;
     }
 }
 
@@ -8333,7 +8425,7 @@ static void ld_collect_symbols(void) {
             uint64_t size = bb_read_le(sym + 16, 8);
             int gi = ld_find_sym(name);
             if (gi < 0) {
-                gi = (int)(ld_add_sym(name) - ldsyms);
+                gi = ld_add_sym(name);
             }
             struct LdSym *s = &ldsyms[gi];
             if (shndx == SHN_COMMON) {
@@ -8348,6 +8440,12 @@ static void ld_collect_symbols(void) {
                 continue;
             }
             if (shndx == SHN_UNDEF) {
+                /* a reference gives its type to a definition that has none,
+                 * as GNU ld takes it: an object declared "extern char x[]"
+                 * in one file is an object though its own file says nothing */
+                if (s->type == STT_NOTYPE) {
+                    s->type = (uint8_t)(bb_read_le(sym + 4, 1) & 0xF);
+                }
                 continue;
             }
             if (s->defined) {
@@ -8355,6 +8453,9 @@ static void ld_collect_symbols(void) {
             }
             s->defined = true;
             s->size = size;
+            if (s->type == STT_NOTYPE) {
+                s->type = (uint8_t)(bb_read_le(sym + 4, 1) & 0xF);
+            }
             s->is_common = false;
         }
     }
@@ -8362,6 +8463,21 @@ static void ld_collect_symbols(void) {
 
 static uint64_t align_up64(uint64_t v, uint64_t a) {
     return (v + a - 1) / a * a;
+}
+
+/* the COMMON symbols at the end of .bss, each aligned as it asks; the
+ * address after the last one is left in *at */
+static void ld_place_common(uint64_t *at) {
+    for (int i = 0; i < ldsyms_len; i++) {
+        struct LdSym *s = &ldsyms[i];
+        if (s->is_common) {
+            *at = align_up64(*at, s->common_align);
+            s->value = *at;
+            s->defined = true;
+            s->sec = LD_BSS;
+            *at += s->common_size;
+        }
+    }
 }
 
 static void ld_layout(void) {
@@ -8478,14 +8594,31 @@ static void ld_layout(void) {
     }
 
     /* COMMON symbols get bss space */
-    for (int i = 0; i < ldsyms_len; i++) {
-        struct LdSym *s = &ldsyms[i];
-        if (s->is_common) {
-            uint64_t aligned = align_up64(va_bss + sz_bss, s->common_align);
-            sz_bss = aligned - va_bss;
-            s->value = va_bss + sz_bss;
-            s->defined = true;
-            sz_bss += s->common_size;
+    uint64_t common_at = va_bss + sz_bss;
+    ld_place_common(&common_at);
+    sz_bss = common_at - va_bss;
+
+    /* the four output sections as they came out, for the relocations */
+    nldouts = 4;
+    for (int i = 0; i < nldouts; i++) {
+        ldouts[i].type = SHT_PROGBITS;
+        ldouts[i].flags = 0;
+        ldouts[i].buf.data = NULL;
+        ldouts[i].buf.len = 0;
+    }
+    ldouts[LD_TEXT].va = va_text + 0x1000;
+    ldouts[LD_TEXT].buf = ld_text;
+    ldouts[LD_RODATA].va = va_rodata;
+    ldouts[LD_RODATA].buf = ld_rodata;
+    ldouts[LD_DATA].va = va_data;
+    ldouts[LD_DATA].buf = ld_data;
+    ldouts[LD_BSS].type = SHT_NOBITS;
+    ldouts[LD_BSS].va = va_bss;
+    ldouts[LD_BSS].size = sz_bss;
+    for (int i = 0; i < nldins; i++) {
+        struct LdIn *o = &ldins[i];
+        for (int k = 0; k < o->nsecs; k++) {
+            o->secs[k].out = &ldouts[o->secs[k].out_sec];
         }
     }
 
@@ -8514,12 +8647,17 @@ static void ld_assign_global_values(void) {
                 continue;
             }
             struct LdSym *s = &ldsyms[gi];
+            if (ld_kernel && s->by_link) {
+                error_nof(strcat2("'", strcat2(name, strcat2("' is defined both by an object and by the kernel's layout (",
+                                                                  strcat2(o->path, ")")))));
+            }
             if (s->value != 0) {
                 continue; /* already assigned */
             }
             if (shndx == SHN_ABS) {
                 /* ".globl name" on a constant of the assembly */
                 s->value = bb_read_le(sym + 8, 8);
+                s->absolute = true;
                 continue;
             }
             if (shndx >= o->shnum) {
@@ -8529,6 +8667,7 @@ static void ld_assign_global_values(void) {
             if (compact < 0) {
                 continue;
             }
+            s->sec = o->secs[compact].out_sec;
             s->value = o->secs[compact].out_va + bb_read_le(sym + 8, 8);
         }
     }
@@ -8540,13 +8679,12 @@ static char *ld_sym_name(struct LdIn *o, uint32_t sym_idx) {
     return (char *)(o->symstr + bb_read_le(sym + 0, 4));
 }
 
-/* a branch or a literal of the assembly whose target is farther than its
- * instruction reaches */
-static void ld_rel_out_of_reach(struct LdIn *o, struct LdRela *r) {
+/* an instruction of the assembly whose target is farther than it reaches */
+static void ld_rel_out_of_reach(struct LdIn *o, struct LdRela *r, uint64_t P) {
     char *name = ld_sym_name(o, r->sym);
-    error_nof(strcat2("a branch or a literal in '", strcat2(o->path,
-                      name[0] ? strcat2("' does not reach '", strcat2(name, "'"))
-                              : (char *)"' does not reach its target")));
+    error_nof(strcat2("0x", strcat2(x2s(P), strcat2(" in '", strcat2(
+                          o->path, name[0] ? strcat2("' cannot reach '", strcat2(name, "'"))
+                                           : (char *)"' cannot reach its target")))));
 }
 
 static void ld_apply_relas(void) {
@@ -8565,20 +8703,21 @@ static void ld_apply_relas(void) {
             uint64_t P = sec->out_va + r->off;
             uint64_t S = ld_sym_va(o, r->sym);
             int64_t A = r->addend;
-            uint8_t *where;
-            if (sec->out_sec == 0) {
-                where = ld_text.data + (P - va_text - 0x1000);
-            } else if (sec->out_sec == 1) {
-                where = ld_rodata.data + (P - va_rodata);
-            } else if (sec->out_sec == 2) {
-                where = ld_data.data + (P - va_data);
-            } else {
-                continue; /* bss: no bytes */
+            uint8_t *where = ld_place(sec, P);
+            if (!where) {
+                continue; /* bss and the boot page tables: no bytes */
             }
             switch (r->rtype) {
-            case R_AARCH64_ADR_PREL_LO21:
-            case R_AARCH64_ADR_PREL_PG_HI21: {
-                int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)(P & ~0xFFFUL)) >> 12;
+            case R_AARCH64_ADR_PREL_PG_HI21:
+            case R_AARCH64_ADR_PREL_LO21: {
+                /* adrp counts pages from the page of its own address and adr
+                 * counts bytes from the address itself; 21 bits, signed */
+                bool pages = r->rtype == R_AARCH64_ADR_PREL_PG_HI21;
+                uint64_t from = pages ? (P & ~0xFFFUL) : P;
+                int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)from) >> (pages ? 12 : 0);
+                if (imm < -(1LL << 20) || imm >= (1LL << 20)) {
+                    ld_rel_out_of_reach(o, r, P);
+                }
                 uint64_t enc = (uint64_t)((imm & 0x1FFFFC) << 3) | (uint64_t)((imm & 3) << 29);
                 uint64_t w = bb_read_le(where, 4);
                 w = (w & ~((0x1FFFFC << 3) | (3u << 29))) | enc;
@@ -8611,6 +8750,9 @@ static void ld_apply_relas(void) {
             case R_AARCH64_JUMP26:
             case R_AARCH64_CALL26: {
                 int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)P) >> 2;
+                if (imm < -(1LL << 25) || imm >= (1LL << 25)) {
+                    ld_rel_out_of_reach(o, r, P);
+                }
                 uint64_t w = bb_read_le(where, 4);
                 w = (w & ~0x03FFFFFFu) | ((uint64_t)imm & 0x03FFFFFFu);
                 bb_write_le(where, 4, w);
@@ -8623,7 +8765,7 @@ static void ld_apply_relas(void) {
                 int bits = r->rtype == R_AARCH64_CONDBR19 ? 19 : 14;
                 int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)P) >> 2;
                 if (imm < -(1LL << (bits - 1)) || imm >= (1LL << (bits - 1))) {
-                    ld_rel_out_of_reach(o, r);
+                    ld_rel_out_of_reach(o, r, P);
                 }
                 uint64_t mask = (uint64_t)((1u << bits) - 1) << 5;
                 uint64_t w = bb_read_le(where, 4);
@@ -8635,7 +8777,7 @@ static void ld_apply_relas(void) {
                 /* a literal pool's entry, loaded PC-relative */
                 int64_t imm = ((int64_t)(S + (uint64_t)A) - (int64_t)P) >> 2;
                 if (imm < -(1LL << 18) || imm >= (1LL << 18)) {
-                    ld_rel_out_of_reach(o, r);
+                    ld_rel_out_of_reach(o, r, P);
                 }
                 uint64_t w = bb_read_le(where, 4);
                 w = (w & ~(0x7FFFFu << 5)) | (((uint64_t)imm << 5) & (0x7FFFFu << 5));
@@ -8659,9 +8801,23 @@ static void ld_apply_relas(void) {
                 bb_write_le(where, size, v);
                 break;
             }
-            case R_AARCH64_PREL32:
-                bb_write_le(where, 4, (uint64_t)((int64_t)(S + (uint64_t)A) - (int64_t)P));
+            case R_AARCH64_PREL64:
+                bb_write_le(where, 8, (uint64_t)((int64_t)(S + (uint64_t)A) - (int64_t)P));
                 break;
+            case R_AARCH64_PREL32:
+            case R_AARCH64_PREL16: {
+                /* the distance from the word to the symbol, in a word or a
+                 * halfword of the assembly */
+                int size = r->rtype == R_AARCH64_PREL32 ? 4 : 2;
+                uint64_t d = (uint64_t)((int64_t)(S + (uint64_t)A) - (int64_t)P);
+                if ((int64_t)d < -(1LL << (size * 8 - 1)) || (int64_t)d >= (1LL << (size * 8 - 1))) {
+                    error_nof(strcat2("the distance from 0x", strcat2(x2s(P), strcat2(" to '", strcat2(
+                                          ld_sym_name(o, r->sym), strcat2("' does not fit in ", size == 4
+                                              ? "a word" : "a halfword"))))));
+                }
+                bb_write_le(where, size, d);
+                break;
+            }
             case R_AARCH64_NONE:
             case R_AARCH64_GLOB_DAT:
                 break;
@@ -8990,6 +9146,622 @@ static void link_objects(char **inputs, int ninputs, char *out_path) {
     ld_write_exec(out_path);
 }
 
+/* ---- the kernel ----
+ *
+ * What kernel/linker.ld says is built in here, and `mcc -kernel BASE` links
+ * by it: the loader puts the image at BASE, physical, and it runs at
+ * 0xffffff8000000000 + BASE, where every address in it is written for.  Five
+ * sections, each on a page of its own: .text, with the boot code of
+ * .text.boot before all other code; .rodata; .data; .bss; and the boot page
+ * tables, behind which the script lays the boot stack and the four stacks
+ * the secondary CPUs start on.  The image is the bytes from the first
+ * address to the end of .data.
+ *
+ * scripts/test_ld.py links the same objects with GNU ld and the script, and
+ * wants the same image, the same sections and the same symbols. */
+
+#define KERNEL_VA_OFFSET 0xFFFFFF8000000000ULL
+#define PT_GNU_STACK  0x6474E551u
+
+/* the symbols kernel/linker.ld defines; their values come from the layout */
+static const char *const ld_kernel_syms[] = {
+    "__kernel_start", "_start_phys", "__progbits_end", "__bss_start", "__bss_end",
+    "__boot_stack_bottom", "__boot_stack_top", "__sec_stacks", "__sec_stacks_end",
+    "__kernel_end", "__progbits_size", "__image_size", "__kernel_end_phys",
+    "KERNEL_VA_OFFSET", "KERNEL_PHYS_BASE",
+};
+
+static struct LdSym *ld_kernel_define(char *name, uint64_t value, int sec) {
+    struct LdSym *s = &ldsyms[ld_find_sym(name)];
+    s->value = value;
+    s->sec = sec;
+    s->absolute = sec < 0;
+    return s;
+}
+
+/* the input sections of one output section at the location counter, in the
+ * order of the files; in .text those of .text.boot come before the rest,
+ * whatever file they are in */
+static uint64_t ld_kernel_place(int out_sec, bool boot_only, uint64_t dot) {
+    for (int i = 0; i < nldins; i++) {
+        struct LdIn *o = &ldins[i];
+        for (int k = 0; k < o->nsecs; k++) {
+            struct LdInSec *s = &o->secs[k];
+            bool boot = strcmp(s->name, ".text.boot") == 0;
+            if (s->out_sec != out_sec || boot != boot_only) {
+                continue;
+            }
+            struct LdOutSec *out = &ldouts[out_sec];
+            uint64_t at = align_up64(dot, s->align);
+            if (out->type != SHT_NOBITS) {
+                while (out->buf.len < at - out->va) {
+                    bb_put8(&out->buf, 0);
+                }
+                for (uint64_t b = 0; b < s->size; b++) {
+                    bb_put8(&out->buf, s->data ? s->data[b] : 0);
+                }
+            }
+            s->out = out;
+            s->out_va = at;
+            dot = at + s->size;
+        }
+    }
+    return dot;
+}
+
+/* the alignment of an output section: a page, or what one of its sections
+ * asks for when that is more */
+static uint64_t ld_kernel_align(int out_sec) {
+    uint64_t align = 4096;
+    for (int i = 0; i < nldins; i++) {
+        for (int k = 0; k < ldins[i].nsecs; k++) {
+            if (ldins[i].secs[k].out_sec == out_sec && ldins[i].secs[k].align > align) {
+                align = ldins[i].secs[k].align;
+            }
+        }
+    }
+    return align;
+}
+
+/* an output section that begins on a page, or further on when one of its
+ * sections is aligned further: its address, and the counter after what it
+ * holds */
+static uint64_t ld_kernel_section(int out_sec, uint64_t dot) {
+    ldouts[out_sec].align = ld_kernel_align(out_sec);
+    ldouts[out_sec].va = align_up64(dot, ldouts[out_sec].align);
+    return ld_kernel_place(out_sec, false, ldouts[out_sec].va);
+}
+
+static void ld_kernel_layout(void) {
+    static const char *const names[5] = {".text", ".rodata", ".data", ".bss", ".boot.pgtables"};
+    nldouts = 5;
+    for (int i = 0; i < 5; i++) {
+        struct LdOutSec *out = &ldouts[i];
+        out->name = (char *)names[i];
+        out->type = i == LD_BSS || i == LD_PGTABLES ? SHT_NOBITS : SHT_PROGBITS;
+        out->flags = SHF_ALLOC | (i == LD_TEXT ? SHF_EXECINSTR : 0) |
+                     (i >= LD_DATA ? SHF_WRITE : 0);
+        bb_init(&out->buf);
+    }
+    uint64_t base = KERNEL_VA_OFFSET + ld_kernel_base;
+
+    ldouts[LD_TEXT].align = ld_kernel_align(LD_TEXT);
+    ldouts[LD_TEXT].va = align_up64(base, ldouts[LD_TEXT].align);
+    uint64_t dot = ld_kernel_place(LD_TEXT, true, ldouts[LD_TEXT].va);
+    dot = ld_kernel_place(LD_TEXT, false, dot);
+    ldouts[LD_TEXT].size = dot - ldouts[LD_TEXT].va;
+    ld_kernel_define("__kernel_start", base, LD_TEXT);
+
+    dot = ld_kernel_section(LD_RODATA, dot);
+    ldouts[LD_RODATA].size = dot - ldouts[LD_RODATA].va;
+
+    /* the script ends .data on an 8-byte boundary, inside the section */
+    struct LdOutSec *data = &ldouts[LD_DATA];
+    dot = ld_kernel_section(LD_DATA, dot);
+    uint64_t data_end = align_up64(dot, 8);
+    while (data->buf.len < data_end - data->va) {
+        bb_put8(&data->buf, 0);
+    }
+    data->size = data_end - data->va;
+    dot = data_end;
+    ld_kernel_define("__progbits_end", dot, LD_DATA);
+
+    dot = ld_kernel_section(LD_BSS, dot);
+    ld_kernel_define("__bss_start", ldouts[LD_BSS].va, LD_BSS);
+    uint64_t common_at = dot;
+    ld_place_common(&common_at);
+    /* and .bss on 16 bytes, for the loop that zeroes it */
+    dot = align_up64(common_at, 16);
+    ldouts[LD_BSS].size = dot - ldouts[LD_BSS].va;
+    ld_kernel_define("__bss_end", dot, LD_BSS);
+
+    /* the boot page tables, then the stacks behind them */
+    dot = ld_kernel_section(LD_PGTABLES, dot);
+    dot = align_up64(dot, 4096);
+    ld_kernel_define("__boot_stack_bottom", dot, LD_PGTABLES);
+    dot += 16384;
+    ld_kernel_define("__boot_stack_top", dot, LD_PGTABLES);
+    dot = align_up64(dot, 4096);
+    ld_kernel_define("__sec_stacks", dot, LD_PGTABLES);
+    dot += 4 * 16384;
+    ld_kernel_define("__sec_stacks_end", dot, LD_PGTABLES);
+    dot = align_up64(dot, 4096);
+    ldouts[LD_PGTABLES].size = dot - ldouts[LD_PGTABLES].va;
+    ld_kernel_define("__kernel_end", dot, LD_PGTABLES);
+
+    /* three of them are what the boot code compares with what it finds: the
+     * size of the image, physical */
+    ld_kernel_define("__progbits_size", data_end - base, -1);
+    ld_kernel_define("__image_size", dot - base, -1);
+    ld_kernel_define("__kernel_end_phys", dot - KERNEL_VA_OFFSET, -1);
+    /* and the two the script is written in */
+    ld_kernel_define("KERNEL_VA_OFFSET", KERNEL_VA_OFFSET, -1);
+    ld_kernel_define("KERNEL_PHYS_BASE", ld_kernel_base, -1);
+}
+
+/* the two symbols that need an object's: where execution begins, and the
+ * check the script makes on the boot code */
+static void ld_kernel_finish(void) {
+    int gi = ld_find_sym("_start");
+    if (gi < 0 || !ldsyms[gi].defined || ldsyms[gi].by_link) {
+        error_nof("undefined reference to _start");
+    }
+    ld_kernel_define("_start_phys", ldsyms[gi].value - KERNEL_VA_OFFSET, -1);
+
+    gi = ld_find_sym("__reloc_code_end");
+    if (gi >= 0 && ldsyms[gi].defined && !ldsyms[gi].by_link &&
+        ldsyms[gi].value - ldouts[LD_TEXT].va > 4096) {
+        error_nof("boot: the relocation code does not fit in the first page of the image");
+    }
+}
+
+/* a symbol of the kernel's map, which is sorted by address */
+struct LdMapSym {
+    uint64_t va;
+    uint64_t size;
+    int sec;
+    bool global;
+    char *name;
+};
+
+static struct LdMapSym *ld_map;
+static int nldmap, ldmap_cap;
+
+static void ld_map_add(char *name, uint64_t va, uint64_t size, int sec, bool global) {
+    if (nldmap >= ldmap_cap) {
+        ldmap_cap = ldmap_cap ? ldmap_cap * 2 : 256;
+        ld_map = (struct LdMapSym *)xrealloc(ld_map, sizeof(struct LdMapSym) * (size_t)ldmap_cap);
+    }
+    struct LdMapSym *m = &ld_map[nldmap++];
+    m->va = va;
+    m->size = size;
+    m->sec = sec;
+    m->global = global;
+    m->name = name;
+}
+
+static bool ld_map_before(struct LdMapSym *a, struct LdMapSym *b) {
+    if (a->va != b->va) {
+        return a->va < b->va;
+    }
+    return strcmp(a->name, b->name) < 0;
+}
+
+/* one symbol of an output table */
+static void ld_emit_sym(struct ByteBuf *symtab, struct ByteBuf *strtab, char *name,
+                        uint64_t value, uint64_t size, uint8_t bind, uint8_t type,
+                        uint16_t shndx) {
+    uint64_t off = strtab->len;
+    bb_put(strtab, (uint8_t *)name, strlen(name) + 1);
+    uint8_t ent[24];
+    memset(ent, 0, sizeof(ent));
+    bb_write_le(ent + 0, 4, off);
+    bb_write_le(ent + 4, 1, (uint64_t)((bind << 4) | type));
+    bb_write_le(ent + 6, 2, shndx);
+    bb_write_le(ent + 8, 8, value);
+    bb_write_le(ent + 16, 8, size);
+    bb_put(symtab, ent, 24);
+}
+
+static void ld_put(struct ByteBuf *out, uint8_t *data, size_t len) {
+    if (len) {
+        bb_put(out, data, len);
+    }
+}
+
+static void ld_pad(struct ByteBuf *out, size_t to) {
+    while (out->len < to) {
+        bb_put8(out, 0);
+    }
+}
+
+static void ld_write_file(char *path, uint8_t *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) {
+        error_nof(strcat2("cannot create '", strcat2(path, "'")));
+    }
+    ssize_t wn = write(fd, data, len);
+    if (wn != (ssize_t)len) {
+        close(fd);
+        error_nof(strcat2("writing '", strcat2(path, "' failed")));
+    }
+    close(fd);
+}
+
+/* the name of a file that belongs to the output: its suffix in place of
+ * the output's, or added to it */
+static char *ld_kernel_sibling(char *out_path, char *suffix) {
+    char *dot = NULL;
+    for (char *p = out_path; *p; p++) {
+        if (*p == '.') {
+            dot = p;
+        } else if (*p == '/') {
+            dot = NULL;
+        }
+    }
+    if (dot) {
+        return strcat2(xstrndup(out_path, (size_t)(dot - out_path)), suffix);
+    }
+    return strcat2(out_path, suffix);
+}
+
+/* the ELF, with the symbols; the image, the bytes the loader wants; and the
+ * map, the symbols by address */
+static void ld_kernel_write(char *elf_path) {
+    struct LdOutSec *text = &ldouts[LD_TEXT];
+    struct LdOutSec *ro = &ldouts[LD_RODATA];
+    struct LdOutSec *data = &ldouts[LD_DATA];
+    uint64_t base = ld_kernel_base + KERNEL_VA_OFFSET;
+    uint64_t entry = ldsyms[ld_find_sym("_start_phys")].value;
+
+    /* a local symbol of the kernel's table: each object keeps its own, but a
+     * file's name and a section's do not count, and neither does one in a
+     * section that was dropped.  `sec` gets the output section, -1 for an
+     * absolute symbol, and `va` its address */
+    struct LdLocal {
+        char *name;
+        uint64_t va;
+        uint64_t size;
+        int sec;
+        uint8_t type;
+    };
+    struct LdLocal *locals = NULL;
+    int nlocals = 0, locals_cap = 0;
+    /* a section with no byte and no symbol in it is not written, as GNU ld
+     * does not write it */
+    bool written[5];
+    for (int i = 0; i < 5; i++) {
+        written[i] = ldouts[i].size > 0;
+    }
+    for (int i = 0; i < nldins; i++) {
+        struct LdIn *o = &ldins[i];
+        for (int k = 1; k < o->nsyms; k++) {
+            uint8_t *sym = o->symtab + (uint64_t)k * 24;
+            uint8_t info = bb_read_le(sym + 4, 1);
+            uint8_t type = (uint8_t)(info & 0xF);
+            uint32_t shndx = (uint32_t)bb_read_le(sym + 6, 2);
+            char *nm = (char *)(o->symstr + bb_read_le(sym + 0, 4));
+            if ((info >> 4) != STB_LOCAL || type == STT_FILE || type == STT_SECTION ||
+                shndx == SHN_UNDEF) {
+                continue;
+            }
+            int compact = shndx < o->shnum ? o->orig_to_compact[shndx] : -1;
+            uint64_t va = bb_read_le(sym + 8, 8);
+            int sec = -1;
+            if (shndx != SHN_ABS) {
+                if (compact < 0) {
+                    continue;
+                }
+                va += o->secs[compact].out_va;
+                sec = o->secs[compact].out_sec;
+                written[sec] = true;
+            }
+            if (nlocals >= locals_cap) {
+                locals_cap = locals_cap ? locals_cap * 2 : 256;
+                locals = (struct LdLocal *)xrealloc(locals, sizeof(struct LdLocal) * (size_t)locals_cap);
+            }
+            locals[nlocals].name = nm;
+            locals[nlocals].va = va;
+            locals[nlocals].size = bb_read_le(sym + 16, 8);
+            locals[nlocals].sec = sec;
+            locals[nlocals].type = type;
+            nlocals++;
+        }
+    }
+    for (int i = 0; i < ldsyms_len; i++) {
+        if (ldsyms[i].defined && ldsyms[i].sec >= 0) {
+            written[ldsyms[i].sec] = true;
+        }
+    }
+    /* the index of each section in the table of sections: 1 for the first
+     * one written, after the null entry */
+    int shndx_of[5];
+    int nsections = 1;
+    for (int i = 0; i < 5; i++) {
+        shndx_of[i] = written[i] ? nsections++ : 0;
+    }
+    int symtab_ndx = nsections, strtab_ndx = nsections + 1, shstrtab_ndx = nsections + 2;
+    nsections += 3;
+
+    /* the symbols: each object's locals in the order of the files, then the
+     * globals.  $x and $d, which tell a disassembler code from data, stay in
+     * the table and out of the map */
+    struct ByteBuf symtab, strtab;
+    bb_init(&symtab);
+    bb_init(&strtab);
+    for (int i = 0; i < 24; i++) {
+        bb_put8(&symtab, 0);
+    }
+    bb_put8(&strtab, 0);
+    for (int i = 0; i < nlocals; i++) {
+        struct LdLocal *l = &locals[i];
+        ld_emit_sym(&symtab, &strtab, l->name, l->va, l->size, STB_LOCAL, l->type,
+                    (uint16_t)(l->sec < 0 ? SHN_ABS : shndx_of[l->sec]));
+        if (l->name[0] != '$') {
+            ld_map_add(l->name, l->va, l->size, l->sec, false);
+        }
+    }
+    uint64_t first_nonlocal = symtab.len / 24;
+    for (int i = 0; i < ldsyms_len; i++) {
+        struct LdSym *s = &ldsyms[i];
+        if (!s->defined) {
+            continue;
+        }
+        ld_emit_sym(&symtab, &strtab, s->name, s->value, s->size, STB_GLOBAL, s->type,
+                    (uint16_t)(s->absolute || s->sec < 0 ? SHN_ABS : shndx_of[s->sec]));
+        ld_map_add(s->name, s->value, s->size, s->absolute ? -1 : s->sec, true);
+    }
+
+    /* the segments, as GNU ld makes them of the script's sections: a section
+     * joins the segment of the one before it when it begins no later than
+     * the end of that one's page and is written like it.  In the file, a
+     * segment goes where its address lies from the kernel's first byte, when
+     * that is past what the file holds already, and on the page after it
+     * otherwise */
+    struct LdLoad {
+        uint64_t va, off, filesz, memsz, flags, align, end;
+        bool writable;
+    };
+    struct LdLoad loads[5];
+    int nloads = 0;
+    uint64_t sec_off[5];
+    uint64_t cur = 64;
+    for (int i = 0; i < 5; i++) {
+        if (!written[i]) {
+            continue;
+        }
+        struct LdOutSec *s = &ldouts[i];
+        bool writable = (s->flags & SHF_WRITE) != 0;
+        struct LdLoad *l = nloads ? &loads[nloads - 1] : NULL;
+        if (l && l->writable == writable && s->va <= align_up64(l->end, 4096)) {
+            sec_off[i] = l->off + (s->va - l->va);
+        } else {
+            l = &loads[nloads++];
+            l->va = s->va;
+            l->off = align_up64(cur, 4096) > s->va - base ? align_up64(cur, 4096) : s->va - base;
+            l->filesz = 0;
+            l->flags = PF_R | (writable ? PF_W : 0);
+            l->writable = writable;
+            l->align = s->align;
+            sec_off[i] = l->off;
+        }
+        l->end = s->va + s->size;
+        l->memsz = l->end - l->va;
+        if (s->type != SHT_NOBITS) {
+            l->filesz = l->end - l->va;
+            l->flags |= (s->flags & SHF_EXECINSTR) ? PF_X : 0;
+            cur = l->off + l->filesz;
+        }
+        if (s->align > l->align) {
+            l->align = s->align;
+        }
+    }
+    /* where the bytes in the file end */
+    uint64_t data_end = cur;
+
+    struct ByteBuf out;
+    bb_init(&out);
+    uint8_t ehdr[64];
+    memset(ehdr, 0, sizeof(ehdr));
+    ehdr[0] = 0x7F;
+    ehdr[1] = 'E';
+    ehdr[2] = 'L';
+    ehdr[3] = 'F';
+    ehdr[4] = ELFCLASS64;
+    ehdr[5] = ELFDATA2LSB;
+    ehdr[6] = EV_CURRENT;
+    bb_write_le(ehdr + 16, 2, ET_EXEC);
+    bb_write_le(ehdr + 18, 2, EM_AARCH64);
+    bb_write_le(ehdr + 20, 4, EV_CURRENT);
+    bb_write_le(ehdr + 24, 8, entry);
+    bb_write_le(ehdr + 32, 8, 64);
+    bb_write_le(ehdr + 52, 2, 64);
+    bb_write_le(ehdr + 54, 2, 56);
+    bb_write_le(ehdr + 56, 2, (uint64_t)(nloads + 1));
+    bb_write_le(ehdr + 58, 2, 64);
+    bb_write_le(ehdr + 60, 2, (uint64_t)nsections);
+    bb_write_le(ehdr + 62, 2, (uint64_t)shstrtab_ndx);
+    bb_put(&out, ehdr, 64);
+
+    uint8_t ph[56];
+    for (int i = 0; i < nloads; i++) {
+        /* a segment loads at its physical address, which is its address
+         * less the kernel's offset from the physical one */
+        memset(ph, 0, sizeof(ph));
+        bb_write_le(ph + 0, 4, PT_LOAD);
+        bb_write_le(ph + 4, 4, loads[i].flags);
+        bb_write_le(ph + 8, 8, loads[i].off);
+        bb_write_le(ph + 16, 8, loads[i].va);
+        bb_write_le(ph + 24, 8, loads[i].va - KERNEL_VA_OFFSET);
+        bb_write_le(ph + 32, 8, loads[i].filesz);
+        bb_write_le(ph + 40, 8, loads[i].memsz);
+        bb_write_le(ph + 48, 8, loads[i].align);
+        bb_put(&out, ph, 56);
+    }
+    /* no executable stack */
+    memset(ph, 0, sizeof(ph));
+    bb_write_le(ph + 0, 4, PT_GNU_STACK);
+    bb_write_le(ph + 4, 4, PF_R | PF_W);
+    bb_write_le(ph + 48, 8, 16);
+    bb_put(&out, ph, 56);
+
+    for (int i = 0; i < 5; i++) {
+        if (written[i] && ldouts[i].type != SHT_NOBITS) {
+            ld_pad(&out, sec_off[i]);
+            ld_put(&out, ldouts[i].buf.data, ldouts[i].buf.len);
+        }
+    }
+
+    uint64_t symtab_off = out.len;
+    ld_put(&out, symtab.data, symtab.len);
+    uint64_t strtab_off = out.len;
+    ld_put(&out, strtab.data, strtab.len);
+
+    /* the names of the sections, in the order of their headers */
+    struct ByteBuf shstr;
+    bb_init(&shstr);
+    bb_put8(&shstr, 0);
+    uint64_t shname[9];
+    shname[0] = 0;
+    for (int i = 1; i < nsections; i++) {
+        shname[i] = shstr.len;
+        char *nm = i == symtab_ndx ? (char *)".symtab" : i == strtab_ndx ? (char *)".strtab"
+                                                                  : (char *)".shstrtab";
+        for (int k = 0; k < 5; k++) {
+            if (shndx_of[k] == i) {
+                nm = ldouts[k].name;
+            }
+        }
+        bb_put(&shstr, (uint8_t *)nm, strlen(nm) + 1);
+    }
+    uint64_t shstr_off = out.len;
+    ld_put(&out, shstr.data, shstr.len);
+    ld_pad(&out, align_up64(out.len, 8));
+    uint64_t shoff = out.len;
+
+    /* the null entry, the sections written, .symtab, .strtab and .shstrtab */
+    uint8_t *shdrs = (uint8_t *)xcalloc((size_t)nsections, 64);
+    for (int k = 0; k < 5; k++) {
+        struct LdOutSec *s = &ldouts[k];
+        uint8_t *sh = shdrs + (uint64_t)shndx_of[k] * 64;
+        if (!written[k]) {
+            continue;
+        }
+        bb_write_le(sh + 0, 4, (uint64_t)shname[shndx_of[k]]);
+        bb_write_le(sh + 4, 4, s->type);
+        bb_write_le(sh + 8, 8, s->flags);
+        bb_write_le(sh + 16, 8, s->va);
+        /* a section with no bytes in the file is placed where the bytes end */
+        bb_write_le(sh + 24, 8, s->type == SHT_NOBITS ? data_end : sec_off[k]);
+        bb_write_le(sh + 32, 8, s->size);
+        bb_write_le(sh + 48, 8, s->align);
+    }
+    uint8_t *sh = shdrs + (uint64_t)symtab_ndx * 64;
+    bb_write_le(sh + 0, 4, (uint64_t)shname[symtab_ndx]);
+    bb_write_le(sh + 4, 4, SHT_SYMTAB);
+    bb_write_le(sh + 24, 8, symtab_off);
+    bb_write_le(sh + 32, 8, symtab.len);
+    bb_write_le(sh + 40, 4, (uint64_t)strtab_ndx);
+    bb_write_le(sh + 44, 4, first_nonlocal);
+    bb_write_le(sh + 48, 8, 8);
+    bb_write_le(sh + 56, 8, 24);
+    sh = shdrs + (uint64_t)strtab_ndx * 64;
+    bb_write_le(sh + 0, 4, (uint64_t)shname[strtab_ndx]);
+    bb_write_le(sh + 4, 4, SHT_STRTAB);
+    bb_write_le(sh + 24, 8, strtab_off);
+    bb_write_le(sh + 32, 8, strtab.len);
+    bb_write_le(sh + 48, 8, 1);
+    sh = shdrs + (uint64_t)shstrtab_ndx * 64;
+    bb_write_le(sh + 0, 4, (uint64_t)shname[shstrtab_ndx]);
+    bb_write_le(sh + 4, 4, SHT_STRTAB);
+    bb_write_le(sh + 24, 8, shstr_off);
+    bb_write_le(sh + 32, 8, shstr.len);
+    bb_write_le(sh + 48, 8, 1);
+    bb_put(&out, shdrs, (size_t)nsections * 64);
+    bb_write_le(out.data + 40, 8, shoff);
+    ld_write_file(elf_path, out.data, out.len);
+
+    /* the image: from the first byte of the kernel to the end of the last
+     * section that has bytes, the gaps zero */
+    struct ByteBuf img;
+    bb_init(&img);
+    ld_put(&img, text->buf.data, text->buf.len);
+    if (written[LD_RODATA]) {
+        ld_pad(&img, ro->va - base);
+        ld_put(&img, ro->buf.data, ro->buf.len);
+    }
+    if (data->size) {
+        ld_pad(&img, data->va - base);
+        ld_put(&img, data->buf.data, data->buf.len);
+    }
+    ld_write_file(ld_kernel_sibling(elf_path, (char *)".img"), img.data, img.len);
+
+    /* the map, by address */
+    for (int i = 1; i < nldmap; i++) {
+        struct LdMapSym key = ld_map[i];
+        int j = i - 1;
+        while (j >= 0 && ld_map_before(&key, &ld_map[j])) {
+            ld_map[j + 1] = ld_map[j];
+            j--;
+        }
+        ld_map[j + 1] = key;
+    }
+    struct ByteBuf map;
+    bb_init(&map);
+    for (int i = 0; i < nldmap; i++) {
+        struct LdMapSym *m = &ld_map[i];
+        char *where = m->sec < 0 ? (char *)"abs" : ldouts[m->sec].name;
+        char *size = i2s((long)m->size);
+        bb_put(&map, (uint8_t *)x2s(m->va), 16);
+        bb_put(&map, (uint8_t *)" ", 1);
+        for (int k = (int)strlen(size); k < 10; k++) {
+            bb_put8(&map, ' ');
+        }
+        bb_put(&map, (uint8_t *)size, strlen(size));
+        bb_put(&map, (uint8_t *)(m->global ? " g " : " l "), 3);
+        bb_put(&map, (uint8_t *)where, strlen(where));
+        for (int k = (int)strlen(where); k < 15; k++) {
+            bb_put8(&map, ' ');
+        }
+        bb_put(&map, (uint8_t *)m->name, strlen(m->name));
+        bb_put8(&map, '\n');
+    }
+    ld_write_file(ld_kernel_sibling(elf_path, (char *)".map"), map.data, map.len);
+}
+
+static void link_kernel(char **inputs, int ninputs, char *out_path) {
+    nldins = 0;
+    ldins = NULL;
+    ldsyms_len = 0;
+    for (int i = 0; i < ninputs; i++) {
+        ld_load(inputs[i]);
+    }
+    for (int i = 0; i < nldins; i++) {
+        ld_parse(&ldins[i]);
+    }
+    ld_collect_symbols();
+    /* what the layout defines is defined; the values come with it */
+    for (int i = 0; i < (int)(sizeof(ld_kernel_syms) / sizeof(ld_kernel_syms[0])); i++) {
+        int gi = ld_find_sym((char *)ld_kernel_syms[i]);
+        if (gi < 0) {
+            gi = ld_add_sym((char *)ld_kernel_syms[i]);
+        }
+        struct LdSym *s = &ldsyms[gi];
+        s->defined = true;
+        s->by_link = true;
+    }
+    for (int i = 0; i < ldsyms_len; i++) {
+        if (!ldsyms[i].defined && !ldsyms[i].is_common) {
+            error_nof(strcat2("undefined reference to '", strcat2(ldsyms[i].name, "'")));
+        }
+    }
+    ld_kernel_layout();
+    ld_assign_global_values();
+    ld_kernel_finish();
+    ld_apply_relas();
+    ld_kernel_write(out_path);
+}
+
 /* ================= assembler =================
  *
  * The AArch64 assembly Malix is written in: the boot, vector and context
@@ -9073,6 +9845,8 @@ struct AsmRef {
                           forwards ('f'); 0 and 0 when none */
     int lit;           /* literal pool entry the word points at; -1 none */
     int sym2;          /* "sym - sym2" in data; -1 when the word is not that */
+    bool nullsym;      /* the relocation names no symbol at all, as GNU as
+                        * writes "constant - ." in data */
 };
 
 struct AsmLit {        /* an entry of a literal pool */
@@ -9600,9 +10374,16 @@ static int asm_cond(char *s) {
 /* a symbol's name: it starts as a C identifier or with a dot and goes on
  * as long as tokens touch -- ".L" is one spelling, "vec_unhandled_" + "0"
  * are two tokens of one name */
+/* a "." that is the current position, not the start of a name such as
+ * .Lloop: no identifier follows it on the same line, right after it */
+static bool asm_is_dot(Token *t) {
+    return equal_tok(t, ".") &&
+           (t->next->at_bol || t->next->has_space || t->next->kind != TK_IDENT);
+}
+
 static char *asm_symbol_name(Token **rest, Token *t, bool dash) {
     bool first = t->kind == TK_IDENT || (t->kind == TK_PUNCT && equal_tok(t, "."));
-    if (!first || (equal_tok(t, ".") && t->next->kind != TK_IDENT)) {
+    if (!first || asm_is_dot(t)) {
         return NULL;
     }
     size_t cap = 64;
@@ -9635,6 +10416,12 @@ static char *asm_symbol_name(Token **rest, Token *t, bool dash) {
 /* ---- expressions ---- */
 
 static void asm_expr(Token **rest, Token *t, struct AsmVal *v);
+
+/* that an expression read ".", the current position, and a shift its
+ * reading adds to it: a data directive reads its expression a second time
+ * with "." a thousand bytes on, to see how the position enters it */
+static bool asm_dot_seen;
+static int64_t asm_dot_bias;
 
 static int64_t asm_primary(Token **rest, Token *t, struct AsmVal *v) {
     if (t->kind == TK_NUM) {
@@ -9672,12 +10459,13 @@ static int64_t asm_primary(Token **rest, Token *t, struct AsmVal *v) {
         v->spec = spec;
         return 0;
     }
-    if (equal_tok(t, ".") && t->next->kind != TK_IDENT) {
+    if (asm_is_dot(t)) {
         /* the current position */
         if (asm_inline) {
             asm_error(t, "inline assembly cannot name its own address");
         }
-        asm_val_const(v, asm_pos());
+        asm_dot_seen = true;
+        asm_val_const(v, asm_pos() + asm_dot_bias);
         *rest = t->next;
         return 0;
     }
@@ -11661,19 +12449,80 @@ static void asm_space_directive(Token *t, Token *stop) {
     asm_out_fill(n, fill, 1);
 }
 
-/* .byte, .hword, .short, .word, .long, .int, .quad, .xword; a symbol goes
- * into two, four or eight bytes, as a relocation of that size; none of them
- * changes the section's alignment */
+/* how the current position enters an expression that reads it: the
+ * expression is read again with "." a thousand bytes on, and the constant
+ * is that many times the coefficient, when the symbol is still the same */
+static int64_t asm_dot_coefficient(struct AsmVal *v, Token *start) {
+    struct AsmVal again;
+    Token *next;
+    asm_diff_ok = true;
+    asm_dot_bias = 1000;
+    asm_expr(&next, start, &again);
+    asm_dot_bias = 0;
+    asm_diff_ok = false;
+    int64_t d = again.val - v->val;
+    if (again.sym != v->sym || again.num != v->num || again.spec != v->spec || d % 1000 != 0) {
+        return 0;
+    }
+    return d / 1000;
+}
+
+/* .byte, .hword, .short, .word, .long, .int, .quad, .xword: a symbol goes
+ * into two, four or eight bytes, as a relocation of that size, and none of
+ * the directives changes the section's alignment.  "." enters in the two
+ * forms GNU as has: subtracted once, "symbol - ." or "constant - .", it
+ * makes a PC-relative word, a relocation of the PREL kind with what is
+ * left for its addend; added once, "." with constants is the address in its
+ * own section, a relocation against the section.  In any other way it is
+ * no form GNU as has either. */
 static void asm_data_directive(Token *t, Token *stop, int size) {
     Token *next = t;
     asm_data();
     for (;;) {
         struct AsmVal v;
+        Token *start = next;
+        bool prel = false, here = false;
+        asm_dot_seen = false;
         asm_diff_ok = true;
         asm_diff_a = asm_diff_b = -1;
         asm_expr(&next, next, &v);
         asm_diff_ok = false;
-        if (asm_diff_a >= 0) {
+        if (asm_dot_seen) {
+            if (size == 1) {
+                asm_error(t, "a symbol goes into a .quad, a .word or a .short");
+            }
+            if (v.num || asm_diff_a >= 0) {
+                asm_error(t, "with the current position \".\", a word reads \"symbol - .\" or a constant");
+            }
+            int64_t k = asm_dot_coefficient(&v, start);
+            if (v.sym >= 0 && k == -1 && v.spec == SPEC_NONE) {
+                prel = true;
+            } else if (v.sym < 0 && k == 1) {
+                here = true;
+            } else if (v.sym < 0 && k == -1) {
+                /* a constant less ".": the relocation names no symbol, as
+                 * GNU as writes this one, and the constant is the addend */
+                v.sym = -1;
+                prel = true;
+            } else if (k != 0) {
+                asm_error(t, "with the current position \".\", a word reads \"symbol - .\", "
+                             "\"constant - .\" or a constant");
+            }
+        }
+        if (here) {
+            asm_add_ref(size == 8 ? R_AARCH64_ABS64 : size == 4 ? R_AARCH64_ABS32 : R_AARCH64_ABS16, &v);
+            arefs[narefs - 1].sym = -1;
+            arefs[narefs - 1].ssec = acur;
+            asm_out_value(0, size);
+        } else if (prel) {
+            /* the addend is what is left of the constant once "." is taken
+             * out of it */
+            v.val += asm_pos();
+            asm_add_ref(size == 8 ? R_AARCH64_PREL64 : size == 4 ? R_AARCH64_PREL32 : R_AARCH64_PREL16,
+                        &v);
+            arefs[narefs - 1].nullsym = v.sym < 0;
+            asm_out_value(0, size);
+        } else if (asm_diff_a >= 0) {
             int rtype = size == 8 ? R_AARCH64_ABS64 : size == 4 ? R_AARCH64_ABS32 : R_AARCH64_ABS16;
             asm_add_ref(rtype, &v);
             arefs[narefs - 1].sym = asm_diff_a;
@@ -12393,6 +13242,11 @@ static void asm_resolve(void) {
         struct AsmRef *r = &arefs[i];
         int64_t value;
         int tsec;
+        if (r->sym < 0 && r->lit < 0 && !r->num && r->sym2 < 0) {
+            /* "." on its own: the word names the section's own symbol from
+             * the start */
+            continue;
+        }
         if (r->sym2 >= 0) {
             /* "a - b" of two symbols of one file: a constant once both are
              * defined, in one section or both absolute */
@@ -12439,6 +13293,16 @@ static void asm_resolve(void) {
                         r->rtype == R_AARCH64_ADR_PREL_LO21 || r->rtype == R_AARCH64_LD_PREL_LO19;
         bool absolute = r->rtype == R_AARCH64_ABS64 || r->rtype == R_AARCH64_ABS32 ||
                         r->rtype == R_AARCH64_ABS16;
+        bool prel = r->rtype == R_AARCH64_PREL64 || r->rtype == R_AARCH64_PREL32 ||
+                    r->rtype == R_AARCH64_PREL16;
+        if (prel && tsec == r->sec) {
+            /* "symbol - ." inside one section is settled whatever the symbol
+             * is called from outside: the distance */
+            int bytes_n = r->rtype == R_AARCH64_PREL64 ? 8 : r->rtype == R_AARCH64_PREL32 ? 4 : 2;
+            bb_write_le(asecs[r->sec].data.data + r->off, bytes_n, (uint64_t)(value - r->off));
+            r->rtype = R_AARCH64_NONE;
+            continue;
+        }
         if (relative && tsec == r->sec && local) {
             asm_patch_word(r->sec, r->off, asm_form(r->rtype), value - r->off);
             r->rtype = R_AARCH64_NONE;
@@ -12700,9 +13564,11 @@ static void asm_write_object(char *path) {
     for (int i = 0; i < nasecs; i++) {
         int e = elf_idx[i];
         size[e] = asecs[i].data.len;
-        offset[e] = off;
+        /* a section lies in the file as aligned as it is in memory, up to
+         * 8 bytes: GNU as aligns no offset further, whatever the section */
+        offset[e] = align_up64(off, asecs[i].align < 8 ? (uint64_t)asecs[i].align : 8);
         if (asecs[i].type != SHT_NOBITS) {
-            off += size[e];
+            off = offset[e] + size[e];
         }
     }
     off = align_up64(off, 8);
@@ -12752,6 +13618,9 @@ static void asm_write_object(char *path) {
     bb_put(&out, ehdr, 64);
     for (int i = 0; i < nasecs; i++) {
         if (asecs[i].type != SHT_NOBITS) {
+            while (out.len < offset[elf_idx[i]]) {
+                bb_put8(&out, 0);
+            }
             bb_put(&out, asecs[i].data.data, asecs[i].data.len);
         }
     }
@@ -12772,7 +13641,8 @@ static void asm_write_object(char *path) {
             if (r->sec != i || r->rtype == R_AARCH64_NONE) {
                 continue;
             }
-            int sym = r->sym >= 0 ? emit_index[r->sym] : emit_index[asecs[r->ssec].sym];
+            int sym = r->nullsym ? 0
+                     : r->sym >= 0 ? emit_index[r->sym] : emit_index[asecs[r->ssec].sym];
             bb_put64(&out, (uint64_t)r->off);
             bb_put64(&out, ((uint64_t)(uint32_t)sym << 32) | (uint64_t)(uint32_t)r->rtype);
             bb_put64(&out, (uint64_t)r->addend);
@@ -13061,6 +13931,38 @@ static bool file_exists(char *path) {
     return true;
 }
 
+/* a number of the command line, hex with a 0x before it or decimal */
+static bool parse_uint(const char *s, uint64_t *out) {
+    uint64_t v = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        if (!*s) {
+            return false;
+        }
+        for (; *s; s++) {
+            int d = *s >= '0' && *s <= '9' ? *s - '0'
+                    : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10
+                    : *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : -1;
+            if (d < 0 || v > ~0ULL >> 4) {
+                return false;
+            }
+            v = v * 16 + (uint64_t)d;
+        }
+    } else {
+        if (!*s) {
+            return false;
+        }
+        for (; *s; s++) {
+            if (*s < '0' || *s > '9' || v > (~0ULL - (uint64_t)(*s - '0')) / 10) {
+                return false;
+            }
+            v = v * 10 + (uint64_t)(*s - '0');
+        }
+    }
+    *out = v;
+    return true;
+}
+
 int main(int argc, char **argv) {
     const char *out_path = "a.out";
     bool compile_only = false;
@@ -13074,6 +13976,16 @@ int main(int argc, char **argv) {
             compile_only = true;
         } else if (strcmp(a, "-nostdlib") == 0) {
             nostdlib = true;
+        } else if (strcmp(a, "-kernel") == 0) {
+            /* the kernel is linked for being loaded at this physical address,
+             * on a page of its own and inside the 4 GiB it maps */
+            ld_kernel = true;
+            if (i + 1 >= argc || !parse_uint(argv[i + 1], &ld_kernel_base) ||
+                (ld_kernel_base & 0xFFF) || ld_kernel_base > 0xFFFFFFFFULL) {
+                dprintf(STDERR_FILENO, "mcc: -kernel takes the page-aligned physical address the kernel is loaded at, below 4 GiB, as 0x40200000\n");
+                return 1;
+            }
+            i++;
         } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
         } else if (strncmp(a, "-I", 2) == 0) {
@@ -13100,9 +14012,10 @@ int main(int argc, char **argv) {
     }
     if (ninputs == 0) {
         dprintf(STDERR_FILENO, "usage: mcc [-c] [-o out] [-Idir] [-Ddef] <input.c|input.S|input.o>...\n");
+        dprintf(STDERR_FILENO, "       mcc -kernel 0x40200000 -o malix.elf <object.o>...   (and malix.img, malix.map)\n");
         return 1;
     }
-    if (compile_only && ninputs > 1) {
+    if (compile_only && (ninputs > 1 || ld_kernel)) {
         dprintf(STDERR_FILENO, "mcc: -c with -o takes one input file\n");
         return 1;
     }
@@ -13159,11 +14072,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* add the runtime objects */
+    /* the runtime objects, unless the kernel is being linked: it has all
+     * of its own */
     static const char *const rt_dirs[] = {
         "build/obj/user/lib", "/lib/mcc", NULL
     };
-    bool have_rt = nostdlib;
+    bool have_rt = nostdlib || ld_kernel;
     for (int d = 0; rt_dirs[d] && !have_rt; d++) {
         char p2[128];
         strcpy(p2, rt_dirs[d]);
@@ -13184,7 +14098,11 @@ int main(int argc, char **argv) {
         error_nof("runtime objects not found (crt0.o/syscall.o/ulibc.o)");
     }
 
-    link_objects(objs, nobjs, (char *)out_path);
+    if (ld_kernel) {
+        link_kernel(objs, nobjs, (char *)out_path);
+    } else {
+        link_objects(objs, nobjs, (char *)out_path);
+    }
 
     /* remove temp objects (deterministic order) */
     for (int i = 0; i < nobjs; i++) {
@@ -13193,7 +14111,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("[mcc] compiled %s -> %s\n", first_src ? first_src : inputs[0],
-           out_path);
+    if (ld_kernel) {
+        printf("[mcc] linked %s -> %s, %s, %s\n", first_src ? first_src : inputs[0],
+               out_path, ld_kernel_sibling((char *)out_path, (char *)".img"),
+               ld_kernel_sibling((char *)out_path, (char *)".map"));
+    } else {
+        printf("[mcc] compiled %s -> %s\n", first_src ? first_src : inputs[0],
+               out_path);
+    }
     return 0;
 }

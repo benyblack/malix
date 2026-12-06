@@ -49,7 +49,7 @@ FILE_FLAGS = {
     "directives.S": ["-DSWAP=1"],
 }
 
-RTYPES = {257: "ABS64", 258: "ABS32", 259: "ABS16", 261: "PREL32", 273: "LD_PREL_LO19",
+RTYPES = {257: "ABS64", 258: "ABS32", 259: "ABS16", 260: "PREL64", 261: "PREL32", 262: "PREL16", 273: "LD_PREL_LO19",
           274: "ADR_PREL_LO21", 275: "ADR_PREL_PG_HI21", 277: "ADD_ABS_LO12_NC",
           278: "LDST8", 279: "TSTBR14", 280: "CONDBR19", 282: "JUMP26", 283: "CALL26",
           284: "LDST16", 285: "LDST32", 286: "LDST64", 299: "LDST128"}
@@ -85,7 +85,7 @@ def parse(path):
         end = d.index(b"\0", base + off)
         return d[base + off:end].decode("latin1")
 
-    secs = [dict(name=cstr(sh[0], names_off), type=sh[1], flags=sh[2], off=sh[4],
+    secs = [dict(name=cstr(sh[0], names_off), type=sh[1], flags=sh[2], addr=sh[3], off=sh[4],
                  size=sh[5], link=sh[6], info=sh[7], align=sh[8]) for sh in shs]
     syms = []
     for s in secs:
