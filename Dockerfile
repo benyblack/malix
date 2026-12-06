@@ -13,7 +13,7 @@ RUN apt-get update && \
         curl \
         ca-certificates && \
     if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
-        apt-get install -y --no-install-recommends gcc binutils; \
+        apt-get install -y --no-install-recommends gcc binutils libc6-dev; \
     else \
         apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu; \
     fi && \
