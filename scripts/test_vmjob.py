@@ -217,7 +217,14 @@ def main() -> int:
         m2 = re.search(r"\[(\d+)\]", bg_out)
         assert m2, f"Could not parse cat pid from:\n{bg_out}"
         cat_pid = int(m2.group(1))
-        ttin_out = sess.run_cmd("echo tick", ["tick"])
+        # The reader is stopped once it has started and reached its first
+        # read, and the shell reports a stop after a command line: the one
+        # that launched it, if the reader was quick, or one after it
+        ttin_out = bg_out
+        for _ in range(10):
+            if "Stopped (tty input)" in ttin_out:
+                break
+            ttin_out += sess.run_cmd("echo tick", ["tick"])
         assert "Stopped (tty input)" in ttin_out, (
             f"Expected SIGTTIN stop notification:\n{ttin_out}"
         )

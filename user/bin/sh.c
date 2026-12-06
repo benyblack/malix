@@ -22,6 +22,27 @@ static pid_t shell_pgid;
 
 static bool prev_was_cr = false;
 
+/* How the shell takes the terminal's signals at its prompt: none of them
+ * stops or ends it */
+static void ignore_tty_signals(void) {
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+}
+
+/* A terminal signal that came while a job was starting.  Until the job has
+ * the terminal, the terminal sends to the shell's group, so while a job
+ * starts the shell takes those signals in place of ignoring them, to send
+ * them on once it has started.  A child keeps this handler from fork until
+ * exec_cmd has set a program's dispositions, and keeps what comes for it
+ * the same way. */
+static volatile int start_signal;
+
+static void on_start_signal(int sig) {
+    start_signal = sig;
+}
+
 static struct job *job_alloc(pid_t pgid, const char *cmd, bool bg) {
     int next_id = 1;
     for (int i = 0; i < MAX_JOBS; i++) {
@@ -495,8 +516,20 @@ static void exec_cmd(struct simple_cmd *cmd) {
         path[sizeof(path) - 1] = '\0';
     }
 
-    exec(path, cmd->argv);
-    dprintf(STDERR_FILENO, "sh: %s: command not found\n", cmd->argv[0]);
+    /* A terminal signal that came on the way here is the program's: its
+     * default action is taken here, at the program's door, where nothing of
+     * the shell's is left to run should the job be continued later */
+    if (start_signal) {
+        kill(getpid(), start_signal);
+    }
+    /* No such file is a command that does not exist; anything else, a file
+     * that is there and cannot be run */
+    int rc = exec(path, cmd->argv);
+    if (rc == -ENOENT) {
+        dprintf(STDERR_FILENO, "sh: %s: command not found\n", cmd->argv[0]);
+    } else {
+        dprintf(STDERR_FILENO, "sh: %s: cannot execute\n", cmd->argv[0]);
+    }
     exit(127);
 }
 
@@ -600,10 +633,16 @@ static int run_pipeline(char *seg) {
 
     pid_t pids[MAX_CMDS];
     pid_t pgid = 0;
+    /* A Ctrl-C or Ctrl-Z typed from here on is the job's */
+    start_signal = 0;
+    signal(SIGINT, on_start_signal);
+    signal(SIGQUIT, on_start_signal);
+    signal(SIGTSTP, on_start_signal);
     for (int i = 0; i < ncmds; i++) {
         pid_t pid = fork();
         if (pid < 0) {
             dprintf(STDERR_FILENO, "sh: fork failed\n");
+            ignore_tty_signals();
             return 1;
         }
         if (pid == 0) {
@@ -647,13 +686,24 @@ static int run_pipeline(char *seg) {
         /* Backward-compatible launch format: [<pid>] */
         printf("[%d]\n", pids[ncmds - 1]);
         job_alloc(pgid, cmdline, true);
+    } else {
+        /* Hand the terminal to the foreground pipeline */
+        tcsetpgrp(STDIN_FILENO, pgid);
+    }
+
+    /* The shell takes the terminal's signals as at its prompt again, and
+     * the job gets the one that came while it started */
+    ignore_tty_signals();
+    if (start_signal) {
+        kill(-pgid, start_signal);
+        start_signal = 0;
+    }
+
+    if (background) {
         return 0;
     }
 
     struct job *fj = job_alloc(pgid, cmdline, false);
-
-    /* Hand the terminal to the foreground pipeline */
-    tcsetpgrp(STDIN_FILENO, pgid);
 
     int last_status = 0;
     int stop_status = 0;
@@ -942,10 +992,7 @@ int main(void) {
 
     /* Classic interactive-shell signal posture: ignore terminal signals so
      * Ctrl-C / Ctrl-Z never kill or stop the shell itself */
-    signal(SIGINT, SIG_IGN);
-    signal(SIGTSTP, SIG_IGN);
-    signal(SIGTTOU, SIG_IGN);
-    signal(SIGQUIT, SIG_IGN);
+    ignore_tty_signals();
 
     /* New session with this shell as its leader and controlling terminal */
     setsid();
