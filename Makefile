@@ -564,7 +564,10 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 # Debian's dynamic loader (PT_INTERP target of every Debian binary) ships in
 # the initrd at the exact interp path when the build environment provides it;
 # libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
-LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+# It is where Debian has it, or where an image of Malix's has it, so that a
+# build on Malix carries it on from the image it runs
+LD_LINUX_SRC ?= $(firstword $(wildcard /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 \
+                              /lib/ld-linux-aarch64.so.1))
 
 # --- What an image carries for a build on Malix: the tree in /src, and the runtime objects ---
 # Guest layout:  /src/Makefile  /src/bin/*.c  /src/lib/*  /src/include/*.h
