@@ -23,6 +23,11 @@ INITRD_TAR   := $(BUILD_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
 MCC_HOST     := $(BUILD_DIR)/mcc-host
 SDCARD_IMG   := build/sdcard.img
+# Malix built by Malix (selfhost/Makefile): the image of the board
+SELFHOST_DIR := $(if $(filter virt,$(BOARD)),build-selfhost,build-selfhost-$(BOARD))
+SELFHOST_SRC := $(SELFHOST_DIR)/src
+SELFHOST_IMG := $(SELFHOST_SRC)/out/malix.img
+SELFHOST_ELF := $(SELFHOST_SRC)/out/malix.elf
 
 QEMU         := qemu-system-aarch64
 QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
@@ -145,6 +150,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
+        selfhost selfhost-stage test-selfhost-kernel test-selfhost-vm vm-gui-selfhost \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
@@ -173,6 +179,10 @@ image: docker-ensure
 raspi4b: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=raspi4b build
 
+# Malix built by Malix: the self-hosted image of the board, from selfhost/Makefile
+selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) selfhost
+
 sdcard: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make sdcard
 
@@ -188,8 +198,19 @@ vm-run: vm-build
 vm-gui: vm-build
 	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
 
+# The same, with the kernel and the userland Malix built itself
+vm-gui-selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	./build/malix-vm --kernel build-selfhost-applevz/src/out/malix.img --cpus 2 --mem 128 --net --gui
+
 test-vm: vm-build
 	python3 scripts/test_vm.py
+
+test-selfhost-vm: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm.py build/malix-vm build-selfhost-applevz/src/out/malix.img
 
 test-vm-full: vm-build
 	python3 scripts/test_vm_full.py
@@ -257,6 +278,10 @@ test-mcc-kernel: build
 test-ld: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-ld
 
+# The suites against the self-hosted image, in place of the gcc-built one
+test-selfhost-kernel: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=virt test-selfhost-kernel
+
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
 
@@ -279,10 +304,10 @@ test-all: docker-ensure
 	fi
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(SELFHOST_DIR)
 
 clean-all:
-	rm -rf build build-raspi4b build-applevz
+	rm -rf build build-raspi4b build-applevz build-selfhost build-selfhost-raspi4b build-selfhost-applevz
 
 else
 
@@ -310,8 +335,18 @@ vm-run:
 vm-gui:
 	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
 
+vm-gui-selfhost:
+	$(MAKE) BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	./build/malix-vm --kernel build-selfhost-applevz/src/out/malix.img --cpus 2 --mem 128 --net --gui
+
 test-vm:
 	python3 scripts/test_vm.py
+
+test-selfhost-vm:
+	$(MAKE) BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm.py build/malix-vm build-selfhost-applevz/src/out/malix.img
 
 test-vm-full:
 	python3 scripts/test_vm_full.py
@@ -540,6 +575,50 @@ $(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $
 		echo "initrd: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
 	fi
 	tar --format=ustar --owner=0 --group=0 -C $(BUILD_DIR)/rootfs -cf $@ .
+
+# --- Malix built by Malix ---
+
+# selfhost/Makefile builds the system out of the tree an image carries in
+# /src, so that the build on Malix runs from the same file.  On the host
+# the tree is staged under build-selfhost/src, with Debian's loader beside
+# it where /lib has it, and built there by GNU make with mcc-host: nothing
+# of the system is compiled by gcc.
+# A tar that writes the same archive from the same files every time, as
+# Malix's own tar does.  A file the archive holds twice, as the payload's
+# etc and /etc are one file, is written out twice and not linked to itself.
+SELFHOST_TAR := tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar \
+                --hard-dereference
+
+selfhost-stage:
+	sh scripts/stage-tree.sh $(SELFHOST_SRC)/kernel kernel
+	sh scripts/stage-tree.sh $(SELFHOST_SRC)/bin user/bin/*.c
+	sh scripts/stage-tree.sh $(SELFHOST_SRC)/lib user/lib/crt0.S user/lib/syscall.S \
+		user/lib/ulibc.c user/lib/gui.c user/lib/font8x16.c
+	sh scripts/stage-tree.sh $(SELFHOST_SRC)/include sysroot/include/*.h \
+		user/lib/ulibc.h user/lib/gui.h
+	sh scripts/stage-tree.sh $(SELFHOST_SRC)/include/malix include/malix/*.h
+	sh scripts/stage-tree.sh $(SELFHOST_SRC)/etc rootfs/etc/motd rootfs/etc/hostname
+	sh scripts/stage-tree.sh $(SELFHOST_SRC) selfhost/Makefile
+	@if [ -f "$(LD_LINUX_SRC)" ]; then \
+		mkdir -p $(SELFHOST_DIR)/lib && \
+		cp $(LD_LINUX_SRC) $(SELFHOST_DIR)/lib/ld-linux-aarch64.so.1; \
+	else \
+		echo "selfhost: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
+	fi
+
+selfhost: selfhost-stage $(MCC_HOST)
+	$(MAKE) -C $(SELFHOST_SRC) CC=$(abspath $(MCC_HOST)) TAR='$(SELFHOST_TAR)' \
+		BOARD_FLAGS='$(BOARD_CFLAGS)' KERNEL_BASE=$(KERNEL_PHYS_BASE) BOARD_SRCS='$(KERNEL_SD_SRCS)'
+	@ls -lh $(SELFHOST_IMG)
+
+# Every suite that takes a kernel, against the kernel and the userland Malix
+# built itself instead of the ones gcc did.  test-mcc and test-bootstrap
+# read the payload of the default image and are not among them.
+SELFHOST_TESTS := test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp \
+                  test-apps test-usb test-poll-sock test-busybox test-dyn test-python test-image
+
+test-selfhost-kernel: selfhost
+	$(MAKE) KERNEL_ELF=$(SELFHOST_ELF) KERNEL_IMG=$(SELFHOST_IMG) $(SELFHOST_TESTS)
 
 # --- Kernel ---
 

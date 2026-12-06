@@ -25,7 +25,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - **Static Linux binaries**: auto-detects standard Linux static ELFs (`PT_NOTE`/`PT_TLS`/`ELFOSABI_LINUX`), constructs a Linux `argc`/`argv`/`envp`/`auxv` stack, and dispatches Linux AArch64 syscalls (`kernel/linux_abi.c`), running **unmodified Debian 13 `busybox-static`** (`uname`, `expr`, `awk`, `tr`, `sh` with `clone`/`pipe2`/`SIGCHLD`, `ls` via `getdents64`, `cat`).
 - **Dynamically linked binaries**: `PT_INTERP` is honoured and `/lib/ld-linux-aarch64.so.1` loads glibc 2.41 from the ext2 disk, so **unmodified Debian 13 `bash` and `dash`** (PIE) run as interactive shells on the Malix console.
 - **Threads, readiness and terminals**: `clone` threads with TLS, `futex` (wait, wake, requeue, bitsets, priority inheritance), `poll`/`ppoll`/`pselect6`, `epoll` (`create1`, `ctl`, `pwait`), pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`) with a termios line discipline. Together enough for **unmodified Debian 13 `python3.13`**: threads, sockets, `subprocess`, `pty.spawn` of an interactive bash with `^Z`/`bg`/`fg`/`^C`, and the REPL itself.
-- **Self-hosting C compiler (`/bin/mcc`)**: written in the C it compiles; running inside Malix it rebuilds every userland program from source, and itself byte for byte (`mcc → mcc2 → mcc3`). See [Self-hosting](#self-hosting-malix-rebuilds-itself-on-itself-make-mcc-host-make-test-bootstrap-make-test-mcc-native).
+- **Self-hosting C compiler (`/bin/mcc`)**: written in the C it compiles; running inside Malix it rebuilds every userland program from source, and itself byte for byte (`mcc → mcc2 → mcc3`), and on the build host, as `mcc-host`, it builds the kernel, the library and every program with nothing compiled by gcc (`make selfhost`). See [Self-hosting](#self-hosting-malix-rebuilds-itself-on-itself-make-selfhost-make-test-bootstrap-make-test-mcc-native-make-test-as-make-test-ld).
 
 ### Tier 4 — Real Hardware & Native Apple Silicon VM
 - **Standard ARM64 Linux `Image` + FDT/DTB**: 64-byte `ARM\x64` boot header (`build/malix.img`), EL2-to-EL1 drop, position-independent self-relocation with DTB overlap protection, and live Flattened Device Tree parsing (`kernel/fdt.c`, `kernel/board.c`).
@@ -37,7 +37,7 @@ A Unix/Linux-like operating system kernel and self-hosting userland written from
 - The Linux ABI layer implements the syscalls the Debian binaries above call, not the whole Linux surface; a program that steps outside it fails at that call.
 - `/proc` is small: with no `/proc/<pid>/stat`, programs that scan it (busybox `ps`, `pidof`) list nothing. Malix's own `ps` does not depend on it.
 - `ext2` is the only writable filesystem; the FAT boot partition on the Raspberry Pi is read-only.
-- The self-hosting loop closes for the compiler, not for the rest of the system: the C library's runtime and the kernel are still built by gcc on the host (details in the Self-hosting section).
+- The self-hosting loop closes on the build host, not yet inside Malix: `mcc-host` builds the kernel, the C library and every program, but the default image still carries the gcc-built kernel and runtime and has no `make` or `tar` of its own (details in the Self-hosting section).
 - On the Raspberry Pi 4B only the QEMU path is tested; nothing has been verified against physical hardware.
 - The desktop is small by design (no window resize or minimise, text and solid rectangles only, no wall clock): see the desktop section.
 
@@ -117,9 +117,9 @@ There is no display inside Docker, so `make test-desktop` runs the headless form
 | `raspi4b` | `build-raspi4b/` | `0x00080000` / `0x00000000` | GIC-400 v2 (`0xFF841000`) | PL011 (`0xFE201000`, IRQ 153) | Spin-table (`0xD8+`) |
 | `applevz` | `build-applevz/` | `0x70000000` / `0x70000000` | GICv3 (`0x10000000`/`0x10010000`) | VirtIO-PCI Modern (`0x40000000` ECAM, IRQ 69) | PSCI (`hvc`) |
 
-## Self-hosting: Malix rebuilds itself on itself (`make mcc-host`, `make test-bootstrap`, `make test-mcc-native`, `make test-as`)
+## Self-hosting: Malix rebuilds itself on itself (`make selfhost`, `make test-bootstrap`, `make test-mcc-native`, `make test-as`, `make test-ld`)
 
-Malix ships a C compiler, and the compiler is written in the C it compiles. Inside a running Malix, `/bin/mcc` compiles every userland program from the sources carried in the image, and it compiles itself into a second-generation compiler that, given the same source again, produces a byte-identical third one.
+Malix ships a C compiler, and the compiler is written in the C it compiles. On the build host it compiles the whole system, kernel included, and gcc is left with the default build and with `mcc-host` itself (`make selfhost`). Inside a running Malix, `/bin/mcc` compiles every userland program from the sources carried in the image, and it compiles itself into a second-generation compiler that, given the same source again, produces a byte-identical third one.
 
 ### The compiler (`user/bin/mcc.c`)
 
@@ -144,6 +144,25 @@ mcc /src/cat.c -o /tmp/cat.mcc      # compile on Malix
 mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
 ```
 
+### Built by Malix's own compiler (`make selfhost`)
+
+`make selfhost` builds the whole system with the compiler above and nothing else. The tree an image carries in `/src` is staged under `build-selfhost/src` — `kernel/`, `lib/` (the C library and the start of a program), `bin/`, `include/`, `etc/` and a `Makefile` — and `selfhost/Makefile` builds it there with GNU make and `mcc-host`: the kernel's 40 C files and 5 assembly files, the library and runtime, all 32 programs, the initrd, and the kernel's link. gcc compiles nothing in it. The result is `build-selfhost/src/out/malix.img`, with `malix.elf` and `malix.map` beside it; `BOARD=raspi4b` and `BOARD=applevz` build under `build-selfhost-raspi4b/` and `build-selfhost-applevz/`.
+
+`selfhost/Makefile` is written for two makes: GNU's on the host, and Malix's own once it has one. It uses variables, pattern rules, the automatic `$@`, `$<` and `$^`, prerequisites that only order (`| dirs`) and `.PHONY`; its recipes need `mkdir -p` and `tar -c` with several `-C`. The initrd it packs carries that tree again as `/src`, with the runtime objects in `/lib/mcc`, so that the image holds what a build on Malix starts from.
+
+What the compiler's code costs, with everything else equal (QEMU `virt`, TCG):
+
+| | gcc | mcc |
+|---|---|---|
+| kernel code and read-only data | 2.1 MB | 6.3 MB |
+| initrd with the payload | 1.9 MB | 5.3 MB |
+| a million turns of a loop, `memmove` of 8 KiB | 2–3 ms, under 5 µs | 17 ms, 45 µs |
+| `fork` and `exit`, `fork` and `exec` | 0.3 ms, 0.7 ms | 2.3 ms, 4.4 ms |
+
+The larger frames are why a thread's kernel stack is 32 KiB now, in both builds. The deepest chain of calls a thread makes in the kernel is `exec`'s, through the file system: 7 KiB of frames as gcc builds it, 11 KiB as mcc does, with an interrupt able to nest on top. On 16 KiB the self-hosted kernel ran off the bottom of a stack as soon as Debian's bash ran a `#!` script, and the guard at the bottom of every stack halted the kernel. Two things changed. `exec` runs a chain of `#!` interpreters in a loop instead of calling itself for each one: by recursion, a chain four deep would hold 25 KiB of the self-hosted kernel's frames and 17 KiB even of gcc's, by the sizes of them. And the stacks grew to 32 KiB, which is 2.5 MiB more memory for 160 threads. With the stacks filled with a pattern before each use and read back at poweroff, the suites go 8.6 KiB deep (smoke, job control, SMP), 9.1 KiB (ext2) and 15.1 KiB (bash on a `#!` script).
+
+`make test-selfhost-kernel` runs every suite that takes a kernel against the self-hosted image in place of the gcc-built one: boot and smoke, demand paging and job control, SMP, ext2, networking, the GPU, the desktop with both kinds of input and on two CPUs, the desktop apps, USB, poll and sockets, Debian's busybox, bash, dash and python3, and the raw Image boot. `make test-selfhost-vm` boots it natively on Apple Silicon, and `make vm-gui-selfhost` opens its desktop in a macOS window.
+
 ### What the tests prove
 
 - **`make test-mcc-native`** (`scripts/test_mcc_native.py`): the 109 programs in `tests/mcc`, each compiled by `mcc-host` and by gcc against the same freestanding Linux runtime and run natively, must produce identical stdout and exit status. Every test also has to compile warning-free under `gcc -Wall -Wextra -Werror`.
@@ -159,8 +178,9 @@ mcc /src/mcc.c -o /tmp/mcc2         # the compiler compiles itself
 - **`make test-as`** (`scripts/test_as.py`): the assembler against GNU `as`. Every record of `tests/asm/probes.txt` — 164 small files, each pinning one behaviour of GNU `as`: where `$x` and `$d` go, how a gap is padded, what a section's alignment becomes, where a literal pool lands, how a symbol difference resolves, what `.incbin` does, where the current position `.` counts from and where a section lies in the file — the eight themed files of `tests/asm` (moves, arithmetic, loads and stores, branches, system instructions, relocations, literal pools, and directives with the preprocessor and `.macro`), and Malix's own assembly files, `boot.S` once for each board, are assembled both ways, and every object must be the same bytes.
 - **`make test-mcc-kernel`** (`scripts/test_mcc_kernel.py`): every C source of the kernel, with `ulibc.c`, compiles with `mcc` for each of the three boards.
 - **`make test-ld`** (`scripts/test_ld.py`): the kernel's link. For each board the kernel's sources are compiled by `mcc`, and the objects are linked twice, by GNU `ld` with `kernel/linker.ld`, as the gcc build links them, and by `mcc -kernel`: the image must be the same bytes, and the ELF the same sections, segments, entry and symbols. The cases of `tests/ld` cover what the kernel does not happen to do — a `.text.boot` that is not in the first file, the sections of one file in another order than the script's, every way one file can name what another defines, a gap of a page inside `.data`, a kernel that is nothing but boot code — each assembled by GNU `as` and by `mcc` into the same bytes first. Then eight links that must fail, and the words they fail with. Last the same links made by the compiler that the compiler compiled: a program, and the kernel of each board, to the same bytes. Inside Malix every compiler is its own output, and this is where a fault in the compiler that only its own build shows comes out: a table read from one side of the call that moved it went unnoticed by gcc's compiler for a whole stage, and stopped its own at the first link.
+- **`make test-selfhost-kernel`**: the image `make selfhost` builds, in place of the gcc-built kernel, through fifteen suites: smoke, job control, SMP, ext2, networking, the GPU, the desktop (virtio and USB input, and on two CPUs), the desktop apps, USB, poll and sockets, Debian's busybox, bash, dash and python3, and the raw Image boot. `make test-selfhost-vm` boots the same image on the native Apple Silicon VM. `make test-mcc` and `make test-bootstrap` are not among them: they compile the sources that the default image carries in `/src`, which is the gcc build's.
 
-**Honest limits**: the loop closes for the compiler, not for the rest of the system. In the image, `ulibc`, `crt0` and the syscall stubs are built by gcc on the host and linked as objects, and so is the kernel; everything above the runtime, the shell and all utilities included, is rebuilt by `mcc`. The compiler can read all of it by now — `make test-as` shows that its objects for the assembly files are byte for byte GNU `as`'s, and `make test-mcc-kernel` that it compiles every kernel source, and `make test-ld` that it links them into the image GNU `ld` makes — but the kernel and the runtime that the image boots from are still gcc's. Structs are passed by value through a reference to a copy and returned through a buffer of the caller: mcc's own convention, not the AAPCS64 register one (nothing in the gcc-built runtime takes or returns a struct). `test-bootstrap` compares stdout and exit status only; the Malix shell cannot redirect stderr.
+**Honest limits**: the loop closes on the build host, not yet on Malix. `make selfhost` compiles the kernel, the library and every program from source with `mcc-host` and nothing else, but GNU make on a host directs it. Inside the default image `ulibc`, `crt0` and the syscall stubs are still the gcc-built objects in `/lib/mcc`, the kernel is gcc's, and Malix has no `make` or `tar` to run `selfhost/Makefile` with: the self-hosted image carries the tree that build starts from, not yet the tools. The compiler's code is about three times gcc's in size and six times or more in time (the table above), and its frames need the 32 KiB kernel stacks. Structs are passed by value through a reference to a copy and returned through a buffer of the caller: mcc's own convention, not the AAPCS64 register one (nothing in the gcc-built runtime takes or returns a struct). `test-bootstrap` compares stdout and exit status only; the Malix shell cannot redirect stderr.
 
 ## Quick Start
 
@@ -178,6 +198,8 @@ make vm-build       # -> build-applevz/malix.img + build/malix-vm (macOS on Appl
 make vm-run         # Boot Malix natively on Apple Silicon via Virtualization.framework
 make vm-gui         # Same, in a native macOS window: boots into the desktop
 make mcc-host       # -> build/mcc-host: the C compiler as a native Linux binary
+make selfhost       # -> build-selfhost/src/out/malix.img: the kernel and every program built by mcc-host, gcc for nothing
+make vm-gui-selfhost  # The self-hosted image in a native macOS window
 
 # Automated test suites
 make test           # Tier 1 boot, syscalls, filesystem, pipes, signals, /proc, vi, zero page leaks
@@ -199,6 +221,8 @@ make test-mcc-native # Tier 3 the 109 programs of tests/mcc compiled by mcc and 
 make test-as         # Tier 3 the assembler: Malix's assembly and tests/asm byte-identical to GNU as
 make test-mcc-kernel # Tier 3 every kernel C source compiles with mcc, for the three boards
 make test-ld         # Tier 3 the kernel's link: GNU ld with kernel/linker.ld and mcc -kernel give the same image
+make test-selfhost-kernel # Tier 3 the suites that take a kernel, against the image make selfhost builds
+make test-selfhost-vm # Tier 4 the self-hosted image on the native Apple Silicon VM
 make test-fdt       # Tier 4 FDT/DTB parser (virt, raspi4b, applevz)
 make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)
