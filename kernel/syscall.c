@@ -990,7 +990,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             if (a0 == MALIX_REBOOT_POWEROFF) {
                 psci_poweroff();
             } else {
-                psci_reboot();
+                psci_reboot_or_ask_host();
             }
         } else {
             ret = -EINVAL;

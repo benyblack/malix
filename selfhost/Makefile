@@ -18,12 +18,17 @@
 # stages the tree under build-selfhost/src and runs it with GNU make and
 # mcc-host.  On Malix, the tree sits in /src just as the initrd carries it,
 # and runs with make and /bin/mcc.  So it keeps to what both makes have.
+#
+# With the image made, make install puts it on the disk, where the window of
+# an Apple Silicon Mac reads it whenever it starts the machine.
 
 # GNU make comes with a CC of its own, so this one is not left to a default
 CC          := /bin/mcc
 TAR         ?= /bin/tar
 # One directory below the tree: the initrd's recipe counts on it
 OUT         ?= out
+# Where make install puts the image: the disk
+INSTALL_DIR ?= /disk
 
 # The board: what the kernel is compiled with, where the loader puts it,
 # and the files of the kernel that only it has
@@ -163,7 +168,16 @@ $(OUT)/obj/kernel/initrd.o: $(OUT)/initrd.tar
 $(OUT)/malix.img: $(KERNEL_OBJS)
 	$(CC) -kernel $(KERNEL_BASE) -o $(OUT)/malix.elf $(KERNEL_OBJS)
 
+# The image installed on the disk, where the window of an Apple Silicon Mac
+# reads it whenever it starts the machine: the image first, then its sha256
+# beside it.  The window boots an image only when the two agree, so an
+# install cut short leaves none that looks whole.  sha256sum writes its line
+# to the file itself: a recipe has no shell here to redirect with.
+install: $(OUT)/malix.img
+	cp $(OUT)/malix.img $(INSTALL_DIR)/malix.img
+	sha256sum -o $(INSTALL_DIR)/malix.img.sha256 $(OUT)/malix.img
+
 dirs:
 	mkdir -p $(DIRS)
 
-.PHONY: all dirs objects
+.PHONY: all dirs objects install

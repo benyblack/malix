@@ -6,7 +6,13 @@
  *     3fd1...e2  out/malix.img
  *
  * The hash is FIPS 180-4.  A build made on Malix is compared with one made
- * on the host by this line: the same bytes, the same number. */
+ * on the host by this line: the same bytes, the same number.
+ *
+ *     sha256sum -o out/malix.img.sha256 out/malix.img
+ *
+ * writes the lines to a file instead of the terminal.  A kernel is installed
+ * on the disk with that file beside it (selfhost/Makefile, install), and
+ * make has no shell here to redirect with. */
 
 static const uint32_t K[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
@@ -124,10 +130,10 @@ static void hex(const uint8_t digest[32], char out[65]) {
     out[64] = '\0';
 }
 
-static void print_hex(const uint8_t digest[32], const char *name) {
+static void print_hex(int out, const uint8_t digest[32], const char *name) {
     char h[65];
     hex(digest, h);
-    printf("%s  %s\n", h, name);
+    dprintf(out, "%s  %s\n", h, name);
 }
 
 /* hash of a file; -1 when it cannot be read (the reason is printed) */
@@ -179,17 +185,40 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (argc < 2) {
-        dprintf(STDERR_FILENO, "usage: sha256sum <file>...\n");
+    /* -o FILE: the lines go there, made afresh, in place of the terminal */
+    const char *usage = "usage: sha256sum [-o FILE] <file>...\n";
+    int first = 1;
+    const char *out_path = NULL;
+    if (argc > 1 && strcmp(argv[1], "-o") == 0) {
+        if (argc < 4) {
+            dprintf(STDERR_FILENO, "%s", usage);
+            return 2;
+        }
+        out_path = argv[2];
+        first = 3;
+    }
+    if (argc <= first) {
+        dprintf(STDERR_FILENO, "%s", usage);
         return 2;
     }
+    int out = STDOUT_FILENO;
+    if (out_path) {
+        out = open_mode(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out < 0) {
+            dprintf(STDERR_FILENO, "sha256sum: %s: cannot create\n", out_path);
+            return 2;
+        }
+    }
     int rc = 0;
-    for (int i = 1; i < argc; i++) {
+    for (int i = first; i < argc; i++) {
         if (hash_file(argv[i], d) == 0) {
-            print_hex(d, argv[i]);
+            print_hex(out, d, argv[i]);
         } else {
             rc = 1;
         }
+    }
+    if (out_path) {
+        close(out);
     }
     return rc;
 }
