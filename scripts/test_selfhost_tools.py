@@ -4,7 +4,8 @@
 A small project goes onto an ext2 disk, its files dated at the epoch, with
 a makefile in the words of selfhost/Makefile; and on a booted Malix, from
 the shell, make builds it with /bin/mcc, make again finds nothing to do,
-touch and make build one file of it again, cp copies, tar packs what was
+touch and make build one file of it again, a program made again over a
+file that had lost its bits has them again, cp copies, tar packs what was
 built, and sha256sum tells what every file came to.  The host builds the
 same project with GNU make and mcc-host from the same runtime objects and
 packs it with GNU tar: the lines Malix prints must be the lines coreutils
@@ -324,6 +325,19 @@ def main() -> int:
         assert got == [want_hashes.splitlines()[-1]], got
         print("[pass] a source touched: one file compiled, the program linked, the same bytes")
 
+        # an output that lost its bits gets them back when it is made
+        # again: the compiler puts a file it writes over in the mode of
+        # the output, as it makes a new one.  The bits are looked at on
+        # the disk below
+        sess.run("rm /disk/proj/out/prog")
+        sess.run("touch /disk/proj/out/prog")
+        sess.run("touch /disk/proj/b.c")
+        out = sess.run("make -C /disk/proj", timeout=120.0)
+        assert "/bin/mcc -c -Iinclude b.c -o out/b.o" in out, out
+        assert "out/util.o -o out/prog" in out, out
+        sess.run_expecting("/disk/proj/out/prog", ["add 42 shift 48"])
+        print("[pass] the program made again over a file that had lost its bits runs")
+
         sess.run("cp /disk/proj/a.c /disk/copy.c")
         got = hash_lines(sess.run("sha256sum /disk/copy.c"))
         assert got == ["%s  /disk/copy.c" % sha256(PROJECT["a.c"].encode())], got
@@ -359,14 +373,16 @@ def main() -> int:
 
         # what is on the disk now
         assert debugfs_mode(disk_img, "copy.c") == "0644", "the copy is not 0644"
-        assert debugfs_mode(disk_img, "proj/out/prog") == "0755", "the program is not 0755"
+        assert debugfs_mode(disk_img, "proj/out/prog") == "0755", \
+            "the program is not 0755: one written over a file of other bits keeps them"
         assert debugfs_mode(disk_img, "proj/out/a.o") == "0644", "the object is not 0644"
         dumped = os.path.join(workdir, "dumped.tar")
         code, _, err = run(["debugfs", "-R", 'dump /proj.tar "%s"' % dumped, disk_img])
         assert code == 0, "debugfs could not dump the archive:\n" + err
         assert open(dumped, "rb").read() == open(gnu_archive, "rb").read(), (
             "the archive on the disk is not GNU tar's, to the byte")
-        print("[pass] on the disk: the modes of what was made, and the archive is GNU tar's to the byte")
+        print("[pass] on the disk: the modes of what was made, a program written over a file "
+              "of other bits 0755, and the archive is GNU tar's to the byte")
 
         print("\nMalix's build tools build on Malix: all tests passed!")
         return 0

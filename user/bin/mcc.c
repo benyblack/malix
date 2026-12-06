@@ -311,6 +311,18 @@ static char *read_file(char *path) {
     return buf;
 }
 
+/* An output is made in the mode it is written in, and put back in it when
+ * the file was there already: open gives a mode to a new file alone, and
+ * one made before would keep the bits it had, through every rewrite */
+static int open_output(const char *path, uint32_t mode) {
+    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd >= 0 && chmod(path, mode) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 /* dirname: returns a malloc'd copy */
 static char *path_dir(char *path) {
     char *last = NULL;
@@ -8079,7 +8091,7 @@ static void write_object(char *path) {
      * whatever a mode that is not passed comes to.  The bits go into the
      * archive an image is built from, and an image built on Malix must be
      * the one built on the host */
-    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_output(path, 0644);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
@@ -9111,7 +9123,7 @@ static void ld_write_exec(char *path) {
         out.data[i] = ehdr[i];
     }
 
-    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int fd = open_output(path, 0755);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
@@ -9376,7 +9388,7 @@ static void ld_pad(struct ByteBuf *out, size_t to) {
 }
 
 static void ld_write_file(char *path, uint8_t *data, size_t len, uint32_t mode) {
-    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    int fd = open_output(path, mode);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
@@ -13689,7 +13701,7 @@ static void asm_write_object(char *path) {
         bb_put64(&out, entsize);
     }
 
-    int fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_output(path, 0644);
     if (fd < 0) {
         error_nof(strcat2("cannot create '", strcat2(path, "'")));
     }
