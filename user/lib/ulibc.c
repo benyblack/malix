@@ -761,7 +761,17 @@ void putchar(char c) {
 }
 
 void puts(const char *s) {
-    write(STDOUT_FILENO, s, strlen(s));
+    /* The line goes out as one write: nothing that another process writes
+     * to the same terminal then comes between the text and its newline */
+    char buf[512];
+    size_t n = strlen(s);
+    if (n < sizeof(buf)) {
+        memcpy(buf, s, n);
+        buf[n] = '\n';
+        write(STDOUT_FILENO, buf, n + 1);
+        return;
+    }
+    write(STDOUT_FILENO, s, n);
     putchar('\n');
 }
 
