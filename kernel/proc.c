@@ -1775,20 +1775,22 @@ void proc_check_signals(struct trap_frame *tf) {
 
         int sig = 0;
         bool from_group = false;
-        bool stop_class = false;
+        /* Whether the signal stops the whole group: a stop signal is one
+         * only while nothing in the process takes it with a handler */
+        bool stops = false;
         for (int s = 1; s < NSIG; s++) {
             uint64_t bit = 1ULL << s;
             if (pending & bit) {
+                stops = (s == SIGSTOP || s == SIGTSTP || s == SIGTTIN || s == SIGTTOU) &&
+                        p->sighand->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_DFL;
                 if (p->sig_pending & bit) {
                     p->sig_pending &= ~bit;
                 } else {
                     from_group = true;
-                    /* Stop-class group signals stay pending group-wide until
-                     * every thread has stopped (cleared by SIGCONT): each
-                     * thread must run the stop at its own trap-return. */
-                    if (s == SIGSTOP || s == SIGTSTP || s == SIGTTIN || s == SIGTTOU) {
-                        stop_class = true;
-                    } else {
+                    /* A stop sent to the group stays pending group-wide
+                     * until every thread has run it at its own trap-return
+                     * (SIGCONT clears it); any other signal is taken here */
+                    if (!stops) {
                         p->leader->sig_pending_grp &= ~bit;
                     }
                 }
@@ -1796,9 +1798,9 @@ void proc_check_signals(struct trap_frame *tf) {
                 break;
             }
         }
-        /* A stop aimed at ANY thread stops the WHOLE group (Linux) */
-        if (sig >= 1 && (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN ||
-                         sig == SIGTTOU)) {
+        /* A stop aimed at ANY thread stops the WHOLE group (Linux): one
+         * sent to a thread alone is passed on to the group */
+        if (stops) {
             struct proc *leader = p->leader;
             leader->group_stop_sig = (uint8_t)sig;
             leader->stop_reported = false;
@@ -1807,8 +1809,6 @@ void proc_check_signals(struct trap_frame *tf) {
                 leader->sig_pending_grp |= (1ULL << (uint32_t)sig);
             }
         }
-        (void)from_group;
-        (void)stop_class;
         spin_unlock_irqrestore(&proc_lock, daif);
 
         if (sig == 0) {

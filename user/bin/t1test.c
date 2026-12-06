@@ -8,6 +8,15 @@ static void on_sigint(int sig) {
     }
 }
 
+/* The stop signals as they reach a handler: how many times, and which */
+static volatile int stop_count = 0;
+static volatile int stop_seen = 0;
+
+static void on_stop_signal(int sig) {
+    stop_count++;
+    stop_seen = sig;
+}
+
 static int test_heap_and_mmap(void) {
     uint8_t *a = (uint8_t *)malloc(128);
     uint8_t *b = (uint8_t *)calloc(64, 4);
@@ -142,6 +151,26 @@ static int test_signals_and_wnohang(void) {
         printf("FAIL: killed child w=%d st=%d\n", w, st);
         return 1;
     }
+
+    /* 3. A handler for a stop signal: it comes once, like any other, and
+     * stops nothing.  The kernel used to hand it back at every return from
+     * a syscall, so the handler ran again inside itself until the stack
+     * gave way. */
+    static const int stop_sigs[] = { SIGTSTP, SIGTTIN, SIGTTOU };
+    for (int i = 0; i < 3; i++) {
+        stop_count = 0;
+        stop_seen = 0;
+        signal(stop_sigs[i], on_stop_signal);
+        kill(getpid(), stop_sigs[i]);
+        getpid(); /* one more return from a syscall: nothing more may come */
+        if (stop_count != 1 || stop_seen != stop_sigs[i]) {
+            printf("FAIL: handler for signal %d ran %d times, saw %d\n",
+                   stop_sigs[i], stop_count, stop_seen);
+            return 1;
+        }
+        signal(stop_sigs[i], SIG_DFL);
+    }
+
     puts("[t1test] PASS signals_and_wnohang");
     return 0;
 }
