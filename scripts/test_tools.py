@@ -235,6 +235,18 @@ def main():
             code, mine_lines, err = run([bins[("sha256sum", who)]] + names, cwd=src)
             check("sha256sum (%s) prints coreutils' lines" % who,
                   code == 0 and mine_lines == gnu_lines, (mine_lines + err)[:300])
+        # -o FILE: the same lines written to a file, which is how a kernel's
+        # checksum is put on the disk beside the kernel (make has no shell
+        # on Malix to redirect with)
+        gnu_sums = os.path.join(top, "gnu.sums")
+        code, _, err = run(["sh", "-c", "sha256sum " + " ".join(names) + " > ../gnu.sums"], cwd=src)
+        assert code == 0, err
+        for who in ("gcc", "mcc"):
+            mine_sums = os.path.join(top, "mine.sums.%s" % who)
+            code, said, err = run([bins[("sha256sum", who)], "-o", mine_sums] + names, cwd=src)
+            written = open(mine_sums).read() if os.path.exists(mine_sums) else "(no file was written)"
+            check("sha256sum -o (%s) writes coreutils' lines to the file, and nothing to the terminal" % who,
+                  code == 0 and said == "" and written == open(gnu_sums).read(), (said + err + written)[:300])
         sys.stdout.flush()
         print("[test-tools] summary: %d pass, %d fail" % (npass, nfail))
         return 1 if nfail else 0

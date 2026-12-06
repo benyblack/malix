@@ -309,6 +309,15 @@ def main() -> int:
         print("[pass] the objects and the program are the host's bytes, by sha256sum on Malix "
               "(%d files)" % len(got))
 
+        out = sess.run("sha256sum -o /disk/sums /disk/proj/out/a.o /disk/proj/out/b.o "
+                       "/disk/proj/out/util.o /disk/proj/out/prog")
+        assert not HASH_LINE.search(out), f"sha256sum -o printed to the terminal as well:\n{out}"
+        filed = hash_lines(sess.run("cat /disk/sums"), "/disk/proj/")
+        assert filed == want_hashes.splitlines(), (
+            "the lines sha256sum -o wrote are not the ones it prints:\n" + "\n".join(filed))
+        print("[pass] sha256sum -o writes the same lines to a file, and nothing to the terminal: "
+              "how a kernel's checksum is put on the disk")
+
         out = sess.run("make -C /disk/proj")
         assert "make: Nothing to be done for 'all'." in out, out
         print("[pass] make again: nothing to be done")

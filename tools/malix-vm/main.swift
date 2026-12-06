@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
@@ -20,6 +21,7 @@ private func writeStderr(_ message: String) {
 }
 
 private func fail(_ message: String, exitCode: Int32 = 1) -> Never {
+    takeKernelFilesAway()
     TerminalController.restore()
     writeStderr("malix-vm: error: \(message)\n")
     exit(exitCode)
@@ -28,11 +30,14 @@ private func fail(_ message: String, exitCode: Int32 = 1) -> Never {
 private func printUsage(to handle: FileHandle = .standardOutput) {
     let usage = """
     Usage: malix-vm --kernel <path> [options]
+           malix-vm --disk <path> [options]      a kernel installed on the disk
 
     Native Apple Silicon macOS VM launcher using Virtualization.framework.
 
     Options:
-      --kernel <path>     Path to ARM64 Linux-format kernel Image (required)
+      --kernel <path>     Path to ARM64 Linux-format kernel Image: the one
+                          booted at launch, and the one a reboot falls back
+                          on when the disk holds none
       --initrd <path>     Path to initial ramdisk image
       --disk <path>       Path to raw disk image (virtio-blk, read-write)
       --cmdline <str>     Kernel command line (default: "console=hvc0")
@@ -64,6 +69,14 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
                           with its absolute time in seconds, and exit without
                           booting a VM
       -h, --help          Show this help message and exit
+
+    The kernel on the disk:
+      The first --disk may hold the machine's kernel, as `make install` puts
+      it there on Malix: /malix.img, with /malix.img.sha256 beside it.  The
+      image is booted only when the two agree.  Without --kernel the machine
+      boots it from launch on, and a reboot, a `reboot` in the guest, always
+      reads the disk again: make -C /src install, then reboot, and the
+      machine comes back in the kernel it built.
     """
     if let data = (usage + "\n").data(using: .utf8) {
         handle.write(data)
@@ -154,6 +167,13 @@ private func parseArguments(_ args: [String]) -> Options {
     if options.enableGui && !options.cmdlineUserSpecified {
         options.cmdline += " desktop"
     }
+    // reboot=host lets the kernel ask this window to start the machine
+    // again, instead of the firmware, which would restart it from the file
+    // it was given at launch (kernel/arch/aarch64/psci.c says the words).
+    // Left out of a command line the user wrote themselves.
+    if !options.cmdlineUserSpecified {
+        options.cmdline += " reboot=host"
+    }
 
     return options
 }
@@ -168,6 +188,140 @@ private func validateFileURL(path: String, label: String) -> URL {
         fail("\(label) is a directory, expected a file: \(path)")
     }
     return url
+}
+
+// MARK: - The Kernel
+
+// What the machine boots: the bytes of an ARM64 Linux Image, and where they
+// came from.  Its sha256 is said of every boot, so that what the machine
+// runs is on record.
+private struct KernelImage {
+    enum Source {
+        case file(URL)       // a --kernel file, handed to the boot loader as it is
+        case disk(String)    // /malix.img on the disk at that path
+    }
+
+    let data: Data
+    let source: Source
+
+    var origin: String {
+        switch source {
+        case .file(let url): return url.path
+        case .disk(let disk): return "/malix.img from the disk \(disk)"
+        }
+    }
+
+    var sha256: String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private enum KernelError: Error, CustomStringConvertible {
+    case notAnImage(String)
+    case noKernelOnDisk(String)
+    case nothingToBoot
+
+    var description: String {
+        switch self {
+        case .notAnImage(let why):
+            return why
+        case .noKernelOnDisk(let why):
+            return "the disk holds no kernel to boot: \(why).  A kernel is put there by make install "
+                 + "on Malix, or by make vm-disk here"
+        case .nothingToBoot:
+            return "nothing to boot: --kernel <path>, or --disk with a kernel installed on it "
+                 + "(use --help for usage)"
+        }
+    }
+}
+
+// The header of an ARM64 Linux Image, as Documentation/arch/arm64/booting.rst
+// has it: an instruction that branches past the header, the loader's fields,
+// and the magic at 56.  It is read before the boot loader is given a file,
+// since all the boot loader says of a bad one is that the machine failed to
+// start.
+private func kernelImage(from data: Data, source: KernelImage.Source) throws -> KernelImage {
+    func u32(_ offset: Int) -> UInt32 {
+        data.subdata(in: offset..<offset + 4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+    }
+    func u64(_ offset: Int) -> UInt64 {
+        data.subdata(in: offset..<offset + 8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+    }
+    let image = KernelImage(data: data, source: source)
+    guard data.count >= 64 else {
+        throw KernelError.notAnImage("\(image.origin) is too short to be a kernel image")
+    }
+    guard data.subdata(in: 56..<60) == Data("ARM\u{64}".utf8) else {
+        throw KernelError.notAnImage("\(image.origin) is not an ARM64 Linux Image: no magic at 56")
+    }
+    guard u32(0) >> 26 == 0x05, u32(4) == 0 else {
+        throw KernelError.notAnImage("\(image.origin) is not an ARM64 Linux Image: "
+                                   + "its first word is not a branch past the header")
+    }
+    guard u64(16) >= UInt64(data.count) else {
+        throw KernelError.notAnImage("\(image.origin) says its image is \(u64(16)) bytes, "
+                                   + "and the file holds \(data.count)")
+    }
+    return image
+}
+
+private func kernelImage(fileAt url: URL) throws -> KernelImage {
+    try kernelImage(from: Data(contentsOf: url), source: .file(url))
+}
+
+// The kernel on the first disk, where make install puts it on Malix: the
+// image at /malix.img and its sha256 at /malix.img.sha256.  Both, and in
+// agreement, or there is none.  An install cut short leaves an image under
+// the sum of the one before it, or under no sum at all, and a kernel that is
+// not whole is never booted.
+private func kernelOnDisk(_ diskPath: String) throws -> KernelImage {
+    let volume: Ext2Volume
+    do {
+        volume = try Ext2Volume(imageURL: URL(fileURLWithPath: diskPath))
+    } catch {
+        throw KernelError.noKernelOnDisk("\(diskPath): \(error)")
+    }
+    do {
+        let sumFile = try volume.readFile("/malix.img.sha256")
+        let firstWord = String(decoding: sumFile.prefix(128), as: UTF8.self)
+            .split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" }).first
+        guard let sum = firstWord?.lowercased(), sum.count == 64,
+              sum.allSatisfy({ $0.isHexDigit }) else {
+            throw KernelError.noKernelOnDisk("/malix.img.sha256 on it holds no sha256")
+        }
+        let image = try kernelImage(from: volume.readFile("/malix.img"), source: .disk(diskPath))
+        guard image.sha256 == sum else {
+            throw KernelError.noKernelOnDisk("/malix.img on it does not agree with "
+                                             + "/malix.img.sha256, as after an install cut short")
+        }
+        return image
+    } catch let error as Ext2Error {
+        throw KernelError.noKernelOnDisk("\(diskPath): \(error)")
+    }
+}
+
+// The kernel a boot takes.  At launch an explicit --kernel is booted and the
+// disk is not looked at.  A restart reads the disk first, for that is what a
+// reboot is for, the kernel make install has just put there, and falls back
+// on --kernel when the disk holds none, saying why.
+private func kernelToBoot(options: Options, atRestart: Bool) throws -> KernelImage {
+    if !atRestart, let kernelPath = options.kernelPath {
+        return try kernelImage(fileAt: validateFileURL(path: kernelPath, label: "kernel image"))
+    }
+    guard let disk = options.diskPaths.first else {
+        throw KernelError.nothingToBoot
+    }
+    do {
+        return try kernelOnDisk(disk)
+    } catch let error as KernelError {
+        guard let kernelPath = options.kernelPath else {
+            throw error
+        }
+        if atRestart {
+            writeStderr("malix-vm: \(error.description)\n")
+        }
+        return try kernelImage(fileAt: validateFileURL(path: kernelPath, label: "kernel image"))
+    }
 }
 
 // MARK: - Input Injection
@@ -424,31 +578,310 @@ private enum TerminalController {
     }
 }
 
-// MARK: - VM Delegate
+// MARK: - The Console
+
+// The guest's serial line passes through here on its way to the terminal: a
+// thread reads what the guest writes, passes it on, and looks out for the
+// words the kernel says when it asks for the machine to be started again
+// (kernel/arch/aarch64/psci.c).  On them the machine is stopped here and
+// another is started, from the disk.
+private final class ConsoleRelay {
+    private static let restartRequest = Data("[reboot] malix-vm: start the machine again".utf8)
+
+    // what the guest's serial port writes to
+    let guestEnd: FileHandle
+    private let readFD: Int32
+    private let lock = NSLock()
+    private var undetermined = Data()     // the tail a request may still begin in
+    private var requestSeen = false
+    private var quitting = false
+    private var relayGone = false          // the relay has left: the guest's end is closed
+    private var exitCode: Int32 = 0
+    var onRequestRestart: (() -> Void)?   // called on the main thread
+
+    init() {
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else {
+            fail("could not make a pipe for the console")
+        }
+        readFD = fds[0]
+        guestEnd = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
+    }
+
+    deinit {
+        close(readFD)
+    }
+
+    func start() {
+        Thread.detachNewThread { [self] in relay() }
+    }
+
+    // The request was answered: the kernel of the next boot may say it again
+    func requestAnswered() {
+        lock.lock()
+        requestSeen = false
+        lock.unlock()
+    }
+
+    // What the guest still has to say is passed on, and the process leaves
+    // with CODE, the terminal put back first.  The relay does that, on its
+    // own thread, at its next look; has it left already, the caller does.
+    // Should nothing come of it in five seconds, the process is left as it
+    // stands.
+    func quit(code: Int32) -> Never {
+        lock.lock()
+        quitting = true
+        exitCode = code
+        let gone = relayGone
+        lock.unlock()
+        if gone {
+            lock.lock()
+            leave()
+        }
+        Thread.sleep(forTimeInterval: 5)
+        TerminalController.restore()
+        exit(code)
+    }
+
+    // The relay.  The guest is waited for without the lock, which is held
+    // for the reading of what came and for a look at the flags, and for
+    // nothing longer: the main thread comes to the lock to say the process
+    // is leaving, and must not stand behind a thread that holds it while it
+    // waits for the guest, which can be for good.
+    private func relay() {
+        while true {
+            let arrived = guestSaysSomething(within: 20)
+            lock.lock()
+            if quitting {
+                leave()
+            }
+            if arrived && takeWhatArrived() == .closed {
+                relayGone = true
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+        }
+    }
+
+    // The rest of what the guest said is passed on, and the process leaves.
+    // Only with the lock held.
+    private func leave() -> Never {
+        // The machine has stopped: what it said last may still be on its
+        // way, so the pipe is read until it stays quiet a moment.
+        var quiet = 0
+        for _ in 0..<100 {
+            if !guestSaysSomething(within: 20) {
+                quiet += 1
+                if quiet == 3 {
+                    break
+                }
+            } else if takeWhatArrived() == .closed {
+                break
+            }
+        }
+        takeKernelFilesAway()
+        TerminalController.restore()
+        exit(exitCode)
+    }
+
+    private enum Arrival {
+        case passed      // something came, and is on the terminal
+        case closed      // the guest's end of the pipe is gone
+    }
+
+    // Whether the guest wrote something in TIMEOUT milliseconds.  Held by
+    // no lock: the relay alone waits.
+    private func guestSaysSomething(within timeout: Int32) -> Bool {
+        var pending = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+        return poll(&pending, 1, timeout) > 0
+    }
+
+    // What the guest wrote: read, passed on to the terminal, and looked
+    // into for the kernel's request.  Only with the lock held, after
+    // guestSaysSomething said there is something.
+    private func takeWhatArrived() -> Arrival {
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        let count = read(readFD, &buffer, buffer.count)
+        guard count > 0 else {
+            return count == 0 || errno != EINTR ? .closed : .passed
+        }
+        let said = Data(buffer[0..<count])
+        said.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let written = write(STDOUT_FILENO, raw.baseAddress! + offset, raw.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return
+                }
+            }
+        }
+        if !requestSeen {
+            undetermined.append(said)
+            if undetermined.range(of: ConsoleRelay.restartRequest) != nil {
+                requestSeen = true
+                DispatchQueue.main.async { [weak self] in self?.onRequestRestart?() }
+            }
+            undetermined = undetermined.count > ConsoleRelay.restartRequest.count - 1
+                ? Data(undetermined.suffix(ConsoleRelay.restartRequest.count - 1)) : undetermined
+        }
+        return .passed
+    }
+}
+
+// MARK: - The Machine
+// One machine at a time, each started with the kernel of its own boot: at
+// launch the one --kernel names, and on a restart the one on the disk.
+private final class MachineController {
+    let options: Options
+    let console = ConsoleRelay()
+    private(set) var machine: VZVirtualMachine?
+    private var delegate: VMDelegate?
+    private var view: VZVirtualMachineView?
+    private var boots = 0
+    private var restarting = false
+
+    init(options: Options) {
+        self.options = options
+    }
+
+    // The machine is shown in VIEW, and a restart puts the next one in it
+    func show(in view: VZVirtualMachineView) {
+        self.view = view
+    }
+
+    func run(injectActions: [InjectAction]) -> Never {
+        console.onRequestRestart = { [weak self] in self?.restartRequested() }
+        console.start()
+        let signalSources = installSignalHandlers(for: self)
+        TerminalController.enableRawMode()
+        if options.enableGui || options.injectScriptPath != nil {
+            runAppWindow(controller: self, injectActions: injectActions)
+        }
+        boot()
+        withExtendedLifetime((self, signalSources)) {
+            dispatchMain()
+        }
+    }
+
+    func boot() {
+        let image: KernelImage
+        do {
+            image = try kernelToBoot(options: options, atRestart: boots > 0)
+        } catch {
+            if boots == 0 {
+                fail("\(error)", exitCode: 2)
+            }
+            writeStderr("malix-vm: error: \(error)\n")
+            console.quit(code: 1)
+        }
+        do {
+            let kernelURL: URL
+            switch image.source {
+            case .file(let url):
+                kernelURL = url
+            case .disk:
+                kernelURL = try writeKernelFile(image)
+            }
+            let configuration = try buildConfiguration(from: options, kernel: kernelURL, console: console)
+            let started = VZVirtualMachine(configuration: configuration, queue: .main)
+            let watcher = VMDelegate(controller: self)
+            started.delegate = watcher
+            machine = started
+            delegate = watcher
+            boots += 1
+            writeStderr("malix-vm: boot \(boots): kernel \(image.origin), "
+                        + "sha256 \(image.sha256), \(image.data.count) bytes\n")
+            view?.virtualMachine = started
+            started.start { result in
+                switch result {
+                case .success:
+                    break
+                case .failure(let error):
+                    fail("failed to start VM: \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            if boots == 0 {
+                fail("failed to configure VM: \(error.localizedDescription)")
+            }
+            writeStderr("malix-vm: error: failed to configure the machine again: "
+                        + "\(error.localizedDescription)\n")
+            console.quit(code: 1)
+        }
+    }
+
+    // The kernel asked: this machine is stopped, and another is started,
+    // from whatever kernel the disk holds now
+    private func restartRequested() {
+        guard !restarting, let running = machine else { return }
+        restarting = true
+        running.stop { _ in
+            self.restarting = false
+            self.machine = nil
+            self.console.requestAnswered()
+            self.boot()
+        }
+    }
+
+    // The guest turned itself off, a poweroff: the window ends.  Only the
+    // machine of the moment counts: a word from one that was stopped for a
+    // restart is late, and not a poweroff.
+    fileprivate func guestStopped(_ stopped: VZVirtualMachine) {
+        guard !restarting, stopped === machine else { return }
+        console.quit(code: 0)
+    }
+
+    fileprivate func guestStopped(_ stopped: VZVirtualMachine, withError error: Error) {
+        guard stopped === machine else { return }
+        writeStderr("malix-vm: VM stopped with error: \(error.localizedDescription)\n")
+        console.quit(code: 1)
+    }
+}
 
 private final class VMDelegate: NSObject, VZVirtualMachineDelegate {
+    private weak var controller: MachineController?
+
+    init(controller: MachineController) {
+        self.controller = controller
+        super.init()
+    }
+
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        TerminalController.restore()
-        exit(0)
+        controller?.guestStopped(virtualMachine)
     }
 
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        TerminalController.restore()
-        writeStderr("malix-vm: VM stopped with error: \(error.localizedDescription)\n")
-        exit(1)
+        controller?.guestStopped(virtualMachine, withError: error)
+    }
+}
+
+// The kernel read from a disk is written to a file for the boot loader,
+// which takes a file: one per boot, taken away when the window ends.
+private var kernelFiles: [URL] = []
+
+private func writeKernelFile(_ image: KernelImage) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("malix-vm-\(getpid())-\(kernelFiles.count + 1).img")
+    try image.data.write(to: url, options: .atomic)
+    kernelFiles.append(url)
+    return url
+}
+
+private func takeKernelFilesAway() {
+    for url in kernelFiles {
+        try? FileManager.default.removeItem(at: url)
     }
 }
 
 // MARK: - VM Configuration
 
-private func buildConfiguration(from options: Options) throws -> VZVirtualMachineConfiguration {
-    guard let kernelPath = options.kernelPath else {
-        printUsage(to: .standardError)
-        fail("missing required --kernel <path> option", exitCode: 2)
-    }
-
-    let kernelURL = validateFileURL(path: kernelPath, label: "kernel image")
-
+private func buildConfiguration(from options: Options, kernel kernelURL: URL,
+                                console: ConsoleRelay) throws -> VZVirtualMachineConfiguration {
     let bootLoader = VZLinuxBootLoader(kernelURL: kernelURL)
     bootLoader.commandLine = options.cmdline
 
@@ -470,11 +903,12 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
     let clampedBytes = overflow ? maxMem : min(max(requestedBytes, minMem), maxMem)
     config.memorySize = clampedBytes
 
-    // Virtio console serial port wired to stdin/stdout.
+    // Virtio console serial port: the guest reads the terminal, and what it
+    // writes goes through the console's relay to the terminal.
     let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
     serialPort.attachment = VZFileHandleSerialPortAttachment(
         fileHandleForReading: FileHandle.standardInput,
-        fileHandleForWriting: FileHandle.standardOutput
+        fileHandleForWriting: console.guestEnd
     )
     config.serialPorts = [serialPort]
 
@@ -525,15 +959,16 @@ private func buildConfiguration(from options: Options) throws -> VZVirtualMachin
 
 // One AppKit window around the scanout: visible for --gui, kept off screen
 // for --inject, whose synthesized events still need a view living in a
-// window to be delivered through.
-private func runAppWindow(vm: VZVirtualMachine, options: Options, injectActions: [InjectAction]) -> Never {
+// window to be delivered through.  The machine is started once its window
+// is there to show it, and a restart puts the next machine in the same view.
+private func runAppWindow(controller: MachineController, injectActions: [InjectAction]) -> Never {
     MainActor.assumeIsolated {
+        let options = controller.options
         let app = NSApplication.shared
         app.setActivationPolicy(options.enableGui ? .regular : .accessory)
 
         let view = VZVirtualMachineView()
         view.capturesSystemKeys = options.enableGui
-        view.virtualMachine = vm
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: guestScreenWidth, height: guestScreenHeight),
@@ -549,6 +984,9 @@ private func runAppWindow(vm: VZVirtualMachine, options: Options, injectActions:
             window.makeKeyAndOrderFront(nil)
             app.activate(ignoringOtherApps: true)
         }
+
+        controller.show(in: view)
+        controller.boot()
 
         if !injectActions.isEmpty {
             startInputReplay(view: view, window: window, actions: injectActions)
@@ -783,7 +1221,7 @@ private func sendMouseButton(_ type: NSEvent.EventType, at location: NSPoint,
 
 // MARK: - Signal Handling
 
-private func installSignalHandlers(for vm: VZVirtualMachine) -> [DispatchSourceSignal] {
+private func installSignalHandlers(for controller: MachineController) -> [DispatchSourceSignal] {
     var sources: [DispatchSourceSignal] = []
     var stopping = false
 
@@ -791,15 +1229,13 @@ private func installSignalHandlers(for vm: VZVirtualMachine) -> [DispatchSourceS
         signal(sig, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
         source.setEventHandler {
-            TerminalController.restore()
             let exitCode = Int32(128 + sig)
-            if stopping || !vm.canStop {
-                exit(exitCode)
+            guard !stopping, let vm = controller.machine, vm.canStop else {
+                controller.console.quit(code: exitCode)
             }
             stopping = true
             vm.stop { _ in
-                TerminalController.restore()
-                exit(exitCode)
+                controller.console.quit(code: exitCode)
             }
         }
         source.resume()
@@ -831,37 +1267,7 @@ private func run() -> Never {
         injectActions = parseInjectScript(at: injectPath)
     }
 
-    let configuration: VZVirtualMachineConfiguration
-    do {
-        configuration = try buildConfiguration(from: options)
-    } catch {
-        fail("failed to configure VM: \(error.localizedDescription)")
-    }
-
-    let vm = VZVirtualMachine(configuration: configuration, queue: .main)
-    let delegate = VMDelegate()
-    vm.delegate = delegate
-
-    let signalSources = installSignalHandlers(for: vm)
-
-    TerminalController.enableRawMode()
-
-    vm.start { result in
-        switch result {
-        case .success:
-            break
-        case .failure(let error):
-            fail("failed to start VM: \(error.localizedDescription)")
-        }
-    }
-
-    if options.enableGui || options.injectScriptPath != nil {
-        runAppWindow(vm: vm, options: options, injectActions: injectActions)
-    }
-
-    withExtendedLifetime((vm, delegate, signalSources)) {
-        dispatchMain()
-    }
+    MachineController(options: options).run(injectActions: injectActions)
 }
 
 run()

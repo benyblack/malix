@@ -1,5 +1,5 @@
 TARGET       := ../../build/malix-vm
-SRC          := main.swift
+SRC          := main.swift ext2.swift
 ENTITLEMENTS := entitlements.plist
 SWIFTC       := xcrun swiftc
 SWIFT_FLAGS  := -O -framework Virtualization -framework Foundation -framework AppKit
