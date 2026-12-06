@@ -156,7 +156,8 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         selfhost selfhost-stage test-selfhost-kernel test-selfhost-vm vm-gui-selfhost \
-        test-selfhost test-vm-selfhost test-toolchain test-gcc-build test-reboot-host \
+        vm-disk vm-disk-gui \
+        test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
@@ -211,6 +212,17 @@ vm-gui-selfhost: docker-ensure
 	$(MAKE) -C tools/malix-vm
 	./build/malix-vm --kernel build-selfhost-applevz/src/out/malix.img --cpus 2 --mem 128 --net --gui
 
+# A disk with Malix installed on it, as make install writes it on Malix: the
+# image at the root of an ext2 disk with its sha256 beside it
+vm-disk: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz vm-disk
+
+# The window, booting from that disk and nothing else: on it, make install
+# and reboot come back in the kernel Malix built
+vm-disk-gui: vm-disk
+	$(MAKE) -C tools/malix-vm
+	./build/malix-vm --disk build-applevz/malix.disk --cpus 2 --mem 128 --net --gui
+
 test-vm: vm-build
 	python3 scripts/test_vm.py
 
@@ -231,6 +243,14 @@ test-vm-selfhost: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build selfhost
 	$(MAKE) -C tools/malix-vm
 	python3 scripts/test_vm_selfhost.py
+
+# Malix installs itself, natively: make install puts the image Malix built
+# on the disk, a reboot starts the machine again from the disk, and what
+# comes back is that image
+test-vm-install: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_install.py
 
 # Debian's toolchain on Malix: gcc, binutils, GNU make and coreutils, from
 # the build container onto a disk, build a program there to the host's bytes
@@ -335,7 +355,7 @@ test-sdcard: docker-ensure
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
-		$(MAKE) test-vm test-vm-full test-vm-selfhost; \
+		$(MAKE) test-vm test-vm-full test-vm-selfhost test-vm-install; \
 	fi
 
 clean:
@@ -375,6 +395,13 @@ vm-gui-selfhost:
 	$(MAKE) -C tools/malix-vm
 	./build/malix-vm --kernel build-selfhost-applevz/src/out/malix.img --cpus 2 --mem 128 --net --gui
 
+vm-disk: applevz
+	python3 scripts/make_disk.py build-applevz/malix.disk build-applevz/malix.img
+
+vm-disk-gui: vm-disk
+	$(MAKE) -C tools/malix-vm
+	./build/malix-vm --disk build-applevz/malix.disk --cpus 2 --mem 128 --net --gui
+
 test-vm:
 	python3 scripts/test_vm.py
 
@@ -387,6 +414,11 @@ test-vm-selfhost:
 	$(MAKE) BOARD=applevz build selfhost
 	$(MAKE) -C tools/malix-vm
 	python3 scripts/test_vm_selfhost.py
+
+test-vm-install:
+	$(MAKE) BOARD=applevz build selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_install.py
 
 test-vm-full:
 	python3 scripts/test_vm_full.py
