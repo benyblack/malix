@@ -554,6 +554,11 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 		$(PROGRAM_LIBS) \
 		-o $@
 
+# An executable of Malix's says so in its ELF header, in the byte for the
+# OS's ABI (ELFOSABI, at offset 7): the kernel takes a file without it for a
+# Linux program's.  The compiler writes the byte itself (user/bin/mcc.c); ld
+# has no word for it, so it is written over the header ld wrote.  255 is
+# \377, which is ELFOSABI_STANDALONE
 # --- Initrd ---
 
 # Debian's dynamic loader (PT_INTERP target of every Debian binary) ships in
@@ -563,6 +568,7 @@ LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
 # --- What an image carries for a build on Malix: the tree in /src, and the runtime objects ---
 # Guest layout:  /src/Makefile  /src/bin/*.c  /src/lib/*  /src/include/*.h
+	printf '\377' | dd of=$@ bs=1 seek=7 count=1 conv=notrunc status=none
 #                /src/include/malix/*.h  /src/kernel/**  /src/etc/*  /lib/mcc/*.o
 # The tree is the one selfhost/Makefile builds, staged by the script that
 # stages it for the host's build of it: an image holds what a build on

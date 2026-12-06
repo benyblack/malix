@@ -18,15 +18,16 @@
 #define ELF_MAGIC3      'F'
 #define ELFCLASS64      2U
 #define ELFDATA2LSB     1U
-#define ELFOSABI_LINUX  3U
+/* What an executable of Malix's has in the byte of its ELF header for the
+ * OS's ABI: nowhere else does a program say which system it is for.  A file
+ * without it is a Linux program's */
+#define ELFOSABI_MALIX   255U
 #define ET_EXEC         2U
 #define ET_DYN          3U
 #define EM_AARCH64      183U
 #define PT_LOAD         1U
 #define PT_DYNAMIC      2U
 #define PT_INTERP       3U
-#define PT_NOTE         4U
-#define PT_TLS          7U
 
 #define PF_X            1U
 #define PF_W            2U
@@ -321,10 +322,10 @@ static int add_load_vma(struct vma *tmp, int *count, struct inode *in,
 }
 
 /* Load an ELF's PT_LOAD segments into the temp VMA table at `base`.
- * Detects Linux-ABI markers.  Used for the main executable and interpreters. */
+ * Used for the main executable and interpreters. */
 static int load_segments(struct inode *in, const struct elf64_ehdr *eh, uint64_t base,
                          uint64_t *max_vaddr_out, uint64_t *phdr_va_out,
-                         bool *linux_abi, struct vma *tmp, int *count) {
+                         struct vma *tmp, int *count) {
     struct elf64_phdr *phdrs = (struct elf64_phdr *)kmalloc(
         (size_t)eh->e_phnum * sizeof(struct elf64_phdr));
     if (!phdrs) {
@@ -342,15 +343,6 @@ static int load_segments(struct inode *in, const struct elf64_ehdr *eh, uint64_t
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
         const struct elf64_phdr *ph = &phdrs[i];
         switch (ph->p_type) {
-        case PT_INTERP:
-        case PT_DYNAMIC:
-        case PT_NOTE:
-        case PT_TLS:
-            /* Debian binaries carry interp/dynamic/notes/TLS; Malix binaries
-             * never do (user.ld discards notes, no dynamic/TLS sections), so
-             * these remain reliable Linux-ABI markers */
-            *linux_abi = true;
-            break;
         case PT_LOAD:
             if (ph->p_memsz == 0) {
                 break;
@@ -586,12 +578,17 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
 
     uint64_t max_elf_vaddr = USER_VA_MIN;
     uint64_t phdr_va       = 0;
-    bool     is_linux_abi  = (eh.e_ident[7] == ELFOSABI_LINUX);
+    /* A program of Malix's says so in its header; anything else speaks
+     * Linux: glibc's binaries, Debian's, and one gcc builds for Linux on
+     * Malix itself.  It was guessed from the segments before, by the notes
+     * and the TLS a glibc binary has, and such a freestanding one, with
+     * neither, ran as one of Malix's own */
+    bool     is_linux_abi  = (eh.e_ident[7] != ELFOSABI_MALIX);
     uint64_t load_bias     = (eh.e_type == ET_DYN) ? 0x00400000UL : 0UL;
     uint64_t entry_va      = eh.e_entry + load_bias;
 
     int lrc = load_segments(in, &eh, load_bias, &max_elf_vaddr, &phdr_va,
-                            &is_linux_abi, tmp, &tmp_count);
+                            tmp, &tmp_count);
     if (lrc < 0) {
         tmp_vmas_release(tmp);
         fs_inode_put(in);
@@ -660,11 +657,10 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
             fs_inode_put(in);
             return -ENOEXEC;
         }
-        bool i_linux = false;
         uint64_t i_max = INTERP_BASE;
         uint64_t i_phdr = 0;
         lrc = load_segments(iin, &ieh, INTERP_BASE, &i_max, &i_phdr,
-                            &i_linux, tmp, &tmp_count);
+                            tmp, &tmp_count);
         if (lrc < 0) {
             fs_inode_put(iin);
             tmp_vmas_release(tmp);
