@@ -48,7 +48,12 @@ void pagecache_init(void) {
     pc_all = NULL;
     pc_pages = 0;
     pc_last_flush_ms = timer_uptime_ms();
-    pc_owner_frames = (size_t)mm_total_pages();
+    /* A frame's index runs over all of the RAM the kernel manages, from its
+     * own image to the last page, and the table is read for one: it has a
+     * place for every frame.  Sized by the free pages, it ended short of
+     * the top of RAM, and a process that used nearly all the memory had its
+     * last pages looked up past the end of it */
+    pc_owner_frames = mm_frame_count();
     pc_owner = (struct pc_page **)kzalloc(pc_owner_frames * sizeof(struct pc_page *));
     if (!pc_owner) {
         kpanic("pagecache_init: cannot allocate owner table");

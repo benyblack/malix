@@ -230,6 +230,10 @@ uint64_t mm_total_pages(void) {
     return total_pages;
 }
 
+size_t mm_frame_count(void) {
+    return mm_ram_pages;
+}
+
 uintptr_t mm_ram_base_pa(void) {
     return mm_ram_base;
 }
