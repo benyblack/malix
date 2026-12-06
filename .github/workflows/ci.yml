@@ -29,10 +29,11 @@ jobs:
   test-all:
     name: make test-all
     runs-on: ubuntu-24.04-arm
-    # The suite takes about an hour on an Apple Silicon Mac under Docker, and
-    # a hosted runner's core is the slower.  GitHub ends a job at six hours;
-    # this leaves the image's build its time before that
-    timeout-minutes: 240
+    # A run took 29 minutes on the runner the first time, 18 of them
+    # test-gcc-build, and the same command 22 on an Apple Silicon Mac.
+    # Three times that leaves room for a slower runner and a suite grown
+    # heavier, and is short of the six hours at which GitHub ends a job
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:

@@ -315,4 +315,4 @@ make clean-all      # Remove all board build directories
 
 `test-net` and `test-python` bind host ports (18080, 18000/18181), so run them one at a time.
 
-On GitHub, every push builds Malix and runs every suite above that runs in Docker (`.github/workflows/ci.yml`): an arm64 runner builds the image from the `Dockerfile` and runs `make test-all` in it, on a clean checkout with no build directory of an earlier day in it.  The result is the check on the commit, and the badge at the top of this page is its last run on `main`.  The native suites need a Mac and are not run there.
+On GitHub, every push builds Malix and runs every suite above that runs in Docker (`.github/workflows/ci.yml`): an arm64 runner builds the image from the `Dockerfile` and runs `make test-all` in it, on a clean checkout with no build directory of an earlier day in it.  The result is the check on the commit, and the badge at the top of this page is its last run on `main`.  A run takes about half an hour there, 18 minutes of it the one suite in which Debian's gcc builds Malix on Malix under emulation.  The native suites need a Mac and are not run there.
