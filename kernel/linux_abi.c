@@ -3236,7 +3236,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (a0 == 0x4321fedcUL) { /* LINUX_REBOOT_CMD_POWER_OFF */
             psci_poweroff();
         } else if (a0 == 0x01234567UL) { /* LINUX_REBOOT_CMD_RESTART */
-            psci_reboot();
+            psci_reboot_or_ask_host();
         }
         ret = -EINVAL;
         break;

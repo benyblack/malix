@@ -40,6 +40,9 @@ TREE = ["Makefile", "kernel", "user", "sysroot", "include", "rootfs", "selfhost/
         "tools/mcc-host", "scripts/stage-src.sh", "scripts/stage-tree.sh"]
 OUTPUTS = ["malix.img", "malix.elf", "initrd.tar"]
 BUILD_TIMEOUT = 3600
+# A copy of the image to the disk goes at the emulated disk's pace, and
+# slower on a loaded host: tens of seconds, where the build takes minutes
+COPY_TIMEOUT = 600
 
 
 def tree_files() -> list:
@@ -137,8 +140,8 @@ def main() -> int:
               "malix.img, malix.elf and initrd.tar are the same bytes "
               f"({os.path.getsize(os.path.join(ref, 'build', 'malix.img'))} bytes of image)")
 
-        sess.run("cp /disk/malix/build/malix.img /disk/built.img")
-        sess.run("cp /disk/malix/build/malix.elf /disk/built.elf")
+        sess.run("cp /disk/malix/build/malix.img /disk/built.img", timeout=COPY_TIMEOUT)
+        sess.run("cp /disk/malix/build/malix.elf /disk/built.elf", timeout=COPY_TIMEOUT)
         sess.poweroff()
         sess.check_kernel_log("the build")
         print("[pass] clean PSCI poweroff; the kernel answered every syscall the build asked for")
