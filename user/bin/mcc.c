@@ -14028,8 +14028,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* default include search dirs (after -I dirs) */
-    add_inc_dir((char *)"/include");
+    /* default include search dirs (after -I dirs): the headers of the tree
+     * an image carries in /src on Malix, and the repository's on a host */
+    add_inc_dir((char *)"/src/include");
     add_inc_dir((char *)"/usr/include");
     add_inc_dir((char *)"include");
 
@@ -14073,9 +14074,10 @@ int main(int argc, char **argv) {
     }
 
     /* the runtime objects, unless the kernel is being linked: it has all
-     * of its own */
+     * of its own.  On a host they are the image's, built as the image
+     * builds them; on Malix they are in /lib/mcc */
     static const char *const rt_dirs[] = {
-        "build/obj/user/lib", "/lib/mcc", NULL
+        "build/rootfs/lib/mcc", "/lib/mcc", NULL
     };
     bool have_rt = nostdlib || ld_kernel;
     for (int d = 0; rt_dirs[d] && !have_rt; d++) {

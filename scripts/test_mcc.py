@@ -68,6 +68,7 @@ def main() -> int:
 
         # 1. Recursive Fibonacci + for loop + printf
         write_file("/tmp/fib.c", [
+            '#include "ulibc.h"',
             "#define TARGET 10",
             "int fib(int n) {",
             "    if (n <= 1) return n;",
@@ -88,6 +89,7 @@ def main() -> int:
 
         # 2. Arrays + pointers + prime sieve
         write_file("/tmp/primes.c", [
+            '#include "ulibc.h"',
             "int sieve[32];",
             "int main() {",
             "    for (int i = 2; i <= 30; i++) sieve[i] = 1;",
@@ -111,6 +113,7 @@ def main() -> int:
 
         # 3. Direct Malix syscalls (open/write/close) + char pointer strings
         write_file("/tmp/fio.c", [
+            '#include "ulibc.h"',
             "int main() {",
             '    char *msg = "COMPILED_INSIDE_MALIX\\n";',
             "    int fd = open(\"/tmp/mcc_out.txt\", 0x0241);",

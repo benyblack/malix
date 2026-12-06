@@ -449,7 +449,8 @@ test-mcc-kernel: $(MCC_HOST)
 
 # The kernel's link against GNU ld: the kernel compiled by mcc and linked by
 # both, the same image, sections, segments and symbols
-test-ld: $(MCC_HOST)
+# A program is linked with the runtime objects of the image, built by mcc-host
+test-ld: $(MCC_HOST) $(MCC_RUNTIME)
 	python3 scripts/test_ld.py --mcc $(MCC_HOST)
 
 # The tools Malix builds itself with, against the GNU tools of their names,
@@ -461,8 +462,10 @@ test-tools: $(MCC_HOST)
 	python3 scripts/test_tools.py --mcc $(MCC_HOST)
 
 # Malix's make builds the tree an image carries as GNU make builds it: the
-# same words, and out/ the same bytes, after every kind of step
-test-selfhost-build: selfhost-stage $(MCC_HOST)
+# same words, and out/ the same bytes, after every kind of step.  The tree
+# the default image carries, and the runtime objects it links, are the
+# build's own
+test-selfhost-build: selfhost-stage $(BUILD_DIR)/payload.staged $(MCC_HOST) $(MCC_RUNTIME)
 	python3 scripts/test_selfhost_build.py --mcc $(MCC_HOST)
 
 # The tools on Malix: a project on a disk is built there by make and
@@ -539,62 +542,47 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 # libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
 LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
-# --- Self-hosting payload: headers (sysroot), mcc runtime objects, sources ---
-# Guest layout:  /include/*.h  /include/malix/*.h  /lib/mcc/*.o  /src/*.c  /src/lib/*.c
-MCC_SYSROOT := $(BUILD_DIR)/rootfs/include/stdint.h \
-               $(BUILD_DIR)/rootfs/include/stddef.h \
-               $(BUILD_DIR)/rootfs/include/stdbool.h \
-               $(BUILD_DIR)/rootfs/include/stdarg.h \
-               $(BUILD_DIR)/rootfs/include/ulibc.h \
-               $(BUILD_DIR)/rootfs/include/gui.h \
-               $(BUILD_DIR)/rootfs/include/malix/types.h \
-               $(BUILD_DIR)/rootfs/include/malix/syscall.h \
-               $(BUILD_DIR)/rootfs/include/malix/fb.h \
-               $(BUILD_DIR)/rootfs/include/malix/input.h \
-               $(BUILD_DIR)/rootfs/include/malix/termios.h
+# --- What an image carries for a build on Malix: the tree in /src, and the runtime objects ---
+# Guest layout:  /src/Makefile  /src/bin/*.c  /src/lib/*  /src/include/*.h
+#                /src/include/malix/*.h  /src/kernel/**  /src/etc/*  /lib/mcc/*.o
+# The tree is the one selfhost/Makefile builds, staged by the script that
+# stages it for the host's build of it: an image holds what a build on
+# Malix starts from.  It is staged again, into an empty directory, when
+# any of the sources changes.
+PAYLOAD := $(BUILD_DIR)/rootfs/src
+PAYLOAD_SRCS := $(shell find kernel -type f) $(wildcard user/bin/*.c user/lib/*.c user/lib/*.S \
+                sysroot/include/*.h include/malix/*.h) \
+                user/lib/ulibc.h user/lib/gui.h rootfs/etc/motd rootfs/etc/hostname \
+                selfhost/Makefile scripts/stage-src.sh scripts/stage-tree.sh
+
+$(BUILD_DIR)/payload.staged: $(PAYLOAD_SRCS)
+	rm -rf $(PAYLOAD)
+	sh scripts/stage-src.sh $(PAYLOAD)
+	@touch $@
+
+# The runtime objects a program compiled on Malix is linked with, built by
+# mcc-host: the objects the self-hosted build links, to the byte, so that a
+# program compiled on Malix is the program a build of Malix makes.  mcc-host
+# links with them on the host too.
 MCC_RUNTIME := $(BUILD_DIR)/rootfs/lib/mcc/crt0.o \
                $(BUILD_DIR)/rootfs/lib/mcc/syscall.o \
                $(BUILD_DIR)/rootfs/lib/mcc/ulibc.o
-MCC_SOURCES := $(patsubst user/bin/%.c,$(BUILD_DIR)/rootfs/src/%.c,$(wildcard user/bin/*.c)) \
-               $(BUILD_DIR)/rootfs/src/ulibc.c \
-               $(BUILD_DIR)/rootfs/src/lib/gui.c \
-               $(BUILD_DIR)/rootfs/src/lib/font8x16.c
+MCC_HEADERS := user/lib/ulibc.h $(wildcard sysroot/include/*.h include/malix/*.h)
 
-$(BUILD_DIR)/rootfs/include/%.h: sysroot/include/%.h
+$(BUILD_DIR)/rootfs/lib/mcc/%.o: user/lib/%.c $(MCC_HOST) $(MCC_HEADERS)
 	@mkdir -p $(dir $@)
-	cp $< $@
+	$(MCC_HOST) -c -Iuser/lib -Isysroot/include -Iinclude $< -o $@
 
-$(BUILD_DIR)/rootfs/include/ulibc.h $(BUILD_DIR)/rootfs/include/gui.h: \
-    $(BUILD_DIR)/rootfs/include/%.h: user/lib/%.h
+$(BUILD_DIR)/rootfs/lib/mcc/%.o: user/lib/%.S $(MCC_HOST)
 	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/include/malix/%.h: include/malix/%.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/lib/mcc/%.o: $(BUILD_DIR)/obj/user/lib/%.o
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/src/%.c: user/bin/%.c
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/src/ulibc.c: user/lib/ulibc.c
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/src/lib/%.c: user/lib/%.c
-	@mkdir -p $(dir $@)
-	cp $< $@
+	$(MCC_HOST) -c -Iuser/lib -Isysroot/include -Iinclude $< -o $@
 
 # The archive is the same for the same files: the names in their order, and
 # every file at the epoch.  Malix's clock is the epoch the kernel was built
 # in plus its uptime, so a file of the initrd that kept the time the host
 # built it would be from after a program linked against it the moment it
 # was linked, and make would link it again.
-$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $(MCC_RUNTIME) $(MCC_SOURCES)
+$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(BUILD_DIR)/payload.staged $(MCC_RUNTIME)
 	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
 	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
 	cp rootfs/etc/hostname $(BUILD_DIR)/rootfs/etc/hostname
@@ -606,15 +594,16 @@ $(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $
 		echo "initrd: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
 	fi
 	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar \
-		-C $(BUILD_DIR)/rootfs -cf $@ .
+		-C $(BUILD_DIR)/rootfs bin dev etc lib src tmp -cf $@
 
 # --- Malix built by Malix ---
 
 # selfhost/Makefile builds the system out of the tree an image carries in
 # /src, so that the build on Malix runs from the same file.  On the host
-# the tree is staged under build-selfhost/src, with Debian's loader beside
-# it where /lib has it, and built there by GNU make with mcc-host: nothing
-# of the system is compiled by gcc.
+# the tree is staged under build-selfhost/src by scripts/stage-src.sh, as
+# the image's is, with Debian's loader beside it where /lib has it, and
+# built there by GNU make with mcc-host: nothing of the system is compiled
+# by gcc.
 # A tar that writes the same archive from the same files every time, as
 # Malix's own tar does.  A file the archive holds twice, as the payload's
 # etc and /etc are one file, is written out twice and not linked to itself.
@@ -622,15 +611,7 @@ SELFHOST_TAR := tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -
                 --hard-dereference
 
 selfhost-stage:
-	sh scripts/stage-tree.sh $(SELFHOST_SRC)/kernel kernel
-	sh scripts/stage-tree.sh $(SELFHOST_SRC)/bin user/bin/*.c
-	sh scripts/stage-tree.sh $(SELFHOST_SRC)/lib user/lib/crt0.S user/lib/syscall.S \
-		user/lib/ulibc.c user/lib/gui.c user/lib/font8x16.c
-	sh scripts/stage-tree.sh $(SELFHOST_SRC)/include sysroot/include/*.h \
-		user/lib/ulibc.h user/lib/gui.h
-	sh scripts/stage-tree.sh $(SELFHOST_SRC)/include/malix include/malix/*.h
-	sh scripts/stage-tree.sh $(SELFHOST_SRC)/etc rootfs/etc/motd rootfs/etc/hostname
-	sh scripts/stage-tree.sh $(SELFHOST_SRC) selfhost/Makefile
+	sh scripts/stage-src.sh $(SELFHOST_SRC)
 	@if [ -f "$(LD_LINUX_SRC)" ]; then \
 		mkdir -p $(SELFHOST_DIR)/lib && \
 		cp $(LD_LINUX_SRC) $(SELFHOST_DIR)/lib/ld-linux-aarch64.so.1; \
