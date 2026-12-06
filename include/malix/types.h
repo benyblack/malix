@@ -75,9 +75,11 @@ typedef uint32_t mode_t;
  *   killed by signal:  128 + sig
  *   stopped:           0x7F00 | sig  (Malix layout; the Linux ABI layer
  *                                   re-encodes it as sig << 8 | 0x7F)
- *   continued:         0xFFFF        -> WIFCONTINUED (Linux encoding)  */
-#define WIFEXITED(st)   (((st) & 0x7F) == 0 && ((st) & 0xFF00) == 0)
-#define WEXITSTATUS(st) ((st) & 0x7F)
+ *   continued:         0xFFFF        -> WIFCONTINUED (Linux encoding)
+ * The kernel tells the code itself, where Linux moves it up a byte: so
+ * a status below 128 is an exit, and its code is the whole of it */
+#define WIFEXITED(st)   ((st) >= 0 && (st) < 128)
+#define WEXITSTATUS(st) (st)
 #define WIFSIGNALED(st) ((st) >= 128 && (st) < 160)
 #define WTERMSIG(st)    ((st) - 128)
 #define WIFSTOPPED(st)  (((st) & 0xFF00) == 0x7F00)
