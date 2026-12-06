@@ -5713,16 +5713,12 @@ static Node *primary(Token **rest, Token *t) {
                 return n;
             }
         }
-        /* implicit function declaration: name followed by '(' */
+        /* A function nothing has declared is not C, and has not been since
+         * C99.  Taken as one returning int, a call to it came to a symbol
+         * nothing defined while the definition stood further down the file,
+         * and the link failed on it */
         if (equal_tok(t->next, "(")) {
-            Type *fty = func_type(ty_int);
-            Obj *fn = create_func(t->str, fty);
-            fn->is_extern_proto = true;
-            Node *n = new_node(ND_VAR, t);
-            n->var = fn;
-            n->ty = fn->ty;
-            *rest = t->next;
-            return n;
+            error_tok(t, strcat2("implicit declaration of function '", strcat2(t->str, "'")));
         }
         error_tok(t, strcat2("undefined variable '", strcat2(t->str, "'")));
     }

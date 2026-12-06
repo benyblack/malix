@@ -31,6 +31,17 @@ INC = ["-Iuser/lib", "-Iinclude", "-Isysroot/include"]
 
 MCC_CFLAGS = INC
 
+# What the compiler must refuse, and the words it says in refusing: a
+# program that is not C is compiled into nothing, not into a program of
+# another meaning.  (name, source, the words of the error)
+REFUSED = [
+    ("implicit declaration",
+     "static void b(void) { a(); }\n"
+     "static void a(void) { }\n"
+     "int main(void) { b(); return 0; }\n",
+     "implicit declaration of function 'a'"),
+]
+
 # -Wno-missing-braces and -Wno-missing-field-initializers: filling an
 # aggregate with fewer braces than its type nests, or leaving members to be
 # zeroed, is legal C that this corpus exercises on purpose.
@@ -145,6 +156,19 @@ def check_test(cc, name):
     return name, "FAIL", "; ".join(detail)
 
 
+def check_refused(cc, name, src, words):
+    path = os.path.join(cc.wd, "refused.c")
+    with open(path, "w") as f:
+        f.write(src)
+    code, out, err = run([cc.mcc, "-c", path] + MCC_CFLAGS + ["-o", path + ".o"])
+    if code == 0:
+        return name, "FAIL", "compiled"
+    said = (out + err).strip()
+    if words not in said:
+        return name, "FAIL", "said %r, not %r" % (said, words)
+    return name, "PASS", said
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mcc", default="build/mcc-host",
@@ -180,6 +204,14 @@ def main():
                 else:
                     nfail += 1
                     print("[FAIL] %s: %s" % (name, msg.replace("\n", " | ")))
+        for name, src, words in REFUSED:
+            name, status, msg = check_refused(cc, name, src, words)
+            if status == "PASS":
+                npass += 1
+                print("[pass] refused: %s" % name)
+            else:
+                nfail += 1
+                print("[FAIL] refused: %s: %s" % (name, msg.replace("\n", " | ")))
         sys.stdout.flush()
         print("[test-mcc-native] summary: %d pass, %d fail" % (npass, nfail))
         return 1 if nfail else 0
