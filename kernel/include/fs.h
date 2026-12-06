@@ -31,16 +31,27 @@ struct vfs_dev {
 struct vfs_ops {
     const char *name;
     int     (*lookup)(struct vfs_mount *mnt, const char *relpath, struct inode **out);
-    int     (*create)(struct vfs_mount *mnt, const char *relpath, uint32_t type, struct inode **out);
+    int     (*create)(struct vfs_mount *mnt, const char *relpath, uint32_t type,
+                      uint32_t mode, struct inode **out);
     int     (*unlink)(struct vfs_mount *mnt, const char *relpath);
     ssize_t (*read)(struct inode *in, uint32_t off, void *dst, size_t len);
     ssize_t (*write)(struct inode *in, uint32_t off, const void *src, size_t len);
     int     (*truncate)(struct inode *in, uint32_t size);
     int     (*readdir)(struct inode *dir, uint32_t index, struct malix_dirent *de);
     int     (*stat)(struct inode *in, struct malix_stat *st);
+    /* Keep a file's permission bits, and its time of modification, where the
+     * filesystem keeps such a thing; without them the kernel's inode is the
+     * record, and the file has what it was given for as long as it is mounted */
+    int     (*chmod)(struct inode *in, uint32_t mode);
+    int     (*utime)(struct inode *in, uint64_t mtime_ns);
     void    (*release)(struct inode *in); /* optional cleanup for transient/ephemeral inodes */
     bool    readonly; /* mutating ops are NULL and fail with -EROFS (not -EPERM) */
 };
+
+/* What a file or a directory the kernel itself makes gets: a program's
+ * open and mkdir give their own, less the umask */
+#define MODE_FILE 0644
+#define MODE_DIR  0755
 
 struct vfs_mount {
     char                  mountpoint[PATH_MAX]; /* e.g. "/proc", "/disk" */
@@ -64,7 +75,8 @@ struct inode {
     char             *relpath;    /* Relative path within mount */
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
-    uint64_t          mtime_s;    /* last modification (wall seconds) */
+    uint32_t          mode;       /* permission bits, 07777; recorded and told, not enforced */
+    uint64_t          mtime_ns;   /* last modification, nanoseconds since the epoch */
     uint16_t          rdev_major; /* char devices: st_rdev */
     uint16_t          rdev_minor;
 };
@@ -114,7 +126,11 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path);
 struct vfs_mount *vfs_get_mount(const char *mountpoint);
 int           fs_get_path(struct inode *dir, char *buf, size_t size);
 
-struct file  *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out);
+/* MODE is what a new file gets, the permission bits: MODE_FILE or MODE_DIR
+ * from the kernel itself, and from a syscall what the program asked for less
+ * the umask */
+struct file  *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32_t mode,
+                      int *err_out);
 struct file  *fs_open_console(uint32_t flags);
 struct file  *fs_file_dup(struct file *f);
 void          fs_close(struct file *f);
@@ -124,13 +140,18 @@ int           fs_ioctl(struct file *f, uint32_t req, uint64_t arg);
 
 int           fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st);
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);
-int           fs_mkdir(struct inode *cwd, const char *path);
+int           fs_mkdir(struct inode *cwd, const char *path, uint32_t mode);
+int           fs_chmod(struct inode *cwd, const char *path, uint32_t mode);
+int           fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns);
+/* The same two through an open descriptor */
+int           fs_fchmod(struct file *f, uint32_t mode);
+int           fs_futime(struct file *f, uint64_t mtime_ns);
 int           fs_unlink(struct inode *cwd, const char *path);
 /* rename(2): ramfs only; mounted filesystems return -ENOSYS */
 int           fs_rename(struct inode *cwd, const char *oldpath, const char *newpath);
 int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
 int           fs_truncate_inode(struct inode *in, uint32_t size);
-uint64_t      inode_mtime_s(struct inode *in);
+uint64_t      inode_mtime_ns(struct inode *in);
 int           fs_pipe_create(struct file **rf_out, struct file **wf_out);
 struct file  *fs_file_from_socket(struct socket *sock);
 /* FT_EPOLL file owning a kernel epoll interest-list object (freed at close) */

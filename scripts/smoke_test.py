@@ -148,11 +148,14 @@ def main() -> int:
 
         sess.run_cmd("t1test", [
             "[t1test] PASS heap_and_mmap",
+            "[t1test] PASS heap_stress",
             "[t1test] PASS cow_fork",
             "[t1test] PASS signals_and_wnohang",
+            "[t1test] PASS file_modes_and_times",
             "[t1test] ALL PASS",
         ])
-        print("[pass] t1test (malloc/mmap, COW fork, SIGINT+sigreturn, SIGKILL, WNOHANG)")
+        print("[pass] t1test (malloc/mmap, the allocator under load, COW fork, "
+              "SIGINT+sigreturn, SIGKILL, WNOHANG, file modes and nanosecond times)")
 
         # Verify Ctrl-C interrupts a running foreground process and returns to shell
         sess.send("t1test hang")
@@ -322,6 +325,26 @@ def main() -> int:
         sess.run_cmd("cat /no_such_file", ["no such file"])
         sess.run_cmd("cd /no_such_dir", ["no such directory"])
         print("[pass] error handling (bad cmd, missing file/dir)")
+
+        # A script runs by its interpreter, which may be a script itself:
+        # four deep is allowed, five is refused.  Each interpreter used to be
+        # exec'd from inside the exec of the script before it, one frame of
+        # the kernel's deepest call chain more per script.
+        for i in range(1, 4):
+            sess.run_cmd(f"echo '#!/tmp/s{i + 1}' > /tmp/s{i}", [])
+        sess.run_cmd("echo '#!/bin/echo' > /tmp/s4", [])
+        sess.run_cmd("/tmp/s1", ["/tmp/s4 /tmp/s3 /tmp/s2 /tmp/s1"])
+        print("[pass] a script four interpreters deep runs, the scripts its arguments")
+        for i in range(1, 5):
+            sess.run_cmd(f"echo '#!/tmp/t{i + 1}' > /tmp/t{i}", [])
+        sess.run_cmd("echo '#!/bin/echo' > /tmp/t5", [])
+        deep_out = sess.run_cmd("/tmp/t1", ["cannot execute"])
+        assert "/tmp/t5" not in deep_out, f"a chain five scripts deep ran:\n{deep_out}"
+        sess.run_cmd("echo alive", ["alive"])
+        print("[pass] a script five deep is refused, and the kernel stands")
+        for i in range(1, 5):
+            sess.run_cmd(f"rm /tmp/s{i} /tmp/t{i}", [])
+        sess.run_cmd("rm /tmp/t5", [])
 
         sess.run_cmd("ps", ["init", "sh", "ps"])
         sess.run_cmd("uptime", ["up ", "ms)"])

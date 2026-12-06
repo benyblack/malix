@@ -7,6 +7,7 @@
 #include "pagecache.h"
 #include "spinlock.h"
 #include "blkdev.h"
+#include "timer.h"
 
 #define EXT2_SUPER_MAGIC               0xEF53U
 #define EXT2_ROOT_INO                  2U
@@ -979,6 +980,10 @@ static struct inode *ext2_make_vfs_inode(struct vfs_mount *mnt, struct ext2_fs *
     in->ephemeral = true;
     in->mount     = mnt;
     in->fs_priv   = fs;
+    /* what the disk says the file was given: its permission bits, and the
+     * second of its last change (the filesystem has no finer time) */
+    in->mode      = (uint32_t)di->i_mode & 07777U;
+    in->mtime_ns  = (uint64_t)di->i_mtime * 1000000000UL;
 
     const char *base = "disk";
     if (relpath && relpath[0] != '\0') {
@@ -1024,7 +1029,7 @@ static int ext2_lookup_l(struct vfs_mount *mnt, const char *relpath, struct inod
 }
 
 static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t type,
-                       struct inode **out) {
+                         uint32_t mode, struct inode **out) {
 
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
     if (!fs || !fs->mounted) {
@@ -1060,6 +1065,13 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
 
     struct ext2_inode new_di;
     memset(&new_di, 0, sizeof(new_di));
+    /* what the file was given: its bits, as asked for less the umask, and
+     * now for the times the filesystem keeps, to the second */
+    uint32_t bits = mode & 07777U;
+    uint32_t now = (uint32_t)timer_walltime_s();
+    new_di.i_atime = now;
+    new_di.i_ctime = now;
+    new_di.i_mtime = now;
 
     if (is_dir) {
         uint32_t dir_blk = ext2_alloc_block_u(fs);
@@ -1093,13 +1105,13 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
             return rc;
         }
 
-        new_di.i_mode        = EXT2_S_IFDIR | 0755U;
+        new_di.i_mode        = (uint16_t)(EXT2_S_IFDIR | bits);
         new_di.i_links_count = 2U;
         new_di.i_size        = fs->block_size;
         new_di.i_blocks      = fs->sectors_per_block;
         new_di.i_block[0]    = dir_blk;
     } else {
-        new_di.i_mode        = EXT2_S_IFREG | 0644U;
+        new_di.i_mode        = (uint16_t)(EXT2_S_IFREG | bits);
         new_di.i_links_count = 1U;
         new_di.i_size        = 0;
         new_di.i_blocks      = 0;
@@ -1413,6 +1425,9 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
     if (off + (uint32_t)done > di.i_size) {
         di.i_size = off + (uint32_t)done;
     }
+    /* a write is a change: the file's time of last modification is now */
+    di.i_mtime = (uint32_t)timer_walltime_s();
+    in->mtime_ns = timer_walltime_ns();
     rc = ext2_write_inode_u(fs, in->ino, &di, false);
     spin_unlock_irqrestore(&ext2_io_lock, daif);
     if (rc < 0) {
@@ -1448,6 +1463,7 @@ static int ext2_truncate_l(struct inode *in, uint32_t size) {
     } else {
         di.i_size = size;
     }
+    di.i_mtime = (uint32_t)timer_walltime_s();
 
     rc = ext2_write_inode_u(fs, in->ino, &di, false);
     if (rc < 0) {
@@ -1455,6 +1471,30 @@ static int ext2_truncate_l(struct inode *in, uint32_t size) {
     }
     in->size = di.i_size;
     return 0;
+}
+
+/* Keep a file's permission bits, and the time of its last change, in its
+ * inode on the disk: what chmod and utime come to on a mounted filesystem */
+static int ext2_chmod_l(struct inode *in, uint32_t mode) {
+    struct ext2_fs *fs = (struct ext2_fs *)in->fs_priv;
+    struct ext2_inode di;
+    int rc = ext2_read_inode_u(fs, in->ino, &di);
+    if (rc < 0) {
+        return rc;
+    }
+    di.i_mode = (uint16_t)((di.i_mode & (uint16_t)~07777U) | (uint16_t)(mode & 07777U));
+    return ext2_write_inode_u(fs, in->ino, &di, false);
+}
+
+static int ext2_utime_l(struct inode *in, uint64_t mtime_ns) {
+    struct ext2_fs *fs = (struct ext2_fs *)in->fs_priv;
+    struct ext2_inode di;
+    int rc = ext2_read_inode_u(fs, in->ino, &di);
+    if (rc < 0) {
+        return rc;
+    }
+    di.i_mtime = (uint32_t)(mtime_ns / 1000000000UL);
+    return ext2_write_inode_u(fs, in->ino, &di, false);
 }
 
 static int ext2_readdir_l(struct inode *dir, uint32_t index, struct malix_dirent *de_out) {
@@ -1563,9 +1603,23 @@ static int ext2_lookup(struct vfs_mount *mnt, const char *relpath, struct inode 
 }
 
 static int ext2_create(struct vfs_mount *mnt, const char *relpath, uint32_t type,
-                       struct inode **out) {
+                       uint32_t mode, struct inode **out) {
     uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
-    int rc = ext2_create_l(mnt, relpath, type, out);
+    int rc = ext2_create_l(mnt, relpath, type, mode, out);
+    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    return rc;
+}
+
+static int ext2_chmod(struct inode *in, uint32_t mode) {
+    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    int rc = ext2_chmod_l(in, mode);
+    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    return rc;
+}
+
+static int ext2_utime(struct inode *in, uint64_t mtime_ns) {
+    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    int rc = ext2_utime_l(in, mtime_ns);
     spin_unlock_irqrestore(&ext2_io_lock, daif);
     return rc;
 }
@@ -1608,6 +1662,8 @@ static const struct vfs_ops ext2_ops = {
     .truncate = ext2_truncate,
     .readdir  = ext2_readdir,
     .stat     = ext2_stat,
+    .chmod    = ext2_chmod,
+    .utime    = ext2_utime,
     .release  = ext2_release,
 };
 

@@ -46,7 +46,12 @@ ssize_t write(int fd, const void *buf, size_t count) {
 }
 
 int open(const char *path, uint32_t flags) {
-    return (int)__malix_syscall(SYS_OPEN, (uint64_t)path, (uint64_t)flags, 0, 0);
+    /* A file this makes gets 0666, less the umask: 0644 as the system starts */
+    return open_mode(path, flags, 0666);
+}
+
+int open_mode(const char *path, uint32_t flags, uint32_t mode) {
+    return (int)__malix_syscall(SYS_OPEN, (uint64_t)path, (uint64_t)flags, (uint64_t)(mode & 07777), 0);
 }
 
 int close(int fd) {
@@ -62,7 +67,20 @@ int readdir(int fd, uint32_t index, struct malix_dirent *de) {
 }
 
 int mkdir(const char *path) {
-    return (int)__malix_syscall(SYS_MKDIR, (uint64_t)path, 0, 0, 0);
+    /* A directory this makes gets 0777, less the umask: 0755 as the system starts */
+    return mkdir_mode(path, 0777);
+}
+
+int mkdir_mode(const char *path, uint32_t mode) {
+    return (int)__malix_syscall(SYS_MKDIR, (uint64_t)path, (uint64_t)(mode & 07777), 0, 0);
+}
+
+int chmod(const char *path, uint32_t mode) {
+    return (int)__malix_syscall(SYS_CHMOD, (uint64_t)path, (uint64_t)(mode & 07777), 0, 0);
+}
+
+int utime(const char *path, const uint64_t *mtime_ns) {
+    return (int)__malix_syscall(SYS_UTIME, (uint64_t)path, (uint64_t)mtime_ns, 0, 0);
 }
 
 int unlink(const char *path) {
@@ -301,20 +319,70 @@ bool parse_ipv4(const char *s, uint32_t *out) {
     return true;
 }
 
-/* --- Heap allocator (brk-backed coalescing free list) --- */
+/* --- Heap allocator (brk-backed, coalescing) ---
+ *
+ * The blocks are kept in two lists.  One holds them all, in the order of
+ * their addresses, so that a freed block can be joined with its
+ * neighbours.  The other holds the free ones alone, and is the only list
+ * malloc looks through: a program that allocates and does not free, as
+ * the compiler does, would else look through every block it ever took on
+ * each allocation, and the compiler compiling itself came to 68 billion
+ * visits and two and a half minutes on the hardware. */
 
 struct mblk {
-    size_t       size;
+    size_t       size;      /* what the block holds, its header apart */
     int          is_free;
-    struct mblk *next;
+    struct mblk *next;      /* the block after this one in memory, and the one before */
     struct mblk *prev;
+    struct mblk *fnext;     /* the next free block, and the one before */
+    struct mblk *fprev;
 };
 
 static struct mblk *heap_head;
 static struct mblk *heap_tail;
+static struct mblk *free_head;
 
 static size_t align16(size_t n) {
     return (n + 15UL) & ~15UL;
+}
+
+static void unlink_free(struct mblk *b) {
+    if (b->fprev) {
+        b->fprev->fnext = b->fnext;
+    } else {
+        free_head = b->fnext;
+    }
+    if (b->fnext) {
+        b->fnext->fprev = b->fprev;
+    }
+}
+
+/* A freed block goes to the front of the free list, the first to be taken */
+static void link_free(struct mblk *b) {
+    b->is_free = 1;
+    b->fprev = NULL;
+    b->fnext = free_head;
+    if (free_head) {
+        free_head->fprev = b;
+    }
+    free_head = b;
+}
+
+/* B holds SIZE, and more than a block's header and a word besides: what
+ * is left after SIZE becomes a free block */
+static void split_block(struct mblk *b, size_t size, size_t hdr_sz) {
+    struct mblk *split = (struct mblk *)((uint8_t *)b + hdr_sz + size);
+    split->size = b->size - size - hdr_sz;
+    split->prev = b;
+    split->next = b->next;
+    if (b->next) {
+        b->next->prev = split;
+    } else {
+        heap_tail = split;
+    }
+    b->next = split;
+    b->size = size;
+    link_free(split);
 }
 
 void *malloc(size_t size) {
@@ -324,23 +392,13 @@ void *malloc(size_t size) {
     size = align16(size);
     size_t hdr_sz = align16(sizeof(struct mblk));
 
-    for (struct mblk *b = heap_head; b; b = b->next) {
-        if (b->is_free && b->size >= size) {
-            if (b->size >= size + hdr_sz + 16UL) {
-                struct mblk *split = (struct mblk *)((uint8_t *)b + hdr_sz + size);
-                split->size = b->size - size - hdr_sz;
-                split->is_free = 1;
-                split->prev = b;
-                split->next = b->next;
-                if (b->next) {
-                    b->next->prev = split;
-                } else {
-                    heap_tail = split;
-                }
-                b->next = split;
-                b->size = size;
-            }
+    for (struct mblk *b = free_head; b; b = b->fnext) {
+        if (b->size >= size) {
+            unlink_free(b);
             b->is_free = 0;
+            if (b->size >= size + hdr_sz + 16UL) {
+                split_block(b, size, hdr_sz);
+            }
             return (void *)((uint8_t *)b + hdr_sz);
         }
     }
@@ -358,6 +416,8 @@ void *malloc(size_t size) {
     struct mblk *b = (struct mblk *)mem;
     b->size = req - hdr_sz;
     b->is_free = 0;
+    b->fprev = NULL;
+    b->fnext = NULL;
     b->prev = heap_tail;
     b->next = NULL;
     if (heap_tail) {
@@ -368,14 +428,7 @@ void *malloc(size_t size) {
     heap_tail = b;
 
     if (b->size >= size + hdr_sz + 16UL) {
-        struct mblk *split = (struct mblk *)((uint8_t *)b + hdr_sz + size);
-        split->size = b->size - size - hdr_sz;
-        split->is_free = 1;
-        split->prev = b;
-        split->next = NULL;
-        b->next = split;
-        b->size = size;
-        heap_tail = split;
+        split_block(b, size, hdr_sz);
     }
     return (void *)((uint8_t *)b + hdr_sz);
 }
@@ -395,10 +448,14 @@ void free(void *ptr) {
     }
     size_t hdr_sz = align16(sizeof(struct mblk));
     struct mblk *b = (struct mblk *)((uint8_t *)ptr - hdr_sz);
-    b->is_free = 1;
+    if (b->is_free) {
+        /* freed already: in the list of free blocks once is enough */
+        return;
+    }
 
     if (b->next && b->next->is_free) {
         struct mblk *n = b->next;
+        unlink_free(n);
         b->size += hdr_sz + n->size;
         b->next = n->next;
         if (b->next) {
@@ -409,6 +466,7 @@ void free(void *ptr) {
     }
     if (b->prev && b->prev->is_free) {
         struct mblk *p = b->prev;
+        unlink_free(p);
         p->size += hdr_sz + b->size;
         p->next = b->next;
         if (p->next) {
@@ -416,7 +474,10 @@ void free(void *ptr) {
         } else {
             heap_tail = p;
         }
+        link_free(p);
+        return;
     }
+    link_free(b);
 }
 
 void *realloc(void *ptr, size_t size) {
@@ -734,6 +795,11 @@ static void vdprintf(int fd, const char *fmt, va_list ap) {
             ob_uint(&ob, v, 10, false, width, pad, left);
             break;
         }
+        case 'o': {
+            uint64_t v = is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int);
+            ob_uint(&ob, v, 8, false, width, pad, left);
+            break;
+        }
         case 'x': {
             uint64_t v = is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int);
             ob_uint(&ob, v, 16, false, width, pad, left);
@@ -761,7 +827,17 @@ void putchar(char c) {
 }
 
 void puts(const char *s) {
-    write(STDOUT_FILENO, s, strlen(s));
+    /* The line goes out as one write: nothing that another process writes
+     * to the same terminal then comes between the text and its newline */
+    char buf[512];
+    size_t n = strlen(s);
+    if (n < sizeof(buf)) {
+        memcpy(buf, s, n);
+        buf[n] = '\n';
+        write(STDOUT_FILENO, buf, n + 1);
+        return;
+    }
+    write(STDOUT_FILENO, s, n);
     putchar('\n');
 }
 

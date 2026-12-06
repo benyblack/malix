@@ -43,6 +43,17 @@ static void free_inode_pages(struct inode *in) {
     in->size = 0;
 }
 
+/* What a file of a kind is made with when nothing names its permission
+ * bits: the kernel's own files, and the parts of a device tree */
+static uint32_t default_mode(uint32_t type) {
+    switch (type) {
+    case FT_DIR:  return MODE_DIR;
+    case FT_FILE: return MODE_FILE;
+    case FT_LNK:  return 0777;
+    default:      return 0666;
+    }
+}
+
 static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *parent) {
     struct inode *in = (struct inode *)kzalloc(sizeof(*in));
     if (!in) {
@@ -51,7 +62,8 @@ static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *
     in->ino = next_ino++;
     in->type = type;
     in->refcnt = 1;
-    in->mtime_s = timer_walltime_s();
+    in->mode = default_mode(type);
+    in->mtime_ns = timer_walltime_ns();
     strncpy(in->name, name, NAME_MAX - 1);
     in->name[NAME_MAX - 1] = '\0';
     in->parent = parent ? parent : in;
@@ -539,7 +551,7 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
     if (off + (uint32_t)written > in->size) {
         in->size = off + (uint32_t)written;
     }
-    in->mtime_s = timer_walltime_s();
+    in->mtime_ns = timer_walltime_ns();
     return (ssize_t)written;
 }
 
@@ -886,6 +898,11 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
 
         uint64_t fsize = parse_octal((const char *)(hdr + 124), 12);
         char typeflag = (char)hdr[156];
+        /* What the archive says the file was given: its permission bits, and
+         * the second of its last change.  The files of a system that builds
+         * itself keep both, as the files they were made from once had */
+        uint32_t fmode = (uint32_t)parse_octal((const char *)(hdr + 100), 8) & 07777;
+        uint64_t fmtime_ns = parse_octal((const char *)(hdr + 136), 12) * 1000000000UL;
         off += 512;
 
         if (off + fsize > size) {
@@ -902,7 +919,11 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
 
         if (*rel != '\0' && strcmp(rel, ".") != 0) {
             if (typeflag == '5') {
-                mkdir_p(rel);
+                struct inode *dir = mkdir_p(rel);
+                if (dir) {
+                    dir->mode = fmode;
+                    dir->mtime_ns = fmtime_ns;
+                }
             } else if (typeflag == '0' || typeflag == '\0') {
                 char dirbuf[PATH_MAX];
                 const char *last_slash = NULL;
@@ -937,6 +958,8 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
                             kpanic("fs: failed to unpack %s (%lu bytes)", rel, fsize);
                         }
                     }
+                    in->mode = fmode;
+                    in->mtime_ns = fmtime_ns;
                     unpacked++;
                 }
             }
@@ -1188,7 +1211,8 @@ static int vfs_readonly_err(const struct vfs_mount *mnt) {
     return (mnt->ops && mnt->ops->readonly) ? -EROFS : -EPERM;
 }
 
-struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *err_out) {
+struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32_t mode,
+                     int *err_out) {
     spin_lock(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
@@ -1224,7 +1248,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
                 if (err_out) *err_out = vfs_readonly_err(mnt);
                 return NULL;
             }
-            rc = mnt->ops->create(mnt, rel, FT_FILE, &in);
+            rc = mnt->ops->create(mnt, rel, FT_FILE, mode, &in);
             if (rc < 0 || !in) {
                 spin_unlock(&fs_lock);
                 if (err_out) *err_out = rc < 0 ? rc : -EIO;
@@ -1287,12 +1311,14 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, int *e
                 if (err_out) *err_out = -EINVAL;
                 return NULL;
             }
-            in = alloc_inode(FT_FILE, leaf, parent);
-            if (!in) {
+            struct inode *made = alloc_inode(FT_FILE, leaf, parent);
+            if (!made) {
                 spin_unlock(&fs_lock);
                 if (err_out) *err_out = -ENOMEM;
                 return NULL;
             }
+            made->mode = mode & 07777;
+            in = made;
         }
         inode_get_locked(in);
 
@@ -1645,12 +1671,20 @@ int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
         return -ENOENT;
     }
     int rc = 0;
+    memset(st, 0, sizeof(*st));
     if (in->mount && in->mount->ops && in->mount->ops->stat) {
         rc = in->mount->ops->stat(in, st);
     } else {
         st->type = in->type;
         st->size = in->size;
         st->ino  = in->ino;
+    }
+    if (rc == 0) {
+        /* What the file was given is the inode's, whatever a filesystem's
+         * stat says of its kind and size: every inode is made with a mode,
+         * and 0 is one */
+        st->mode = in->mode;
+        st->mtime_ns = in->mtime_ns;
     }
     inode_put_locked(in);
     spin_unlock(&fs_lock);
@@ -1688,7 +1722,7 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
     return 0; /* End of directory */
 }
 
-int fs_mkdir(struct inode *cwd, const char *path) {
+int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
     spin_lock(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
@@ -1708,7 +1742,7 @@ int fs_mkdir(struct inode *cwd, const char *path) {
             return vfs_readonly_err(mnt);
         }
         struct inode *in = NULL;
-        int rc = mnt->ops->create(mnt, rel, FT_DIR, &in);
+        int rc = mnt->ops->create(mnt, rel, FT_DIR, mode, &in);
         if (rc == 0 && in) {
             in->mount = mnt;
             if (in->refcnt == 0) in->refcnt = 1;
@@ -1732,12 +1766,82 @@ int fs_mkdir(struct inode *cwd, const char *path) {
         spin_unlock(&fs_lock);
         return -EEXIST;
     }
-    if (!alloc_inode(FT_DIR, leaf, parent)) {
+    struct inode *in = alloc_inode(FT_DIR, leaf, parent);
+    if (!in) {
         spin_unlock(&fs_lock);
         return -ENOMEM;
     }
+    in->mode = mode & 07777;
     spin_unlock(&fs_lock);
     return 0;
+}
+
+/* chmod(2) and utime(2): the file's permission bits, and the time of its
+ * last modification, set.  The bits are recorded and told and not enforced:
+ * every process runs as the one user the system has.  A symlink is followed
+ * to the file it names, as chmod does */
+static int inode_chmod_locked(struct inode *in, uint32_t mode) {
+    in->mode = mode & 07777;
+    if (in->mount && in->mount->ops && in->mount->ops->chmod) {
+        return in->mount->ops->chmod(in, in->mode);
+    }
+    return 0;
+}
+
+static int inode_utime_locked(struct inode *in, uint64_t mtime_ns) {
+    in->mtime_ns = mtime_ns;
+    if (in->mount && in->mount->ops && in->mount->ops->utime) {
+        return in->mount->ops->utime(in, mtime_ns);
+    }
+    return 0;
+}
+
+int fs_chmod(struct inode *cwd, const char *path, uint32_t mode) {
+    spin_lock(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
+    if (!in) {
+        spin_unlock(&fs_lock);
+        return -ENOENT;
+    }
+    int rc = inode_chmod_locked(in, mode);
+    inode_put_locked(in);
+    spin_unlock(&fs_lock);
+    return rc;
+}
+
+int fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns) {
+    spin_lock(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
+    if (!in) {
+        spin_unlock(&fs_lock);
+        return -ENOENT;
+    }
+    int rc = inode_utime_locked(in, mtime_ns);
+    inode_put_locked(in);
+    spin_unlock(&fs_lock);
+    return rc;
+}
+
+/* The same two through what a descriptor has open: fchmod and futimens.  A
+ * pipe, a socket or a terminal has no file to change */
+int fs_fchmod(struct file *f, uint32_t mode) {
+    if (!f || !f->inode) {
+        return -EINVAL;
+    }
+    spin_lock(&fs_lock);
+    int rc = inode_chmod_locked(f->inode, mode);
+    spin_unlock(&fs_lock);
+    return rc;
+}
+
+int fs_futime(struct file *f, uint64_t mtime_ns) {
+    if (!f || !f->inode) {
+        return -EINVAL;
+    }
+    spin_lock(&fs_lock);
+    int rc = inode_utime_locked(f->inode, mtime_ns);
+    spin_unlock(&fs_lock);
+    return rc;
 }
 
 int fs_unlink(struct inode *cwd, const char *path) {
@@ -1922,7 +2026,7 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
         }
         int rc = in->mount->ops->truncate(in, size);
         if (rc == 0) {
-            in->mtime_s = timer_walltime_s();
+            in->mtime_ns = timer_walltime_ns();
         }
         spin_unlock(&fs_lock);
         return rc;
@@ -1931,13 +2035,13 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
         free_inode_pages(in);
     }
     in->size = size;
-    in->mtime_s = timer_walltime_s();
+    in->mtime_ns = timer_walltime_ns();
     spin_unlock(&fs_lock);
     return 0;
 }
 
-uint64_t inode_mtime_s(struct inode *in) {
-    return in ? in->mtime_s : 0;
+uint64_t inode_mtime_ns(struct inode *in) {
+    return in ? in->mtime_ns : 0;
 }
 
 /* rename(2)/rename(3) for the ramfs tree only: move (or overwrite) an

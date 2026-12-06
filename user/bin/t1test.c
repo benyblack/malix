@@ -8,6 +8,15 @@ static void on_sigint(int sig) {
     }
 }
 
+/* The stop signals as they reach a handler: how many times, and which */
+static volatile int stop_count = 0;
+static volatile int stop_seen = 0;
+
+static void on_stop_signal(int sig) {
+    stop_count++;
+    stop_seen = sig;
+}
+
 static int test_heap_and_mmap(void) {
     uint8_t *a = (uint8_t *)malloc(128);
     uint8_t *b = (uint8_t *)calloc(64, 4);
@@ -142,7 +151,312 @@ static int test_signals_and_wnohang(void) {
         printf("FAIL: killed child w=%d st=%d\n", w, st);
         return 1;
     }
+
+    /* 3. A handler for a stop signal: it comes once, like any other, and
+     * stops nothing.  The kernel used to hand it back at every return from
+     * a syscall, so the handler ran again inside itself until the stack
+     * gave way. */
+    static const int stop_sigs[] = { SIGTSTP, SIGTTIN, SIGTTOU };
+    for (int i = 0; i < 3; i++) {
+        stop_count = 0;
+        stop_seen = 0;
+        signal(stop_sigs[i], on_stop_signal);
+        kill(getpid(), stop_sigs[i]);
+        getpid(); /* one more return from a syscall: nothing more may come */
+        if (stop_count != 1 || stop_seen != stop_sigs[i]) {
+            printf("FAIL: handler for signal %d ran %d times, saw %d\n",
+                   stop_sigs[i], stop_count, stop_seen);
+            return 1;
+        }
+        signal(stop_sigs[i], SIG_DFL);
+    }
+
     puts("[t1test] PASS signals_and_wnohang");
+    return 0;
+}
+
+/* A file's permission bits and its time of last change, which is what a
+ * build tool reads a file by: the bits are what was asked for, less the
+ * umask, and the time is taken to the nanosecond, so that a file changed a
+ * moment after another was made from it is the newer */
+static int stat_mode(const char *path, uint32_t *mode, uint64_t *mtime_ns) {
+    struct malix_stat st;
+    if (stat(path, &st) != 0) {
+        return -1;
+    }
+    *mode = st.mode;
+    *mtime_ns = st.mtime_ns;
+    return 0;
+}
+
+static int expect_mode(const char *what, const char *path, uint32_t want) {
+    uint32_t mode;
+    uint64_t mtime_ns;
+    if (stat_mode(path, &mode, &mtime_ns) != 0 || mode != want) {
+        printf("FAIL: %s: mode %o, wanted %o\n", what, mode, want);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_file_modes_and_times(void) {
+    const char *f = "/tmp/t1_mode_file";
+    unlink(f);
+    int fd = open_mode(f, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0 || write(fd, "abc", 3) != 3) {
+        printf("FAIL: open_mode 0755 gave %d\n", fd);
+        return 1;
+    }
+    close(fd);
+    if (expect_mode("open_mode 0755", f, 0755) != 0) return 1;
+
+    /* the umask of the system is 022: it takes that from what is asked */
+    fd = open_mode("/tmp/t1_mode_644", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    close(fd);
+    if (expect_mode("open_mode 0666", "/tmp/t1_mode_644", 0644) != 0) return 1;
+    fd = open("/tmp/t1_mode_plain", O_WRONLY | O_CREAT | O_TRUNC);
+    close(fd);
+    if (expect_mode("open", "/tmp/t1_mode_plain", 0644) != 0) return 1;
+    unlink("/tmp/t1_mode_644");
+    unlink("/tmp/t1_mode_plain");
+
+    /* a directory: 0755 of 0777, and what was asked for when the umask
+     * does not reach it */
+    unlink("/tmp/t1_mode_dir");
+    if (mkdir_mode("/tmp/t1_mode_dir", 0777) != 0 ||
+        expect_mode("mkdir_mode 0777", "/tmp/t1_mode_dir", 0755) != 0) return 1;
+    unlink("/tmp/t1_mode_dir");
+    if (mkdir_mode("/tmp/t1_mode_dir", 0750) != 0 ||
+        expect_mode("mkdir_mode 0750", "/tmp/t1_mode_dir", 0750) != 0) return 1;
+    unlink("/tmp/t1_mode_dir");
+
+    /* chmod gives the bits as they are, the umask having nothing to do
+     * with it, and 0 is a mode too */
+    if (chmod(f, 0640) != 0 || expect_mode("chmod 0640", f, 0640) != 0) return 1;
+    if (chmod(f, 0) != 0 || expect_mode("chmod 0", f, 0) != 0) return 1;
+    if (chmod(f, 04755) != 0 || expect_mode("chmod 4755", f, 04755) != 0) return 1;
+
+    /* utime sets the time to the nanosecond, and to now without one.  Now
+     * is where the kernel's epoch puts it, which is the epoch itself for a
+     * system that builds itself: so now is compared with now alone */
+    uint32_t mode;
+    uint64_t t;
+    uint64_t when = 1234567890123456789ULL;
+    if (utime(f, &when) != 0 || stat_mode(f, &mode, &t) != 0 || t != when) {
+        printf("FAIL: utime %lu, the file says %lu\n", when, t);
+        return 1;
+    }
+
+    /* Two moments one after the other are two times: the clock a file's
+     * time comes from runs to the nanosecond, where one to the second
+     * would give the two the same */
+    uint64_t t2;
+    if (utime(f, NULL) != 0 || stat_mode(f, &mode, &t) != 0) return 1;
+    if (utime(f, NULL) != 0 || stat_mode(f, &mode, &t2) != 0) return 1;
+    if (t2 <= t || t2 - t >= 1000000000ULL) {
+        printf("FAIL: two moments %lu and %lu\n", t, t2);
+        return 1;
+    }
+
+    /* A write is a change: the file is newer for it.  The file is put at
+     * the epoch first, which is before now on every clock */
+    uint64_t epoch = 0;
+    if (utime(f, &epoch) != 0) return 1;
+    fd = open(f, O_WRONLY | O_APPEND);
+    if (fd < 0 || write(fd, "d", 1) != 1) {
+        printf("FAIL: append to %s gave %d\n", f, fd);
+        return 1;
+    }
+    close(fd);
+    if (stat_mode(f, &mode, &t) != 0 || t <= epoch) {
+        printf("FAIL: a write left the time at %lu\n", t);
+        return 1;
+    }
+
+    /* what the image came with keeps what its archive said: a program of
+     * /bin is 0755 (or whatever the build gave), and never 0 */
+    struct malix_stat st;
+    if (stat("/bin/sh", &st) != 0 || (st.mode & 0700) != 0700 || st.type != FT_FILE) {
+        printf("FAIL: /bin/sh is mode %o\n", st.mode);
+        return 1;
+    }
+    if (stat("/etc/motd", &st) != 0 || (st.mode & 0444) != 0444) {
+        printf("FAIL: /etc/motd is mode %o\n", st.mode);
+        return 1;
+    }
+
+    unlink(f);
+    puts("[t1test] PASS file_modes_and_times");
+    return 0;
+}
+
+/* --- Heap allocator under load ---
+ *
+ * Blocks of many sizes are taken, freed in another order and taken again,
+ * grown and shrunk: what was written into one must come back whole, and
+ * once all are freed the heap is one run again.  Then the compiler's load,
+ * blocks that are only taken: taking one must not look through the blocks
+ * a program holds, or a few hundred thousand of them take minutes. */
+
+static uint32_t rnd(uint32_t *s) {
+    *s = *s * 1103515245u + 12345u;
+    return (*s >> 8) & 0xFFFFFF;
+}
+
+static void fill_block(uint8_t *p, size_t n, uint8_t f) {
+    for (size_t k = 0; k < n; k++) {
+        p[k] = (uint8_t)(f + k);
+    }
+}
+
+static int whole(const uint8_t *p, size_t n, uint8_t f) {
+    for (size_t k = 0; k < n; k++) {
+        if (p[k] != (uint8_t)(f + k)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_heap_stress(void) {
+    enum { N = 2000, ROUNDS = 4000, MANY = 300000 };
+    static uint8_t *blk[N];
+    static size_t len[N];
+    static uint8_t fill[N];
+    uint32_t s = 12345;
+    uint8_t *start = sbrk(0);
+
+    for (int round = 0; round < ROUNDS; round++) {
+        int i = (int)(rnd(&s) % N);
+        if (blk[i]) {
+            /* what is kept is whole, or the allocator wrote over it */
+            if (!whole(blk[i], len[i], fill[i])) {
+                printf("FAIL: a kept block of %lu bytes was written over\n",
+                       (unsigned long)len[i]);
+                return 1;
+            }
+            free(blk[i]);
+            blk[i] = NULL;
+        }
+        size_t n = rnd(&s) % 5000;
+        if (!n) {
+            continue;
+        }
+        blk[i] = malloc(n);
+        if (!blk[i]) {
+            printf("FAIL: malloc(%lu) gave nothing\n", (unsigned long)n);
+            return 1;
+        }
+        fill[i] = (uint8_t)rnd(&s);
+        fill_block(blk[i], n, fill[i]);
+        len[i] = n;
+        uint32_t r = rnd(&s) % 8;
+        if (r < 2) {
+            /* grown: what was written stays, and the rest is the block's */
+            size_t m = n + rnd(&s) % 3000 + 1;
+            uint8_t *q = realloc(blk[i], m);
+            if (!q) {
+                printf("FAIL: realloc(%lu) gave nothing\n", (unsigned long)m);
+                return 1;
+            }
+            fill_block(q + n, m - n, (uint8_t)(fill[i] + n));
+            blk[i] = q;
+            len[i] = m;
+        } else if (r == 2) {
+            /* shrunk: the head stays */
+            size_t m = n / 2 + 1;
+            uint8_t *q = realloc(blk[i], m);
+            if (!q) {
+                printf("FAIL: realloc(%lu) gave nothing\n", (unsigned long)m);
+                return 1;
+            }
+            blk[i] = q;
+            len[i] = m;
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        if (blk[i]) {
+            if (!whole(blk[i], len[i], fill[i])) {
+                printf("FAIL: a kept block of %lu bytes was written over at the end\n",
+                       (unsigned long)len[i]);
+                return 1;
+            }
+            free(blk[i]);
+            blk[i] = NULL;
+        }
+    }
+
+    /* All freed: one run, nearly as wide as the heap grew, and none of it
+     * asked of the system */
+    uint8_t *top = sbrk(0);
+    size_t wide = (size_t)(top - start) - 4096;
+    uint8_t *big = malloc(wide);
+    if (!big) {
+        printf("FAIL: the freed heap has no run of %lu bytes\n", (unsigned long)wide);
+        return 1;
+    }
+    if (sbrk(0) != (void *)top) {
+        printf("FAIL: the heap grew for a block it had room for\n");
+        return 1;
+    }
+    fill_block(big, wide, 0x5A);
+    if (!whole(big, wide, 0x5A)) {
+        printf("FAIL: the wide block is not whole\n");
+        return 1;
+    }
+    free(big);
+
+    /* A block freed twice is freed once: the blocks after it lie one beside
+     * the other, each whole */
+    uint8_t *twice = malloc(1000);
+    if (!twice) {
+        printf("FAIL: malloc(1000) gave nothing\n");
+        return 1;
+    }
+    free(twice);
+    free(twice);
+    uint8_t *x = malloc(wide);
+    uint8_t *y = malloc(1000);
+    if (!x || !y) {
+        printf("FAIL: no blocks after a block was freed twice\n");
+        return 1;
+    }
+    fill_block(x, wide, 0x33);
+    fill_block(y, 1000, 0x77);
+    if (!whole(x, wide, 0x33) || !whole(y, 1000, 0x77)) {
+        printf("FAIL: blocks overlap after a block was freed twice\n");
+        return 1;
+    }
+    free(x);
+    free(y);
+
+    /* The compiler's load: 300,000 blocks, none freed while they are
+     * taken.  A walk over the blocks held for each one taken came to
+     * two minutes on the hardware; twenty seconds leave room for a
+     * slower machine and for the emulator */
+    static uint8_t *kept[MANY];
+    int64_t t0 = uptime_ms();
+    for (int i = 0; i < MANY; i++) {
+        kept[i] = malloc(16);
+        if (!kept[i]) {
+            printf("FAIL: malloc(16) gave nothing at %d\n", i);
+            return 1;
+        }
+        fill_block(kept[i], 16, (uint8_t)i);
+    }
+    int64_t ms = uptime_ms() - t0;
+    if (ms > 20000) {
+        printf("FAIL: %d blocks kept took %lu ms\n", MANY, (unsigned long)ms);
+        return 1;
+    }
+    for (int i = 0; i < MANY; i++) {
+        if (!whole(kept[i], 16, (uint8_t)i)) {
+            printf("FAIL: a kept block was written over\n");
+            return 1;
+        }
+        free(kept[i]);
+    }
+    puts("[t1test] PASS heap_stress");
     return 0;
 }
 
@@ -154,8 +468,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (test_heap_and_mmap() != 0) return 1;
+    if (test_heap_stress() != 0) return 1;
     if (test_cow_fork() != 0) return 1;
     if (test_signals_and_wnohang() != 0) return 1;
+    if (test_file_modes_and_times() != 0) return 1;
     puts("[t1test] ALL PASS");
     return 0;
 }

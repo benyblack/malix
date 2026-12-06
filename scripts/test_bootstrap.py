@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Self-hosting bootstrap test for Malix.
 
-Boots Malix with everything embedded in the initrd (headers in /include, the
-gcc-built runtime objects in /lib/mcc, all userland sources in /src) and a
-small ext2 disk used to carry artifacts back to the host, then:
+Boots Malix with everything embedded in the initrd (the tree selfhost/Makefile
+builds in /src, the runtime objects in /lib/mcc built by mcc as the image is
+built, the build tools in /bin) and a small ext2 disk used to carry artifacts
+back to the host, then:
 
   1. /bin/mcc compiles a userland program to an object and an executable
-  2. the self-host chain: /bin/mcc compiles /src/mcc.c -> /disk/mcc2,
-     /disk/mcc2 compiles /src/mcc.c -> /disk/mcc3, and mcc2 == mcc3
+  2. the self-host chain: /bin/mcc compiles /src/bin/mcc.c -> /disk/mcc2,
+     /disk/mcc2 compiles /src/bin/mcc.c -> /disk/mcc3, and mcc2 == mcc3
   3. mcc2 is a working compiler: its object and executable for cat.c are
      byte-identical to /bin/mcc's
   4. every userland program is compiled by mcc on Malix.  Those with
@@ -39,12 +40,13 @@ import time
 import tty
 
 BOOT_TIMEOUT = 60
-SELFHOST_TIMEOUT = 3600  # the self-compiles are TCG-slow (~1 and ~4 minutes)
+SELFHOST_TIMEOUT = 3600  # ten seconds each under emulation; the rest is room for a slow host
 CMD_TIMEOUT = 300
 
 # (program, args, comparison, setup, observe): the setup command runs before
 # the program in both variants; the observe command's output is appended to
-# the capture.  "digits" compares with every number blanked.
+# the capture.  "digits" compares with every number blanked; "ps" blanks the
+# process state as well.
 RUNS = [
     ("echo", ["hello", "mcc", "world"], "exact", None, None),
     ("uname", [], "exact", None, None),
@@ -61,7 +63,7 @@ RUNS = [
     ("mkdir", ["/tmp/dir"], "exact", "/bin/rm /tmp/dir", "/bin/ls /tmp/dir"),
     ("rm", ["/tmp/dir"], "exact", "/bin/mkdir /tmp/dir", "/bin/ls /tmp"),
     ("free", [], "digits", None, None),
-    ("ps", [], "digits", None, None),
+    ("ps", [], "ps", None, None),
     ("t1test", [], "exact", None, None),
     # the shell is interactive only: it reads a few commands from a file
     ("sh", ["<", "/tmp/s.txt"], "exact",
@@ -205,9 +207,13 @@ def readelf_check(path, what):
 
 
 def normalize(text, mode):
-    if mode == "digits":
+    if mode == "digits" or mode == "ps":
         text = text.replace(".mcc", "")
-        return re.sub(r"\d+", "#", text)
+        text = re.sub(r"\d+", "#", text)
+    if mode == "ps":
+        # the waiting shell is caught RUNNABLE or SLEEPING depending on when
+        # the scheduler ran it, which is not a property of either ps
+        text = re.sub(r"RUNNABLE|RUNNING|SLEEPING|STOPPED|ZOMBIE", "STATE", text)
     return text
 
 
@@ -237,19 +243,19 @@ def main():
         free_before = sess.run("free")
 
         # --- 1. mcc compiles a program ---
-        sess.run_checked("mcc -c /src/cat.c -o /disk/cat_mcc.o", timeout=600)
-        sess.run_checked("mcc /src/cat.c -o /disk/cat_mcc", timeout=600)
+        sess.run_checked("mcc -c /src/bin/cat.c -o /disk/cat_mcc.o", timeout=600)
+        sess.run_checked("mcc /src/bin/cat.c -o /disk/cat_mcc", timeout=600)
         print("[pass] /bin/mcc compiles cat.c (object + executable)", flush=True)
 
         # --- 2. self-host chain ---
         t0 = time.monotonic()
-        sess.run_checked("mcc /src/mcc.c -o /disk/mcc2", timeout=SELFHOST_TIMEOUT)
+        sess.run_checked("mcc /src/bin/mcc.c -o /disk/mcc2", timeout=SELFHOST_TIMEOUT)
         timings["mcc -> mcc2"] = time.monotonic() - t0
         print("[pass] /bin/mcc compiled /src/mcc.c -> /disk/mcc2 in %.1fs"
               % timings["mcc -> mcc2"], flush=True)
 
         t0 = time.monotonic()
-        sess.run_checked("/disk/mcc2 /src/mcc.c -o /disk/mcc3",
+        sess.run_checked("/disk/mcc2 /src/bin/mcc.c -o /disk/mcc3",
                          timeout=SELFHOST_TIMEOUT)
         timings["mcc2 -> mcc3"] = time.monotonic() - t0
         print("[pass] /disk/mcc2 compiled /src/mcc.c -> /disk/mcc3 in %.1fs"
@@ -259,9 +265,9 @@ def main():
         print("[pass] cmp /disk/mcc2 /disk/mcc3 on Malix: byte-identical", flush=True)
 
         # --- 3. mcc2 is a working compiler ---
-        sess.run_checked("/disk/mcc2 -c /src/cat.c -o /tmp/cat2.o && "
+        sess.run_checked("/disk/mcc2 -c /src/bin/cat.c -o /tmp/cat2.o && "
                          "cmp /tmp/cat2.o /disk/cat_mcc.o", timeout=900)
-        sess.run_checked("/disk/mcc2 /src/cat.c -o /tmp/cat2 && "
+        sess.run_checked("/disk/mcc2 /src/bin/cat.c -o /tmp/cat2 && "
                          "cmp /tmp/cat2 /disk/cat_mcc", timeout=900)
         print("[pass] mcc2's object and executable for cat.c are byte-identical "
               "to /bin/mcc's", flush=True)
@@ -270,7 +276,7 @@ def main():
         progs = sorted(RUN_PROGS)
         t0 = time.monotonic()
         for prog in progs + COMPILE_ONLY:
-            sources = GUI_SOURCES.get(prog, []) + ["/src/%s.c" % prog]
+            sources = GUI_SOURCES.get(prog, []) + ["/src/bin/%s.c" % prog]
             sess.run_checked("mcc %s -o /tmp/%s.mcc" % (" ".join(sources), prog),
                              timeout=900)
         timings["userland (%d programs)" % (len(progs) + len(COMPILE_ONLY))] = \
@@ -367,7 +373,7 @@ def main():
 
     # --- 6. native cross-check: the same compiler algorithm on the host ---
     def host_build(args, out):
-        r = subprocess.run([mcc_host, "-I", "build/rootfs/include", "-I", "user/lib"]
+        r = subprocess.run([mcc_host, "-I", "build/rootfs/src/include"]
                            + args + ["-o", os.path.join(workdir, out)],
                            cwd=os.getcwd(), capture_output=True, text=True, timeout=600)
         assert r.returncode == 0, "mcc-host failed: %s" % (r.stdout + r.stderr)[-600:]

@@ -62,6 +62,10 @@
 /* Descriptor flags */
 #define SYS_FCNTL        60
 
+/* A file's permission bits and its time: what a build tool reads a file by */
+#define SYS_CHMOD        61
+#define SYS_UTIME        62
+
 /* poll(): wait on several file descriptors at once */
 #define POLLIN      0x0001U
 #define POLLPRI     0x0002U
@@ -96,6 +100,8 @@ struct malix_stat {
     uint32_t type;
     uint32_t size;
     uint32_t ino;
+    uint32_t mode;      /* permission bits, 07777: recorded and told, not enforced */
+    uint64_t mtime_ns;  /* last modification, nanoseconds since the epoch */
 };
 
 struct malix_dirent {

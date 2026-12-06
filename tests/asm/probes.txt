@@ -1,0 +1,1253 @@
+/* Small files, each one behaviour of GNU as that Malix's assembler copies.
+ * scripts/test_as.py assembles every record with GNU as and with mcc and
+ * compares the objects byte for byte.  A record starts with a line "=== name"
+ * and goes on until the next one; its name is its own sequence of directives
+ * and instructions.  The lines of "//" describe a group. */
+
+//////////////////////////////////////////////////////////////////////////////
+// Branches, labels and symbols
+// A branch to a global gets a relocation even in the file that defines it; one to a
+// local label is written in; a numeric label is found backwards (1b) and forwards
+// (1f); .equ, .set and "name = value" make constants that an instruction reads.
+
+=== .text; foo:; b bar; nop; bar:; nop
+.text
+foo:
+    b bar
+    nop
+bar:
+    nop
+
+=== .text; b bar; nop; bar:; nop
+.text
+    b bar
+    nop
+bar:
+    nop
+
+=== .text; nop; lbl:; .quad far; far:; nop
+.text
+    nop
+lbl:
+    .quad far
+far:
+    nop
+
+=== .text; nop; adr x0,new1; new1:; nop
+.text
+    nop
+    adr x0, new1
+new1:
+    nop
+
+=== .text; .globl _start; _start:; b _entry; .word 0; _entry:; nop
+.text
+.globl _start
+_start:
+    b _entry
+    .word 0
+_entry:
+    nop
+
+=== .text; nop; cbnz x1,.Lx; b .Ly; .Lx:; .Ly:; nop
+.text
+    nop
+    cbnz x1, .Lx
+    b .Ly
+.Lx:
+.Ly:
+    nop
+
+=== .equ sym,5; .text; mov x0,#sym; b e1; e1:; nop
+.equ sym, 5
+.text
+    mov x0, #sym
+    b e1
+e1:
+    nop
+
+=== .text; .word abc; b q1; abc =7; q1:; nop
+.text
+    .word abc
+    b q1
+abc = 7
+q1:
+    nop
+
+=== .text; b .Lx; nop; .Lx:; b .Lx
+.text
+    b .Lx
+    nop
+.Lx:
+    b .Lx
+
+=== .text; cbz x0,1f; nop; 1:; nop; ldr x0,=undef
+.text
+    cbz x0, 1f
+    nop
+1:
+    nop
+    ldr x0, =undef
+
+=== .text; b 1f; .quad 0; 1:; nop
+.text
+    b 1f
+    .quad 0
+1:
+    nop
+
+=== .text; nop; .word foo; foo:; nop
+.text
+    nop
+    .word foo
+foo:
+    nop
+
+=== .text; b l2; l1:; nop; l2:; nop
+.text
+    b l2
+l1:
+    nop
+l2:
+    nop
+
+=== .text; nop; lbl:; nop; lbl2:; nop
+.text
+    nop
+lbl:
+    nop
+lbl2:
+    nop
+
+=== .text; .quad 0; lbl:; nop
+.text
+    .quad 0
+lbl:
+    nop
+
+=== .text; nop; lbl:; .quad 0; lbl2:; nop
+.text
+    nop
+lbl:
+    .quad 0
+lbl2:
+    nop
+
+=== .text; lbl_a:; b lbl_b; nop; lbl_b:; nop
+.text
+lbl_a:
+    b lbl_b
+    nop
+lbl_b:
+    nop
+
+=== .text; nop; .quad 0; lbl:; nop
+.text
+    nop
+    .quad 0
+lbl:
+    nop
+
+=== .text; nop; b zz; nop; yy:; nop; zz:; nop
+.text
+    nop
+    b zz
+    nop
+yy:
+    nop
+zz:
+    nop
+
+=== .text; nop; adr x0,mm; mm:; nop; .quad mm
+.text
+    nop
+    adr x0, mm
+mm:
+    nop
+    .quad mm
+
+=== .data; .quad aa; .quad bb; aa:; .quad bb; bb:; .quad 1
+.data
+    .quad aa
+    .quad bb
+aa:
+    .quad bb
+bb:
+    .quad 1
+
+=== .text; .globl g1; .global g2; .word abc; b 1f; 1:; abc =7; nop
+.text
+.globl g1
+.global g2
+    .word abc
+    b 1f
+1:
+abc = 7
+    nop
+
+=== .equ sym,5; .set sym,6; .text; mov x0,#sym; b e1; e1:; nop
+.equ sym, 5
+.set sym, 6
+.text
+    mov x0, #sym
+    b e1
+e1:
+    nop
+
+=== .text; abc =7; mov x0,#abc; nop
+.text
+abc = 7
+    mov x0, #abc
+    nop
+
+=== .text; nop; 1:; nop; .quad 1b; .word 1b
+.text
+    nop
+1:
+    nop
+    .quad 1b
+    .word 1b
+
+//////////////////////////////////////////////////////////////////////////////
+// Code and data in one executable section
+// Where $x and $d go and how the gaps are filled depends on what came before:
+// data first gets $d at once; zero bytes before an instruction are data; padding
+// with the default fill puts its symbols after every other (deferred), an explicit
+// fill counts as code; an instruction after an alignment with padding stands where
+// it is; a directive that emits nothing (.space 0, .ascii "") marks nothing.
+
+=== .text; nop; .quad far
+.text
+    nop
+    .quad far
+
+=== .text; first:; .quad 0; second:; nop
+.text
+first:
+    .quad 0
+second:
+    nop
+
+=== .text; .quad 0; .quad 1; lbl:; nop
+.text
+    .quad 0
+    .quad 1
+lbl:
+    nop
+
+=== .text; .quad 0; .align 16; .quad 1; lbl:; nop
+.text
+    .quad 0
+    .align 16
+    .quad 1
+lbl:
+    nop
+
+=== .text; .space 16; lbl:; nop
+.text
+    .space 16
+lbl:
+    nop
+
+=== .text; .ascii "ab"; .balign 4; lbl:; nop
+.text
+    .ascii "ab"
+    .balign 4
+lbl:
+    nop
+
+=== .text; .word 1; .align 8; .word 2; lbl:; nop
+.text
+    .word 1
+    .align 8
+    .word 2
+lbl:
+    nop
+
+=== .text; .quad 0
+.text
+    .quad 0
+
+=== .text; nop; .quad 0; nop
+.text
+    nop
+    .quad 0
+    nop
+
+=== .text; .word 0; nop; .word 0; lbl:; nop
+.text
+    .word 0
+    nop
+    .word 0
+lbl:
+    nop
+
+=== .text; nop; .space 0; nop; .balign 4; nop
+.text
+    nop
+    .space 0
+    nop
+    .balign 4
+    nop
+
+=== .text; .quad 0; .align 4; lbl:; nop
+.text
+    .quad 0
+    .align 4
+lbl:
+    nop
+
+=== .section .text.foo,"ax",@progbits; .quad 0; nop
+.section .text.foo,"ax",@progbits
+    .quad 0
+    nop
+
+=== .text; .ascii "ab"; lbl:; nop
+.text
+    .ascii "ab"
+lbl:
+    nop
+
+=== .text; .ascii "ab"; .balign 16; nop
+.text
+    .ascii "ab"
+    .balign 16
+    nop
+
+=== .text; nop; .byte 0; nop
+.text
+    nop
+    .byte 0
+    nop
+
+=== .text; .quad 0; .space 0; nop
+.text
+    .quad 0
+    .space 0
+    nop
+
+=== .text; nop; .zero 8; lbl:; .balign 4; nop
+.text
+    nop
+    .zero 8
+lbl:
+    .balign 4
+    nop
+
+=== .text; .ascii "abc"; .balign 2; nop
+.text
+    .ascii "abc"
+    .balign 2
+    nop
+
+=== .text; .word 1; .balign 2; nop
+.text
+    .word 1
+    .balign 2
+    nop
+
+=== .text; .byte 1; .balign 8; nop
+.text
+    .byte 1
+    .balign 8
+    nop
+
+=== .text; nop; .ascii "abc"; nop
+.text
+    nop
+    .ascii "abc"
+    nop
+
+=== .text; nop; .balign 8,0; nop
+.text
+    nop
+    .balign 8, 0
+    nop
+
+=== .text; nop; .balign 8,0xff; nop
+.text
+    nop
+    .balign 8, 0xff
+    nop
+
+=== .text; .balign 8; nop
+.text
+    .balign 8
+    nop
+
+=== .text; .p2align 2; nop
+.text
+    .p2align 2
+    nop
+
+=== .text; nop; .ascii ""; nop
+.text
+    nop
+    .ascii ""
+    nop
+
+=== .text; .byte 1; .align 4,3; nop
+.text
+    .byte 1
+    .align 4, 3
+    nop
+
+=== .section .text.foo,"ax",@progbits; nop; .quad 0; nop
+.section .text.foo,"ax",@progbits
+    nop
+    .quad 0
+    nop
+
+=== .text; nop; .p2align 4; nop
+.text
+    nop
+    .p2align 4
+    nop
+
+=== .text; .quad 0; .align 4; lbl:; .quad 0
+.text
+    .quad 0
+    .align 4
+lbl:
+    .quad 0
+
+=== .text; .quad 0; .space 0; .quad 0; lbl:
+.text
+    .quad 0
+    .space 0
+    .quad 0
+lbl:
+
+=== .text; nop; .ascii ""; .quad 0; nop
+.text
+    nop
+    .ascii ""
+    .quad 0
+    nop
+
+=== .text; .byte 1; .ltorg; nop
+.text
+    .byte 1
+    .ltorg
+    nop
+
+=== .text; nop; .byte 1; .ltorg; nop
+.text
+    nop
+    .byte 1
+    .ltorg
+    nop
+
+=== .text; .byte 1; .balign 4,0; nop
+.text
+    .byte 1
+    .balign 4, 0
+    nop
+
+=== .text; .byte 1; .align 4,0; lbl:; nop
+.text
+    .byte 1
+    .align 4, 0
+lbl:
+    nop
+
+=== .text; .ascii "ab"; .balign 4; lbl:; .quad 0
+.text
+    .ascii "ab"
+    .balign 4
+lbl:
+    .quad 0
+
+=== .text; nop; .byte 0; .balign 8; lbl:; nop
+.text
+    nop
+    .byte 0
+    .balign 8
+lbl:
+    nop
+
+=== .text; nop; .byte 0; .balign 8; .quad 0
+.text
+    nop
+    .byte 0
+    .balign 8
+    .quad 0
+
+=== .text; .ascii "ab"; .balign 4
+.text
+    .ascii "ab"
+    .balign 4
+
+=== .text; .ascii "ab"; .balign 4; .section .data; .quad 0; .section .text; lbl:; nop
+.text
+    .ascii "ab"
+    .balign 4
+.section .data
+    .quad 0
+.section .text
+lbl:
+    nop
+
+=== .text; nop; .byte 0; lbl:; nop
+.text
+    nop
+    .byte 0
+lbl:
+    nop
+
+=== .text; nop; .byte 0; lbl:; .quad 0
+.text
+    nop
+    .byte 0
+lbl:
+    .quad 0
+
+=== .text; nop; .byte 0; .byte 0; .byte 0; lbl:; nop
+.text
+    nop
+    .byte 0
+    .byte 0
+    .byte 0
+lbl:
+    nop
+
+=== .text; .ascii "ab"; .balign 2; lbl:; nop
+.text
+    .ascii "ab"
+    .balign 2
+lbl:
+    nop
+
+=== .text; nop; .byte 0; .align 4; lbl:; nop
+.text
+    nop
+    .byte 0
+    .align 4
+lbl:
+    nop
+
+=== .text; nop; .byte 0; .align 4; .quad 0
+.text
+    nop
+    .byte 0
+    .align 4
+    .quad 0
+
+=== .text; .byte 1; .balign 4; .balign 8; lbl:; nop
+.text
+    .byte 1
+    .balign 4
+    .balign 8
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 2; .balign 8; lbl:; nop
+.text
+    .byte 1
+    .balign 2
+    .balign 8
+lbl:
+    nop
+
+=== .text; nop; .byte 1; .balign 8,0xff; lbl:; nop
+.text
+    nop
+    .byte 1
+    .balign 8, 0xff
+lbl:
+    nop
+
+=== .text; nop; .byte 1; .balign 16; lbl:; nop
+.text
+    nop
+    .byte 1
+    .balign 16
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 4; .quad 0; lbl:; nop
+.text
+    .byte 1
+    .balign 4
+    .quad 0
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 8; .quad 0; lbl:; nop
+.text
+    .byte 1
+    .balign 8
+    .quad 0
+lbl:
+    nop
+
+=== .text; nop; .byte 1; .align 8; lbl:; nop
+.text
+    nop
+    .byte 1
+    .align 8
+lbl:
+    nop
+
+=== .text; .quad 0; .align 4; .balign 32; lbl:; nop
+.text
+    .quad 0
+    .align 4
+    .balign 32
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 2; .balign 4; lbl:; nop
+.text
+    .byte 1
+    .balign 2
+    .balign 4
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 2; nop
+.text
+    .byte 1
+    .balign 2
+    nop
+
+=== .text; .byte 1; .balign 8; lbl:; nop; .quad 0; lbl2:; nop
+.text
+    .byte 1
+    .balign 8
+lbl:
+    nop
+    .quad 0
+lbl2:
+    nop
+
+=== .text; .byte 1; .balign 4; .ltorg; lbl:; nop; ldr x0,=1
+.text
+    .byte 1
+    .balign 4
+    .ltorg
+lbl:
+    nop
+    ldr x0, =1
+
+=== .text; nop; ldr x0,=1; .byte 1; .balign 8; lbl:; nop
+.text
+    nop
+    ldr x0, =1
+    .byte 1
+    .balign 8
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 4; lbl:; .byte 1; nop
+.text
+    .byte 1
+    .balign 4
+lbl:
+    .byte 1
+    nop
+
+=== .text; .byte 1; .balign 2; nop; lbl:; nop
+.text
+    .byte 1
+    .balign 2
+    nop
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 2; .byte 1; nop; lbl:; nop
+.text
+    .byte 1
+    .balign 2
+    .byte 1
+    nop
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 1; nop; lbl:; nop
+.text
+    .byte 1
+    .balign 1
+    nop
+lbl:
+    nop
+
+=== .text; .byte 1; .balign 2; lbl:; .quad 0; nop; lbl2:; nop
+.text
+    .byte 1
+    .balign 2
+lbl:
+    .quad 0
+    nop
+lbl2:
+    nop
+
+=== .text; .byte 1; .balign 2; nop; nop; lbl:; nop; .quad 0; lbl2:; nop
+.text
+    .byte 1
+    .balign 2
+    nop
+    nop
+lbl:
+    nop
+    .quad 0
+lbl2:
+    nop
+
+//////////////////////////////////////////////////////////////////////////////
+// Data sections
+// Data at the start of a data section is unmarked until code or an alignment
+// follows; .space marks $d at once; code in a data section is placed without padding;
+// .balign takes bytes and .align a power of two; each directive leaves the
+// section's alignment as GNU as records it.
+
+=== .data; .align 8; .quad far; far:; .quad 1
+.data
+    .align 8
+    .quad far
+far:
+    .quad 1
+
+=== .data; .quad far; .align 8; .quad far
+.data
+    .quad far
+    .align 8
+    .quad far
+
+=== .data; .quad 1; last:; .align 16; .quad 2
+.data
+    .quad 1
+last:
+    .align 16
+    .quad 2
+
+=== .data; .align 8; .quad 0; .align 8; .quad 0; lbl:; .byte 0
+.data
+    .align 8
+    .quad 0
+    .align 8
+    .quad 0
+lbl:
+    .byte 0
+
+=== .data; .byte 1; .align 8; lbl:; .byte 2
+.data
+    .byte 1
+    .align 8
+lbl:
+    .byte 2
+
+=== .bss; .space 16; .align 12; .space 16
+.bss
+    .space 16
+    .align 12
+    .space 16
+
+=== .section .rodata; .quad 0; .align 5; .quad 0
+.section .rodata
+    .quad 0
+    .align 5
+    .quad 0
+
+=== .data; .quad 0; .p2align 3; lbl:; .quad 0
+.data
+    .quad 0
+    .p2align 3
+lbl:
+    .quad 0
+
+=== .data; .space 0; .quad 0; .p2align 3; lbl:; .quad 0
+.data
+    .space 0
+    .quad 0
+    .p2align 3
+lbl:
+    .quad 0
+
+=== .data; .ascii "a"; .align 4; .quad 0
+.data
+    .ascii "a"
+    .align 4
+    .quad 0
+
+=== .data; .quad 0; nop; .quad 0; nop
+.data
+    .quad 0
+    nop
+    .quad 0
+    nop
+
+=== .data; .byte 1; nop
+.data
+    .byte 1
+    nop
+
+=== .data; .align 8; .quad 0; nop
+.data
+    .align 8
+    .quad 0
+    nop
+
+=== .data; nop; .quad 0; nop
+.data
+    nop
+    .quad 0
+    nop
+
+=== .data; .align 8; nop; .quad 0
+.data
+    .align 8
+    nop
+    .quad 0
+
+=== .data; .quad 0; lbl:; nop
+.data
+    .quad 0
+lbl:
+    nop
+
+=== .data; nop; .p2align 3; .quad 0
+.data
+    nop
+    .p2align 3
+    .quad 0
+
+=== .data; .quad 0; .align 8; .quad 0; nop
+.data
+    .quad 0
+    .align 8
+    .quad 0
+    nop
+
+=== .data; .quad 0; .space 0; .quad 0; lbl:
+.data
+    .quad 0
+    .space 0
+    .quad 0
+lbl:
+
+=== .data; .quad 0; .space 0; .p2align 3
+.data
+    .quad 0
+    .space 0
+    .p2align 3
+
+=== .data; .align 8; .align 8; nop
+.data
+    .align 8
+    .align 8
+    nop
+
+=== .data; .quad 0; .ascii ""; .p2align 3; lbl:
+.data
+    .quad 0
+    .ascii ""
+    .p2align 3
+lbl:
+
+=== .data; .space 0; .quad 0; nop
+.data
+    .space 0
+    .quad 0
+    nop
+
+=== .data; .align 2; .quad 0
+.data
+    .align 2
+    .quad 0
+
+=== .data; .space 16; lbl:; .align 12; .space 16
+.data
+    .space 16
+lbl:
+    .align 12
+    .space 16
+
+=== .data; .space 16; .align 12; .space 16
+.data
+    .space 16
+    .align 12
+    .space 16
+
+=== .data; .quad 0; .space 16; .align 12; .quad 0
+.data
+    .quad 0
+    .space 16
+    .align 12
+    .quad 0
+
+=== .bss; .quad 0; .align 12; .quad 0
+.bss
+    .quad 0
+    .align 12
+    .quad 0
+
+=== .data; .space 16; lbl:; nop
+.data
+    .space 16
+lbl:
+    nop
+
+=== .data; .quad 0; .space 16; lbl:; nop
+.data
+    .quad 0
+    .space 16
+lbl:
+    nop
+
+=== .data; nop; .balign 8,0; .quad 0; .balign 16,0xff; .quad 0
+.data
+    nop
+    .balign 8, 0
+    .quad 0
+    .balign 16, 0xff
+    .quad 0
+
+=== .text; .word 1; lbl:; .align 8; .quad 0
+.text
+    .word 1
+lbl:
+    .align 8
+    .quad 0
+
+=== .data; .byte 1; .space 16; .align 12; .quad 0
+.data
+    .byte 1
+    .space 16
+    .align 12
+    .quad 0
+
+=== .data; .byte 1; .align 8; lbl:; .quad 0
+.data
+    .byte 1
+    .align 8
+lbl:
+    .quad 0
+
+=== .data; nop; .align 8; lbl:; .quad 0
+.data
+    nop
+    .align 8
+lbl:
+    .quad 0
+
+//////////////////////////////////////////////////////////////////////////////
+// Literal pools
+// ldr x0, =value loads from a pool the section holds at its end or at .ltorg,
+// 8-byte aligned; two loads of one value share an entry; a constant needs no
+// relocation, a symbol does.  The pools still open at the end of the file
+// are emptied in reverse order of the sections that began them.
+
+=== .text; nop; ldr x0,=5; lbl:; nop; .ltorg; nop
+.text
+    nop
+    ldr x0, =5
+lbl:
+    nop
+    .ltorg
+    nop
+
+=== .text; .ltorg; nop
+.text
+    .ltorg
+    nop
+
+=== .text; nop; ldr x0,=0x1234; nop
+.text
+    nop
+    ldr x0, =0x1234
+    nop
+
+=== .text; ldr x0,=0x1234; nop
+.text
+    ldr x0, =0x1234
+    nop
+
+=== .text; ldr x0,=1; .quad 0; .ltorg; nop
+.text
+    ldr x0, =1
+    .quad 0
+    .ltorg
+    nop
+
+=== .text; nop; .ltorg; lbl:; nop
+.text
+    nop
+    .ltorg
+lbl:
+    nop
+
+=== .text; A:; nop; ldr x0,=0x1000; .section .text.b; nop; ldr x0,=0x2000; .text; nop; ldr x1,=0x3000; .section .text.c; nop; ldr x0,=0x4000; .section .text.b; nop; ldr x1,=0x5000
+.text
+A:
+ nop
+ ldr x0, =0x1000
+.section .text.b
+ nop
+ ldr x0, =0x2000
+.text
+ nop
+ ldr x1, =0x3000
+.section .text.c
+ nop
+ ldr x0, =0x4000
+.section .text.b
+ nop
+ ldr x1, =0x5000
+
+=== .section .text.z; nop; ldr x0,=0x1000; .text; nop; ldr x0,=0x2000; .section .text.a; nop; ldr x0,=0x3000; nop; ldr x1,=0x4000; .ltorg; nop; ldr x2,=0x5000; .section .text.m; nop; ldr x0,=0x6000; .data; nop; ldr x0,=0x7000; .section .text.a; nop; ldr x3,=0x8000
+.section .text.z
+ nop
+ ldr x0, =0x1000
+.text
+ nop
+ ldr x0, =0x2000
+.section .text.a
+ nop
+ ldr x0, =0x3000
+ nop
+ ldr x1, =0x4000
+.ltorg
+ nop
+ ldr x2, =0x5000
+.section .text.m
+ nop
+ ldr x0, =0x6000
+.data
+ nop
+ ldr x0, =0x7000
+.section .text.a
+ nop
+ ldr x3, =0x8000
+
+//////////////////////////////////////////////////////////////////////////////
+// Words that name a symbol
+// .quad, .word and .short of a symbol become ABS64, ABS32 and ABS16 against the
+// section's symbol with the offset as the addend; "a - b" of two symbols is a
+// constant once both are known.
+
+=== .data; .word 1; .short 2; .byte 3
+.data
+    .word 1
+    .short 2
+    .byte 3
+
+=== .text; nop; .word foo; .short foo; foo:; nop
+.text
+    nop
+    .word foo
+    .short foo
+foo:
+    nop
+
+=== .text; .word foo+4; .word foo-bar; .short foo+2; foo:; nop; bar:; nop
+.text
+    .word foo+4
+    .word foo-bar
+    .short foo+2
+foo:
+    nop
+bar:
+    nop
+
+=== .data; .short foo; foo:; .quad 0
+.data
+    .short foo
+foo:
+    .quad 0
+
+=== .data; .quad undef_abs
+.data
+    .quad undef_abs
+
+//////////////////////////////////////////////////////////////////////////////
+// .incbin
+// A file's bytes go in as they are, from the named path or an include directory,
+// with a skip and a count or without; the section gets the alignment 256.  The
+// file is eight.bin, eight bytes the test writes.
+
+=== .data; .incbin "inc/eight.bin"
+.data
+    .incbin "inc/eight.bin"
+
+=== .data; .incbin "inc/eight.bin"; .align 12; .quad 0
+.data
+    .incbin "inc/eight.bin"
+    .align 12
+    .quad 0
+
+=== .data; .incbin "inc/eight.bin"; lbl:; nop
+.data
+    .incbin "inc/eight.bin"
+lbl:
+    nop
+
+//////////////////////////////////////////////////////////////////////////////
+// The current position "." in data
+// "symbol - ." is a PC-relative word: a relocation of the PREL kind, 16, 32 or 64
+// bits, with the constant for its addend.  It names a symbol another file defines; a
+// local one elsewhere in the file by its section; and it is settled in the file itself
+// for a symbol of the same section, global or not, or written against no symbol at all
+// for a constant.  "." with constants is the address in its own section.  Each word
+// reads "." as its own address, and a "." at the end of a line is still the position
+// when a label that starts with a dot opens the next line.
+
+=== .text; .word ext - .; .short ext - . + 4; .quad ext - . - 4
+.text
+    .word ext - .
+    .short ext - . + 4
+    .quad ext - . - 4
+
+=== .text; .word ext + 8 - .; .word ext - 4 - .; .word (ext + 8) - .
+.text
+    .word ext + 8 - .
+    .word ext - 4 - .
+    .word (ext + 8) - .
+
+=== .text; .word ext - . + 4, ext - .; nop
+.text
+    .word ext - . + 4, ext - .
+    nop
+
+=== .text; lbl:; nop; .word lbl - .; .word lbl - . + 4
+.text
+lbl:
+    nop
+    .word lbl - .
+    .word lbl - . + 4
+
+=== .text; .word lbl - .; lbl:; nop
+.text
+    .word lbl - .
+lbl:
+    nop
+
+=== .text; .word lbl - .; .section .rodata; lbl:; .quad 0
+.text
+    .word lbl - .
+    .section .rodata
+lbl:
+    .quad 0
+
+=== .text; .global g; .word g - .; g:; nop
+.text
+    .global g
+    .word g - .
+g:
+    nop
+
+=== .section .rodata; .global g; g:; .quad 0; .section .text; .word g - .
+.section .rodata
+    .global g
+g:
+    .quad 0
+    .section .text
+    .word g - .
+
+=== .text; .word .; .word . + 4; .quad . + 8; .short . + 2
+.text
+    .word .
+    .word . + 4
+    .quad . + 8
+    .short . + 2
+
+=== .text; .equ C, 100; .word C - .; .short 6 - .
+.text
+    .equ C, 100
+    .word C - .
+    .short 6 - .
+
+=== .text; .word (. + 4) - .; nop
+.text
+    .word (. + 4) - .
+    nop
+
+=== .text; .word ext - .; .Lnext:; nop
+.text
+    .word ext - .
+.Lnext:
+    nop
+//////////////////////////////////////////////////////////////////////////////
+// Where a section lies in the file
+// A section's offset in the object is aligned as the section is, up to 8 bytes and no
+// further, GNU as aligns a .data of 4096 to 8; a section with no bytes, empty or NOBITS,
+// gets an offset the same way, and the next section starts after it as if it had bytes.
+
+=== .text; nop; .section .data; .align 12; .quad 0
+.text
+    nop
+    .section .data
+    .align 12
+    .quad 0
+
+=== .text; nop; .byte 1; .section .data; .align 1; .quad 0
+.text
+    nop
+    .byte 1
+    .section .data
+    .align 1
+    .quad 0
+
+=== .text; nop; .byte 1; .section .data; .align 4; .quad 0
+.text
+    nop
+    .byte 1
+    .section .data
+    .align 4
+    .quad 0
+
+=== .text; nop; .section .nb,"aw",@nobits; .align 12; .space 4; .section .data; .align 2; .quad 0
+.text
+    nop
+    .section .nb,"aw",@nobits
+    .align 12
+    .space 4
+    .section .data
+    .align 2
+    .quad 0
+
+=== .text; nop; .section .nb,"aw",@nobits; .align 12; .space 4; .section .rodata; .align 12; .byte 7
+.text
+    nop
+    .section .nb,"aw",@nobits
+    .align 12
+    .space 4
+    .section .rodata
+    .align 12
+    .byte 7
+
+=== .text; nop; .section .bss; .align 12; .space 4
+.text
+    nop
+    .section .bss
+    .align 12
+    .space 4
+
+=== .text; nop; .section .data; .byte 1; .section .bss; .align 3; .space 4
+.text
+    nop
+    .section .data
+    .byte 1
+    .section .bss
+    .align 3
+    .space 4
+
+=== .text; nop; .section .rodata; .align 3; .section .bss; .space 4
+.text
+    nop
+    .section .rodata
+    .align 3
+    .section .bss
+    .space 4
+
+=== .text; nop; .section .nb,"aw",@nobits; .align 3; .space 4; .section .nb2,"aw",@nobits; .align 2; .space 4; .section .data; .byte 1
+.text
+    nop
+    .section .nb,"aw",@nobits
+    .align 3
+    .space 4
+    .section .nb2,"aw",@nobits
+    .align 2
+    .space 4
+    .section .data
+    .byte 1

@@ -11,6 +11,9 @@
 
 static uint64_t tick_interval;
 static volatile uint64_t g_ticks;
+/* the monotonic counter where it stood when the timer started: the wall
+ * clock's zero, see timer_walltime_ns */
+static uint64_t g_mono0;
 
 static inline uint64_t read_cntfrq(void) {
     uint64_t v;
@@ -56,6 +59,7 @@ void timer_init(void) {
     }
     tick_interval = freq / TIMER_HZ;
     g_ticks = 0;
+    g_mono0 = timer_mono_ns();
 
     timer_init_cpu();
 }
@@ -110,8 +114,17 @@ uint64_t timer_mono_ns(void) {
     return (pct / frq) * 1000000000UL + (pct % frq) * 1000000000UL / frq;
 }
 
+/* The wall clock counts the monotonic counter from where it stood when the
+ * timer started (g_mono0, above).  A file's time is taken to the
+ * nanosecond from it: make on Malix tells a source changed from the file
+ * made from it a moment before, where a time to the second could not. */
+uint64_t timer_walltime_ns(void) {
+    uint64_t since = g_mono0 ? timer_mono_ns() - g_mono0 : 0;
+    return BUILD_EPOCH * 1000000000UL + since;
+}
+
 uint64_t timer_walltime_s(void) {
-    return BUILD_EPOCH + timer_uptime_ms() / 1000UL;
+    return timer_walltime_ns() / 1000000000UL;
 }
 
 static struct spinlock rand_lock = SPINLOCK_INIT;

@@ -280,7 +280,8 @@ def main():
         gox, goy = (int(mv.group(1)), int(mv.group(2))) if mv else (192, 290)
         upreg = (gox + 9, goy + 71, gox + 200, goy + 87)  # uptime line, screen
 
-        # focus gfile and navigate by keyboard: 8 root dirs, tmp/ is row 7
+        # focus gfile and navigate by keyboard to tmp/, at the row the root
+        # listing gives it: after the directories the payload keeps in /
         click(25 + 100, 55 + 24 + 9 * 16 + 8)
         drain(0.5)
         pix = dump()
@@ -291,13 +292,18 @@ def main():
         check("Down selects row 0",
               pixel(pix, 25 + 170, 55 + 24 + 8) == SEL,
               pixel(pix, 25 + 170, 55 + 24 + 8))
-        for _ in range(7):
+        mark = len(buf)
+        send("ls /")
+        read_until("malix:/# ", timeout=20.0)
+        root_dirs = re.findall(r"^d\s+\d+\s+(\S+)/", buf[mark:], re.M)
+        tmp_row = root_dirs.index("tmp")
+        for _ in range(tmp_row):
             sendkey("down")
         drain(0.4)
         pix = dump()
-        check("7x Down selects tmp/ (row 7)",
-              pixel(pix, 25 + 170, 55 + 24 + 7 * 16 + 8) == SEL,
-              pixel(pix, 25 + 170, 55 + 24 + 7 * 16 + 8))
+        check("%dx Down selects tmp/ (row %d)" % (tmp_row, tmp_row),
+              pixel(pix, 25 + 170, 55 + 24 + tmp_row * 16 + 8) == SEL,
+              pixel(pix, 25 + 170, 55 + 24 + tmp_row * 16 + 8))
         sendkey("ret"); drain(0.8)             # enter /tmp
         sendkey("down"); drain(0.4)            # select apps/
         pix = dump()
@@ -316,9 +322,10 @@ def main():
         sendkey("backspace"); drain(0.6)       # up to /
         sendkey("end"); drain(0.4)
         pix = dump()
+        last_row = len(root_dirs) - 1
         check("End selects last row",
-              pixel(pix, 25 + 170, 55 + 24 + 7 * 16 + 8) == SEL,
-              pixel(pix, 25 + 170, 55 + 24 + 7 * 16 + 8))
+              pixel(pix, 25 + 170, 55 + 24 + last_row * 16 + 8) == SEL,
+              pixel(pix, 25 + 170, 55 + 24 + last_row * 16 + 8))
         sendkey("home"); drain(0.4)
         pix = dump()
         check("Home selects first row",

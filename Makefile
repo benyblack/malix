@@ -23,6 +23,11 @@ INITRD_TAR   := $(BUILD_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
 MCC_HOST     := $(BUILD_DIR)/mcc-host
 SDCARD_IMG   := build/sdcard.img
+# Malix built by Malix (selfhost/Makefile): the image of the board
+SELFHOST_DIR := $(if $(filter virt,$(BOARD)),build-selfhost,build-selfhost-$(BOARD))
+SELFHOST_SRC := $(SELFHOST_DIR)/src
+SELFHOST_IMG := $(SELFHOST_SRC)/out/malix.img
+SELFHOST_ELF := $(SELFHOST_SRC)/out/malix.elf
 
 QEMU         := qemu-system-aarch64
 QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
@@ -66,10 +71,13 @@ KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUI
 UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
 ASFLAGS := -Iinclude -Ikernel/include -I$(BUILD_DIR)
 
+# The conduits of psci.c are in psci_conduit.S: a .c and a .S of one name
+# would build into one object.
 KERNEL_ASM_SRCS := \
 	kernel/arch/aarch64/boot.S \
 	kernel/arch/aarch64/vectors.S \
-	kernel/arch/aarch64/swtch.S
+	kernel/arch/aarch64/swtch.S \
+	kernel/arch/aarch64/psci_conduit.S
 
 # The BCM2711 SDHCI/SD-card driver only exists on the Raspberry Pi 4B board.
 ifeq ($(BOARD),raspi4b)
@@ -135,16 +143,24 @@ GUI_LIB_OBJS := \
 	$(BUILD_DIR)/obj/user/lib/gui.o \
 	$(BUILD_DIR)/obj/user/lib/font8x16.o
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon gstall
+# The tools Malix builds itself with: its make, its tar, and cp and sha256sum
+# to move what is built and to tell whether two builds are the same
+BUILD_TOOLS := make tar cp sha256sum
+
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon gstall \
+             $(BUILD_TOOLS)
 GUI_PROGS  := desktop gterm gfile gmon gstall
 USER_BINS  := $(addprefix $(BUILD_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
               $(patsubst %,$(BUILD_DIR)/obj/user/bin/%.d,$(USER_PROGS))
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
+        selfhost selfhost-stage test-selfhost-kernel test-selfhost-vm vm-gui-selfhost \
+        test-selfhost test-vm-selfhost \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
-        mcc-host test-mcc-native test-all \
+        mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
+        test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
 .SECONDARY:
 
@@ -170,6 +186,10 @@ image: docker-ensure
 raspi4b: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=raspi4b build
 
+# Malix built by Malix: the self-hosted image of the board, from selfhost/Makefile
+selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) selfhost
+
 sdcard: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make sdcard
 
@@ -185,8 +205,32 @@ vm-run: vm-build
 vm-gui: vm-build
 	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
 
+# The same, with the kernel and the userland Malix built itself
+vm-gui-selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	./build/malix-vm --kernel build-selfhost-applevz/src/out/malix.img --cpus 2 --mem 128 --net --gui
+
 test-vm: vm-build
 	python3 scripts/test_vm.py
+
+test-selfhost-vm: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm.py build/malix-vm build-selfhost-applevz/src/out/malix.img
+
+# Malix builds all of Malix on Malix, under QEMU: booted from the default
+# image, make -C /src builds the kernel, the library and every program, to
+# the bytes the host builds from the same tree
+test-selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=virt test-selfhost
+
+# The same natively on Apple Silicon, where it is quick, and the fixed
+# point: the image Malix built boots and builds the same bytes again
+test-vm-selfhost: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_selfhost.py
 
 test-vm-full: vm-build
 	python3 scripts/test_vm_full.py
@@ -245,6 +289,19 @@ mcc-host: build
 test-mcc-native: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc-native
 
+test-as: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-as
+
+test-mcc-kernel: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc-kernel
+
+test-ld: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-ld
+
+# The suites against the self-hosted image, in place of the gcc-built one
+test-selfhost-kernel: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=virt test-selfhost-kernel
+
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
 
@@ -263,14 +320,14 @@ test-sdcard: docker-ensure
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
-		$(MAKE) test-vm test-vm-full; \
+		$(MAKE) test-vm test-vm-full test-vm-selfhost; \
 	fi
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(SELFHOST_DIR)
 
 clean-all:
-	rm -rf build build-raspi4b build-applevz
+	rm -rf build build-raspi4b build-applevz build-selfhost build-selfhost-raspi4b build-selfhost-applevz
 
 else
 
@@ -298,8 +355,23 @@ vm-run:
 vm-gui:
 	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
 
+vm-gui-selfhost:
+	$(MAKE) BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	./build/malix-vm --kernel build-selfhost-applevz/src/out/malix.img --cpus 2 --mem 128 --net --gui
+
 test-vm:
 	python3 scripts/test_vm.py
+
+test-selfhost-vm:
+	$(MAKE) BOARD=applevz selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm.py build/malix-vm build-selfhost-applevz/src/out/malix.img
+
+test-vm-selfhost:
+	$(MAKE) BOARD=applevz build selfhost
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_selfhost.py
 
 test-vm-full:
 	python3 scripts/test_vm_full.py
@@ -367,10 +439,11 @@ test-bootstrap: $(KERNEL_ELF) $(MCC_HOST)
 # the Malix target (tools/mcc-host is the freestanding runtime it runs on)
 mcc-host: $(MCC_HOST)
 
-$(BUILD_DIR)/obj/host/rt_linux.o: tools/mcc-host/rt_linux.c
+$(BUILD_DIR)/obj/host/rt_linux.o: tools/mcc-host/rt_linux.c user/lib/ulibc.h sysroot/include/*.h \
+                                     include/malix/*.h
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -mgeneral-regs-only \
-		-fno-stack-protector -c $< -o $@
+		-fno-stack-protector -Iuser/lib -Isysroot/include -Iinclude -c $< -o $@
 
 $(BUILD_DIR)/obj/host/crt0_linux.o: tools/mcc-host/crt0_linux.S
 	@mkdir -p $(dir $@)
@@ -384,6 +457,41 @@ $(MCC_HOST): $(BUILD_DIR)/obj/user/bin/mcc.o $(BUILD_DIR)/obj/host/rt_linux.o $(
 # Every tests/mcc/*.c built by mcc-host and by gcc, run natively: same output
 test-mcc-native: $(MCC_HOST)
 	python3 scripts/test_mcc_native.py --mcc $(MCC_HOST)
+
+# The assembler against GNU as: the same files both ways, the same bytes
+test-as: $(MCC_HOST)
+	python3 scripts/test_as.py --mcc $(MCC_HOST)
+
+# Every C source of the kernel reads with mcc, for every board
+test-mcc-kernel: $(MCC_HOST)
+	python3 scripts/test_mcc_kernel.py --mcc $(MCC_HOST)
+
+# The kernel's link against GNU ld: the kernel compiled by mcc and linked by
+# both, the same image, sections, segments and symbols
+# A program is linked with the runtime objects of the image, built by mcc-host
+test-ld: $(MCC_HOST) $(MCC_RUNTIME)
+	python3 scripts/test_ld.py --mcc $(MCC_HOST)
+
+# The tools Malix builds itself with, against the GNU tools of their names,
+# natively: each built by gcc and by mcc on the host runtime
+test-make: $(MCC_HOST)
+	python3 scripts/test_make.py --mcc $(MCC_HOST)
+
+test-tools: $(MCC_HOST)
+	python3 scripts/test_tools.py --mcc $(MCC_HOST)
+
+# Malix's make builds the tree an image carries as GNU make builds it: the
+# same words, and out/ the same bytes, after every kind of step.  The tree
+# the default image carries, and the runtime objects it links, are the
+# build's own
+test-selfhost-build: selfhost-stage $(BUILD_DIR)/payload.staged $(MCC_HOST) $(MCC_RUNTIME)
+	python3 scripts/test_selfhost_build.py --mcc $(MCC_HOST)
+
+# The tools on Malix: a project on a disk is built there by make and
+# /bin/mcc, copied by cp, packed by tar and hashed by sha256sum, and comes
+# to what the host's tools come to
+test-selfhost-tools: $(KERNEL_ELF) $(MCC_HOST) $(MCC_RUNTIME)
+	python3 scripts/test_selfhost_tools.py $(KERNEL_ELF) $(BUILD_DIR)/rootfs/lib/mcc $(MCC_HOST)
 
 test-mcc: $(KERNEL_ELF)
 	python3 scripts/test_mcc.py $(KERNEL_ELF)
@@ -401,7 +509,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -453,56 +561,47 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 # libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
 LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
-# --- Self-hosting payload: headers (sysroot), mcc runtime objects, sources ---
-# Guest layout:  /include/*.h  /include/malix/*.h  /lib/mcc/*.o  /src/*.c  /src/lib/*.c
-MCC_SYSROOT := $(BUILD_DIR)/rootfs/include/stdint.h \
-               $(BUILD_DIR)/rootfs/include/stddef.h \
-               $(BUILD_DIR)/rootfs/include/stdbool.h \
-               $(BUILD_DIR)/rootfs/include/ulibc.h \
-               $(BUILD_DIR)/rootfs/include/gui.h \
-               $(BUILD_DIR)/rootfs/include/malix/types.h \
-               $(BUILD_DIR)/rootfs/include/malix/syscall.h \
-               $(BUILD_DIR)/rootfs/include/malix/fb.h \
-               $(BUILD_DIR)/rootfs/include/malix/input.h \
-               $(BUILD_DIR)/rootfs/include/malix/termios.h
+# --- What an image carries for a build on Malix: the tree in /src, and the runtime objects ---
+# Guest layout:  /src/Makefile  /src/bin/*.c  /src/lib/*  /src/include/*.h
+#                /src/include/malix/*.h  /src/kernel/**  /src/etc/*  /lib/mcc/*.o
+# The tree is the one selfhost/Makefile builds, staged by the script that
+# stages it for the host's build of it: an image holds what a build on
+# Malix starts from.  It is staged again, into an empty directory, when
+# any of the sources changes.
+PAYLOAD := $(BUILD_DIR)/rootfs/src
+PAYLOAD_SRCS := $(shell find kernel -type f) $(wildcard user/bin/*.c user/lib/*.c user/lib/*.S \
+                sysroot/include/*.h include/malix/*.h) \
+                user/lib/ulibc.h user/lib/gui.h rootfs/etc/motd rootfs/etc/hostname \
+                selfhost/Makefile scripts/stage-src.sh scripts/stage-tree.sh
+
+$(BUILD_DIR)/payload.staged: $(PAYLOAD_SRCS)
+	rm -rf $(PAYLOAD)
+	sh scripts/stage-src.sh $(PAYLOAD)
+	@touch $@
+
+# The runtime objects a program compiled on Malix is linked with, built by
+# mcc-host: the objects the self-hosted build links, to the byte, so that a
+# program compiled on Malix is the program a build of Malix makes.  mcc-host
+# links with them on the host too.
 MCC_RUNTIME := $(BUILD_DIR)/rootfs/lib/mcc/crt0.o \
                $(BUILD_DIR)/rootfs/lib/mcc/syscall.o \
                $(BUILD_DIR)/rootfs/lib/mcc/ulibc.o
-MCC_SOURCES := $(patsubst user/bin/%.c,$(BUILD_DIR)/rootfs/src/%.c,$(wildcard user/bin/*.c)) \
-               $(BUILD_DIR)/rootfs/src/ulibc.c \
-               $(BUILD_DIR)/rootfs/src/lib/gui.c \
-               $(BUILD_DIR)/rootfs/src/lib/font8x16.c
+MCC_HEADERS := user/lib/ulibc.h $(wildcard sysroot/include/*.h include/malix/*.h)
 
-$(BUILD_DIR)/rootfs/include/%.h: sysroot/include/%.h
+$(BUILD_DIR)/rootfs/lib/mcc/%.o: user/lib/%.c $(MCC_HOST) $(MCC_HEADERS)
 	@mkdir -p $(dir $@)
-	cp $< $@
+	$(MCC_HOST) -c -Iuser/lib -Isysroot/include -Iinclude $< -o $@
 
-$(BUILD_DIR)/rootfs/include/ulibc.h $(BUILD_DIR)/rootfs/include/gui.h: \
-    $(BUILD_DIR)/rootfs/include/%.h: user/lib/%.h
+$(BUILD_DIR)/rootfs/lib/mcc/%.o: user/lib/%.S $(MCC_HOST)
 	@mkdir -p $(dir $@)
-	cp $< $@
+	$(MCC_HOST) -c -Iuser/lib -Isysroot/include -Iinclude $< -o $@
 
-$(BUILD_DIR)/rootfs/include/malix/%.h: include/malix/%.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/lib/mcc/%.o: $(BUILD_DIR)/obj/user/lib/%.o
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/src/%.c: user/bin/%.c
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/src/ulibc.c: user/lib/ulibc.c
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(BUILD_DIR)/rootfs/src/lib/%.c: user/lib/%.c
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $(MCC_RUNTIME) $(MCC_SOURCES)
+# The archive is the same for the same files: the names in their order, and
+# every file at the epoch.  Malix's clock is the epoch the kernel was built
+# in plus its uptime, so a file of the initrd that kept the time the host
+# built it would be from after a program linked against it the moment it
+# was linked, and make would link it again.
+$(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(BUILD_DIR)/payload.staged $(MCC_RUNTIME)
 	@mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/tmp $(BUILD_DIR)/rootfs/dev
 	cp rootfs/etc/motd $(BUILD_DIR)/rootfs/etc/motd
 	cp rootfs/etc/hostname $(BUILD_DIR)/rootfs/etc/hostname
@@ -513,7 +612,54 @@ $(INITRD_TAR): $(USER_BINS) rootfs/etc/motd rootfs/etc/hostname $(MCC_SYSROOT) $
 	else \
 		echo "initrd: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
 	fi
-	tar --format=ustar --owner=0 --group=0 -C $(BUILD_DIR)/rootfs -cf $@ .
+	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar \
+		-C $(BUILD_DIR)/rootfs bin dev etc lib src tmp -cf $@
+
+# --- Malix built by Malix ---
+
+# selfhost/Makefile builds the system out of the tree an image carries in
+# /src, so that the build on Malix runs from the same file.  On the host
+# the tree is staged under build-selfhost/src by scripts/stage-src.sh, as
+# the image's is, with Debian's loader beside it where /lib has it, and
+# built there by GNU make with mcc-host: nothing of the system is compiled
+# by gcc.
+# A tar that writes the same archive from the same files every time, as
+# Malix's own tar does.  A file the archive holds twice, as the payload's
+# etc and /etc are one file, is written out twice and not linked to itself.
+SELFHOST_TAR := tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar \
+                --hard-dereference
+
+selfhost-stage:
+	sh scripts/stage-src.sh $(SELFHOST_SRC)
+	@if [ -f "$(LD_LINUX_SRC)" ]; then \
+		mkdir -p $(SELFHOST_DIR)/lib && \
+		cp $(LD_LINUX_SRC) $(SELFHOST_DIR)/lib/ld-linux-aarch64.so.1; \
+	else \
+		echo "selfhost: NOTE $(LD_LINUX_SRC) not present; dynamic ELF exec disabled (static binaries only)"; \
+	fi
+
+selfhost: selfhost-stage $(MCC_HOST)
+	$(MAKE) -C $(SELFHOST_SRC) CC=$(abspath $(MCC_HOST)) TAR='$(SELFHOST_TAR)' \
+		BOARD_FLAGS='$(BOARD_CFLAGS)' KERNEL_BASE=$(KERNEL_PHYS_BASE) BOARD_SRCS='$(KERNEL_SD_SRCS)'
+	@ls -lh $(SELFHOST_IMG)
+
+# Every suite that takes a kernel, against the kernel and the userland Malix
+# built itself instead of the ones gcc did.  test-mcc and test-bootstrap
+# read the payload of the default image and are not among them.
+SELFHOST_TESTS := test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp \
+                  test-apps test-usb test-poll-sock test-busybox test-dyn test-python test-image
+
+test-selfhost-kernel: selfhost
+	$(MAKE) KERNEL_ELF=$(SELFHOST_ELF) KERNEL_IMG=$(SELFHOST_IMG) $(SELFHOST_TESTS)
+
+# The claim itself.  The default image carries the tree in /src, the tools
+# in /bin and the runtime objects in /lib/mcc.  Booted with a disk, it runs
+# make -C /src, and builds the kernel, the library and every program with
+# /bin/mcc, to the bytes the host builds from the tree (selfhost, above).
+# The image it built is read back from the disk and booted through the
+# smoke suite.  Under emulation the build takes a quarter of a minute
+test-selfhost: build selfhost
+	python3 scripts/test_selfhost.py $(KERNEL_ELF) $(SELFHOST_SRC)/out
 
 # --- Kernel ---
 

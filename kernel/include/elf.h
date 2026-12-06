@@ -3,8 +3,10 @@
 
 #include "proc.h"
 
-/* Initial-stack argv pointer cap (auxv/argv/envp vectors must stay bounded) */
-#define EXEC_MAX_ARGC 63
+/* The arguments one exec takes: a link of the kernel names its fifty files,
+ * and more are -E2BIG where they used to be dropped in silence.  The array
+ * of them is on the heap, so the cap costs no kernel stack */
+#define EXEC_MAX_ARGC 256
 
 /* Load `path` into p's address space.  argv/envp are kernel-space NUL-
  * terminated string arrays; envp == NULL selects the kernel default
