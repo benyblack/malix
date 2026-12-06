@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Debian's build toolchain, put on a disk for Malix.
+
+Shared by test_toolchain.py and test_gcc_build.py, which run in the build
+container, where the toolchain is Debian's own.  On the disk the files keep
+the paths Debian gives them, under /disk: gcc finds its parts through -B,
+and the C library's headers and start files through --sysroot.  A symlink is
+copied as the file it points to, Malix's ext2 having none.  Nothing of
+Malix's is changed for any of it: the kernel's Linux ABI runs the lot.
+"""
+
+import os
+import pty
+import re
+import select
+import shutil
+import subprocess
+import tempfile
+import time
+import tty
+
+DISK = "/disk"
+BINUTILS = ["as", "ld", "objcopy", "readelf", "strip", "nm", "ar", "ranlib"]
+GCC_LIBS = ["crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o", "crtfastmath.o", "libgcc.a",
+            "libgcc_s.so", "libssp_nonshared.a", "liblto_plugin.so", "include"]
+LIBC_DEV = ["crt1.o", "crti.o", "crtn.o", "Scrt1.o", "gcrt1.o", "libc.so", "libm.so",
+            "libc_nonshared.a", "libgcc_s.so.1"]
+HASH_LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
+
+
+def compiler():
+    """where the compiler keeps its parts, as it says itself.  None where the
+    build container has no toolchain of this machine's own, which is a cross
+    one on a machine of another kind; and an image that has gcc without the
+    C library's development files is older than these tests and is told so"""
+    if shutil.which("gcc") is None:
+        return None
+
+    def ask(*args):
+        return subprocess.run(["gcc", *args], capture_output=True, text=True).stdout.strip()
+
+    gcc_dir = os.path.dirname(ask("-print-libgcc-file-name"))
+    libexec = os.path.dirname(ask("-print-prog-name=cc1"))
+    libdir = os.path.dirname(os.path.realpath(ask("-print-file-name=crt1.o")))
+    if not (os.path.isdir(libexec) and os.path.exists(os.path.join(libdir, "libc.so"))
+            and os.path.exists(os.path.join(gcc_dir, "include"))):
+        raise AssertionError(
+            "the build image has gcc but not what it needs for a program of the C library "
+            "(libc6-dev): it is older than this test.  make docker-image builds it again")
+    return gcc_dir, libexec, libdir
+
+
+def cc_sysroot(parts) -> str:
+    """gcc as compiles a program of the C library on Malix"""
+    gcc_dir, libexec, _ = parts
+    return "gcc --sysroot=%s -B%s%s -B%s%s -B%s/usr/bin/" % (
+        DISK, DISK, gcc_dir, DISK, libexec, DISK)
+
+
+def cc_freestanding(parts) -> str:
+    """gcc as builds what needs nothing of the C library, as Malix's own
+    build does: its headers are its own, and the compiler's are found by -B"""
+    gcc_dir, libexec, _ = parts
+    return "gcc -B%s%s -B%s%s -B%s/usr/bin/" % (DISK, gcc_dir, DISK, libexec, DISK)
+
+
+def toolchain_files(parts):
+    """(path here, path on the disk) for the toolchain and every shared
+    library any of it needs"""
+    gcc_dir, libexec, libdir = parts
+    files = []
+    for tool in BINUTILS + ["make", "gcc", "tar"]:
+        files.append(("/usr/bin/" + tool, "usr/bin/" + tool))
+    for package in ("coreutils", "findutils", "grep"):
+        listing = subprocess.run(["dpkg", "-L", package], capture_output=True, text=True,
+                                 check=True).stdout
+        files += [(path, path.lstrip("/")) for path in listing.splitlines()
+                  if path.startswith("/usr/bin/")]
+    for shell in ("bash", "dash", "busybox"):
+        files.append(("/bin/" + shell, "bin/" + shell))
+    files.append(("/bin/dash", "bin/sh"))
+    for path in [gcc_dir + "/" + n for n in GCC_LIBS] + ["/usr/include"]:
+        files.append((path, path.lstrip("/")))
+    for name in ("cc1", "collect2", "liblto_plugin.so"):
+        files.append((libexec + "/" + name, (libexec + "/" + name).lstrip("/")))
+    for name in LIBC_DEV:
+        files.append((libdir + "/" + name, (libdir + "/" + name).lstrip("/")))
+    # the link script of the C library names the loader by its path, and ld
+    # looks for it inside the sysroot; at run time it is the initrd's
+    files.append(("/lib/ld-linux-aarch64.so.1", "lib/ld-linux-aarch64.so.1"))
+
+    # what the programs need, and what that needs
+    seen, queue = set(), []
+    for src, _ in files:
+        real = os.path.realpath(src)
+        if os.path.isfile(real):
+            with open(real, "rb") as f:
+                if f.read(4) == b"\x7fELF":
+                    queue.append(real)
+    while queue:
+        out = subprocess.run(["ldd", queue.pop()], capture_output=True, text=True).stdout
+        for lib in re.findall(r"=>\s+(/\S+)", out):
+            if lib not in seen:
+                seen.add(lib)
+                files.append((lib, lib.lstrip("/")))
+                queue.append(lib)
+    return files
+
+
+def make_disk(disk_img: str, parts, tree=None, texts=None, size_mib: int = 512):
+    """an ext2 image with the toolchain on it.  TREE is a directory of the
+    repository whose files test_gcc_build.py lists, copied beside the
+    toolchain under malix/, every file dated at the epoch: Malix's clock is
+    its kernel's build time, and a file of the host's is from after it.
+    TEXTS maps a path on the disk to what it holds"""
+    with tempfile.TemporaryDirectory() as stage:
+        for src, rel in toolchain_files(parts):
+            real = os.path.realpath(src)
+            dst = os.path.join(stage, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.isdir(real):
+                shutil.copytree(real, dst)
+            else:
+                shutil.copyfile(real, dst)
+                shutil.copymode(real, dst)
+        if tree:
+            for src, rel in tree:
+                dst = os.path.join(stage, "malix", rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(src, dst)
+                os.utime(dst, (0, 0))
+        for rel, text in (texts or {}).items():
+            dst = os.path.join(stage, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "w") as f:
+                f.write(text)
+            os.utime(dst, (0, 0))
+        subprocess.run(["dd", "if=/dev/zero", "of=" + disk_img, "bs=1M", "count=%d" % size_mib,
+                        "status=none"], check=True)
+        subprocess.run(["mke2fs", "-t", "ext2", "-b", "4096", "-d", stage, "-O", "^dir_index",
+                        "-F", "-q", disk_img], check=True)
+
+
+def hash_lines(text: str, strip: str = "") -> list:
+    """the lines of sha256sum in what the shell said, the echo of the command
+    and the prompt left out, and STRIP taken off the front of each name"""
+    lines = []
+    for line in text.splitlines():
+        m = HASH_LINE.match(line.strip())
+        if m:
+            name = m.group(2)
+            lines.append("%s  %s" % (m.group(1), name[len(strip):] if name.startswith(strip) else name))
+    return lines
+
+
+def run(cmd, cwd=None):
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class QemuDiskSession:
+    def __init__(self, kernel_elf: str, disk_img: str, mem_mb: int = 512) -> None:
+        self.master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        cmd = [
+            "qemu-system-aarch64",
+            "-M", "virt,gic-version=2",
+            "-cpu", "cortex-a53",
+            "-m", "%dM" % mem_mb,
+            "-smp", "1",
+            "-nic", "none",
+            "-nographic",
+            "-monitor", "none",
+            "-kernel", kernel_elf,
+            "-drive", f"file={disk_img},if=none,format=raw,id=hd0",
+            "-device", "virtio-blk-device,drive=hd0",
+        ]
+        self.proc = subprocess.Popen(
+            cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True
+        )
+        os.close(slave_fd)
+        self.transcript: list[str] = []
+
+    def read_until(self, marker: str, timeout: float = 15.0) -> str:
+        buf = ""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            rlist, _, _ = select.select([self.master_fd], [], [], min(remaining, 0.2))
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                buf += text
+                self.transcript.append(text)
+                if marker in buf:
+                    return buf
+            elif self.proc.poll() is not None:
+                break
+        raise RuntimeError(
+            f"Timed out or died waiting for {marker!r}.\n--- Last of what came ---\n{buf[-3000:]}\n"
+        )
+
+    def send(self, line: str) -> None:
+        for ch in (line + "\n").encode("utf-8"):
+            os.write(self.master_fd, bytes([ch]))
+            time.sleep(0.001)
+
+    def run(self, cmd: str, timeout: float = 30.0) -> str:
+        """what the shell said of a command, up to the prompt after it"""
+        self.send(cmd)
+        return self.read_until("malix:/# ", timeout=timeout)
+
+    def poweroff(self) -> None:
+        self.send("poweroff")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            rc = self.proc.poll()
+            if rc is not None:
+                assert rc == 0, f"Expected QEMU exit code 0, got {rc}"
+                return
+            rlist, _, _ = select.select([self.master_fd], [], [], 0.1)
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 65536)
+                    if chunk:
+                        self.transcript.append(chunk.decode("utf-8", errors="replace"))
+                except OSError:
+                    pass
+        raise RuntimeError("QEMU did not exit after poweroff")
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        os.close(self.master_fd)
+
+    def said(self) -> str:
+        return "".join(self.transcript)
+
+    def check_kernel_log(self, step: str) -> None:
+        full = self.said()
+        assert "[KERNEL PANIC]" not in full, f"Kernel panic by {step}:\n{full[-3000:]}"
+        assert "unhandled syscall" not in full, (
+            "the kernel was asked for a syscall it does not answer, by %s:\n%s" % (
+                step, "\n".join(l for l in full.splitlines() if "unhandled syscall" in l)[-2000:]))

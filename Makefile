@@ -156,7 +156,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
 
 .PHONY: all build image raspi4b applevz vm-build vm-run vm-gui run sdcard \
         selfhost selfhost-stage test-selfhost-kernel test-selfhost-vm vm-gui-selfhost \
-        test-selfhost test-vm-selfhost \
+        test-selfhost test-vm-selfhost test-toolchain test-gcc-build \
         test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
@@ -231,6 +231,16 @@ test-vm-selfhost: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build selfhost
 	$(MAKE) -C tools/malix-vm
 	python3 scripts/test_vm_selfhost.py
+
+# Debian's toolchain on Malix: gcc, binutils, GNU make and coreutils, from
+# the build container onto a disk, build a program there to the host's bytes
+test-toolchain: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-toolchain
+
+# Malix's own build on Malix, with Debian's gcc: to the host's bytes, and
+# the image boots.  The build takes eleven minutes under emulation
+test-gcc-build: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-gcc-build
 
 test-vm-full: vm-build
 	python3 scripts/test_vm_full.py
@@ -509,7 +519,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -544,6 +554,11 @@ PROGRAM_LIBS = $(if $(filter $(notdir $@),$(GUI_PROGS)),$(BUILD_DIR)/obj/user/li
 $(addprefix $(BUILD_DIR)/rootfs/bin/,$(GUI_PROGS)): $(BUILD_DIR)/obj/user/lib/gui.o
 $(BUILD_DIR)/rootfs/bin/desktop: $(BUILD_DIR)/obj/user/lib/font8x16.o
 
+# An executable of Malix's says so in its ELF header, in the byte for the
+# OS's ABI (ELFOSABI, at offset 7): the kernel takes a file without it for a
+# Linux program's.  The compiler writes the byte itself (user/bin/mcc.c); ld
+# has no word for it, so it is written over the header ld wrote.  255 is
+# \377, which is ELFOSABI_STANDALONE
 $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/user.ld
 	@mkdir -p $(dir $@)
 	$(CC) -nostdlib -static -no-pie -T user/user.ld -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments \
@@ -553,13 +568,17 @@ $(BUILD_DIR)/rootfs/bin/%: $(BUILD_DIR)/obj/user/bin/%.o $(USER_LIB_OBJS) user/u
 		$(BUILD_DIR)/obj/user/lib/ulibc.o \
 		$(PROGRAM_LIBS) \
 		-o $@
+	printf '\377' | dd of=$@ bs=1 seek=7 count=1 conv=notrunc status=none
 
 # --- Initrd ---
 
 # Debian's dynamic loader (PT_INTERP target of every Debian binary) ships in
 # the initrd at the exact interp path when the build environment provides it;
 # libraries themselves stay on the ext2 disk (found via LD_LIBRARY_PATH).
-LD_LINUX_SRC ?= /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+# It is where Debian has it, or where an image of Malix's has it, so that a
+# build on Malix carries it on from the image it runs
+LD_LINUX_SRC ?= $(firstword $(wildcard /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 \
+                              /lib/ld-linux-aarch64.so.1))
 
 # --- What an image carries for a build on Malix: the tree in /src, and the runtime objects ---
 # Guest layout:  /src/Makefile  /src/bin/*.c  /src/lib/*  /src/include/*.h
@@ -660,6 +679,19 @@ test-selfhost-kernel: selfhost
 # smoke suite.  Under emulation the build takes a quarter of a minute
 test-selfhost: build selfhost
 	python3 scripts/test_selfhost.py $(KERNEL_ELF) $(SELFHOST_SRC)/out
+
+# Debian's toolchain on Malix.  The compiler, binutils, GNU make and
+# coreutils of the build container go onto a disk with a small project, and
+# build it there: every file the bytes the host's tools make, and no
+# syscall of theirs left unanswered
+test-toolchain: $(KERNEL_ELF)
+	python3 scripts/test_toolchain.py $(KERNEL_ELF)
+
+# The toolchain's claim on Malix itself: the Makefile runs on Malix, with
+# Debian's gcc and GNU make, and builds the kernel and every program to the
+# bytes the host builds with the same compiler; the image boots
+test-gcc-build: $(KERNEL_ELF)
+	python3 scripts/test_gcc_build.py $(KERNEL_ELF)
 
 # --- Kernel ---
 

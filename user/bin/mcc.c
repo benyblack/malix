@@ -28,6 +28,9 @@
 #define ELFCLASS64      2
 #define ELFDATA2LSB     1
 #define EV_CURRENT      1
+/* What an executable of Malix's has in the byte of its header for the OS's
+ * ABI: by it the kernel knows a program speaks Malix and not Linux */
+#define ELFOSABI_MALIX  255
 #define ET_REL          1
 #define ET_EXEC         2
 #define EM_AARCH64      183
@@ -8873,7 +8876,7 @@ static void ld_write_exec(char *path) {
     ehdr[4] = ELFCLASS64;
     ehdr[5] = ELFDATA2LSB;
     ehdr[6] = EV_CURRENT;
-    ehdr[7] = 0;
+    ehdr[7] = ELFOSABI_MALIX;
     bb_write_le(ehdr + 16, 2, ET_EXEC);
     bb_write_le(ehdr + 18, 2, EM_AARCH64);
     bb_write_le(ehdr + 20, 4, EV_CURRENT);

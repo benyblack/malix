@@ -22,6 +22,18 @@
 #include "vm.h"
 
 /* Linux AArch64 (asm-generic/unistd.h) syscall numbers */
+#define LNR_SETXATTR        5
+#define LNR_LSETXATTR       6
+#define LNR_FSETXATTR       7
+#define LNR_GETXATTR        8
+#define LNR_LGETXATTR       9
+#define LNR_FGETXATTR       10
+#define LNR_LISTXATTR       11
+#define LNR_LLISTXATTR      12
+#define LNR_FLISTXATTR      13
+#define LNR_REMOVEXATTR     14
+#define LNR_LREMOVEXATTR    15
+#define LNR_FREMOVEXATTR    16
 #define LNR_GETCWD          17
 #define LNR_EVENTFD2        19
 #define LNR_DUP             23
@@ -150,6 +162,8 @@
 #define LNR_RENAMEAT        38   /* aarch64: legacy renameat */
 #define LNR_RENAMEAT2       276
 #define LNR_MEMBARRIER      283
+#define LNR_FADVISE64       223
+#define LNR_COPY_FILE_RANGE 285
 #define LNR_SIGNALFD4       74
 #define LNR_PIDFD_OPEN      434
 #define LNR_IO_URING_SETUP  425
@@ -1915,7 +1929,13 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
          * the descriptor's own file, which is futimens */
         int dirfd = (int)a0;
         char path[PATH_MAX];
-        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
+        path[0] = '\0';
+        /* glibc's futimens passes no path at all, where an empty one says
+         * the same */
+        if (a1 != 0 && copy_str_from_user(p, path, a1, sizeof(path)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
         uint64_t when = timer_walltime_ns();
         if (a2 != 0) {
             struct linux_timespec times[2];
@@ -1943,12 +1963,40 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
+    case LNR_SETXATTR:
+    case LNR_LSETXATTR:
+    case LNR_FSETXATTR:
+    case LNR_GETXATTR:
+    case LNR_LGETXATTR:
+    case LNR_FGETXATTR:
+    case LNR_LISTXATTR:
+    case LNR_LLISTXATTR:
+    case LNR_FLISTXATTR:
+    case LNR_REMOVEXATTR:
+    case LNR_LREMOVEXATTR:
+    case LNR_FREMOVEXATTR:
+        /* No file system here keeps extended attributes, and this is the
+         * answer Linux gives for one without them.  ls looks for an access
+         * list and for a capability on every file it lists */
+        ret = -EOPNOTSUPP;
+        break;
+
+    case LNR_FADVISE64:
+        /* posix_fadvise: advice on how a file is about to be read.  Files
+         * are read one way here, and the advice is taken as given: cp
+         * offers it of every file */
+        ret = 0;
+        break;
+
     case LNR_MEMBARRIER:
     case LNR_SIGNALFD4:
     case LNR_PIDFD_OPEN:
     case LNR_IO_URING_SETUP:
+    case LNR_COPY_FILE_RANGE:
         ret = -ENOSYS; /* known-unimplemented: fail quietly (glibc/python
-                        * fall back without a kernel log) */
+                        * fall back without a kernel log; cp begins each
+                        * file with copy_file_range and copies it by read
+                        * and write when that is declined) */
         break;
 
     case LNR_FCHOWNAT:
