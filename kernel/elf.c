@@ -570,67 +570,12 @@ static void elf_commit(struct proc *p, const char *path, uint64_t *new_pt,
     }
 }
 
-static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
-                       int argc, char *const envp[], int envc, int depth) {
-    if (depth > SHEBANG_DEPTH) {
-        return -ELOOP;
-    }
-
-    struct inode *in = fs_resolve(proc_get_cwd(p), path);
-    if (!in) {
-        return -ENOENT;
-    }
-    if (in->type != FT_FILE) {
-        fs_inode_put(in);
-        return -ENOEXEC;
-    }
-
-    struct elf64_ehdr eh;
-    if (read_ehdr(in, &eh) < 0) {
-        /* Not an ELF: support "#!/interp [arg]" scripts by re-exec'ing the
-         * interpreter with the script path prepended to argv */
-        uint8_t head[256];
-        ssize_t n = fs_read_inode(in, 0, head, sizeof(head));
-        char interp[PATH_MAX];
-        char sarg[64];
-        if (n >= 2 && parse_shebang(head, (size_t)n, interp, sizeof(interp),
-                                    sarg, sizeof(sarg)) == 0) {
-            /* Re-exec as [interp, (arg), scriptpath, argv[1..]] */
-            char *both[2] = { (char *)interp, sarg };
-            int nargc = sarg[0] != '\0' ? 2 : 1;
-            struct exec_vec nargv;
-            memset(&nargv, 0, sizeof(nargv));
-            int rc = exec_vec_from_kernel(both, nargc, &nargv);
-            if (rc < 0) {
-                exec_vec_free(&nargv);
-                fs_inode_put(in);
-                return rc;
-            }
-            int total = nargc + 1 + (argc > 0 ? argc - 1 : 0);
-            char **fv = (char **)kmalloc(((size_t)total + 1) * sizeof(char *));
-            if (!fv) {
-                exec_vec_free(&nargv);
-                fs_inode_put(in);
-                return -ENOMEM;
-            }
-            int k = 0;
-            for (int i = 0; i < nargc; i++) {
-                fv[k++] = nargv.v[i]; /* strings shared with nargv */
-            }
-            fv[k++] = (char *)path;
-            for (int i = 1; i < argc && k < EXEC_MAX_ARGC; i++) {
-                fv[k++] = argv[i];
-            }
-            int r = do_elf_exec(p, interp, fv, k, envp, envc, depth + 1);
-            kfree(fv);
-            exec_vec_free(&nargv);
-            fs_inode_put(in);
-            return r;
-        }
-        fs_inode_put(in);
-        return -ENOEXEC;
-    }
-
+/* The ELF that path resolved to becomes the program of p, with argv and
+ * envp on its stack.  in is the resolved inode, released here; the strings
+ * of argv are the caller's to keep until this returns. */
+static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
+                    const char *path, char *const argv[], int argc,
+                    char *const envp[], int envc) {
     struct vma *tmp = (struct vma *)kmalloc(EXEC_VMAS_MAX * sizeof(struct vma));
     if (!tmp) {
         fs_inode_put(in);
@@ -982,9 +927,94 @@ fail_stack:
     return rc;
 }
 
+/* exec path.  A file that is no ELF but starts with "#!/interp [arg]" is run
+ * by its interpreter: the interpreter is exec'd in its place, with the
+ * script's path prepended to its arguments.  That is done in a loop and not
+ * by calling this function again for the interpreter: a chain of scripts
+ * costs one frame, where a recursive one would cost each script's frames on
+ * a kernel stack that an exec fills more than halfway. */
+static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
+                       int argc, char *const envp[], int envc) {
+    /* Each interpreter's argv points into the strings of the one before, so
+     * all of them stay until the program has been loaded */
+    struct exec_vec interps[SHEBANG_DEPTH];
+    char **args[SHEBANG_DEPTH];
+    int depth = 0;
+    int rc;
+
+    for (;;) {
+        struct inode *in = fs_resolve(proc_get_cwd(p), path);
+        if (!in) {
+            rc = -ENOENT;
+            break;
+        }
+        if (in->type != FT_FILE) {
+            fs_inode_put(in);
+            rc = -ENOEXEC;
+            break;
+        }
+        struct elf64_ehdr eh;
+        if (read_ehdr(in, &eh) == 0) {
+            rc = exec_elf(p, in, eh, path, argv, argc, envp, envc);
+            break;
+        }
+
+        uint8_t head[256];
+        ssize_t n = fs_read_inode(in, 0, head, sizeof(head));
+        char interp[PATH_MAX];
+        char sarg[64];
+        bool script = n >= 2 && parse_shebang(head, (size_t)n, interp, sizeof(interp),
+                                              sarg, sizeof(sarg)) == 0;
+        fs_inode_put(in);
+        if (!script) {
+            rc = -ENOEXEC;
+            break;
+        }
+        if (depth == SHEBANG_DEPTH) {
+            rc = -ELOOP;
+            break;
+        }
+
+        /* [interp, (arg), scriptpath, argv[1..]] */
+        char *both[2] = { interp, sarg };
+        int nargc = sarg[0] != '\0' ? 2 : 1;
+        rc = exec_vec_from_kernel(both, nargc, &interps[depth]);
+        if (rc < 0) {
+            exec_vec_free(&interps[depth]);
+            break;
+        }
+        int total = nargc + 1 + (argc > 0 ? argc - 1 : 0);
+        char **fv = (char **)kmalloc(((size_t)total + 1) * sizeof(char *));
+        if (!fv) {
+            exec_vec_free(&interps[depth]);
+            rc = -ENOMEM;
+            break;
+        }
+        int k = 0;
+        for (int i = 0; i < nargc; i++) {
+            fv[k++] = interps[depth].v[i];
+        }
+        fv[k++] = (char *)path;
+        for (int i = 1; i < argc && k < EXEC_MAX_ARGC; i++) {
+            fv[k++] = argv[i];
+        }
+        args[depth] = fv;
+        path = interps[depth].v[0];
+        argv = fv;
+        argc = k;
+        depth++;
+    }
+
+    for (int i = 0; i < depth; i++) {
+        kfree(args[i]);
+        exec_vec_free(&interps[i]);
+    }
+    return rc;
+}
+
 int elf_exec(struct proc *p, const char *path, char *const argv[], int argc,
              char *const envp[], int envc) {
-    return do_elf_exec(p, path, argv, argc, envp, envc, 0);
+    return do_elf_exec(p, path, argv, argc, envp, envc);
 }
 
 /* Linux execve(path, argv, envp): copy the user-provided vectors onto the

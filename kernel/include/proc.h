@@ -10,7 +10,11 @@
 
 #define NPROC           160
 #define NOFILE          64
-#define KSTACK_PAGES    4
+/* A thread's kernel stack.  The deepest chain of calls a thread makes in
+ * the kernel is exec's, through the file system: 7 KiB of frames as gcc
+ * builds the kernel, 11 KiB as mcc does, and an interrupt can nest on top.
+ * 16 KiB was not enough for the second. */
+#define KSTACK_PAGES    8
 #define KSTACK_SIZE     (KSTACK_PAGES * 4096UL)
 
 /* Internal process state for a slot that finished exiting but whose kernel
