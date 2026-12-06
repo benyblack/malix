@@ -148,13 +148,14 @@ def main() -> int:
 
         sess.run_cmd("t1test", [
             "[t1test] PASS heap_and_mmap",
+            "[t1test] PASS heap_stress",
             "[t1test] PASS cow_fork",
             "[t1test] PASS signals_and_wnohang",
             "[t1test] PASS file_modes_and_times",
             "[t1test] ALL PASS",
         ])
-        print("[pass] t1test (malloc/mmap, COW fork, SIGINT+sigreturn, SIGKILL, WNOHANG, "
-              "file modes and nanosecond times)")
+        print("[pass] t1test (malloc/mmap, the allocator under load, COW fork, "
+              "SIGINT+sigreturn, SIGKILL, WNOHANG, file modes and nanosecond times)")
 
         # Verify Ctrl-C interrupts a running foreground process and returns to shell
         sess.send("t1test hang")

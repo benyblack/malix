@@ -290,6 +290,176 @@ static int test_file_modes_and_times(void) {
     return 0;
 }
 
+/* --- Heap allocator under load ---
+ *
+ * Blocks of many sizes are taken, freed in another order and taken again,
+ * grown and shrunk: what was written into one must come back whole, and
+ * once all are freed the heap is one run again.  Then the compiler's load,
+ * blocks that are only taken: taking one must not look through the blocks
+ * a program holds, or a few hundred thousand of them take minutes. */
+
+static uint32_t rnd(uint32_t *s) {
+    *s = *s * 1103515245u + 12345u;
+    return (*s >> 8) & 0xFFFFFF;
+}
+
+static void fill_block(uint8_t *p, size_t n, uint8_t f) {
+    for (size_t k = 0; k < n; k++) {
+        p[k] = (uint8_t)(f + k);
+    }
+}
+
+static int whole(const uint8_t *p, size_t n, uint8_t f) {
+    for (size_t k = 0; k < n; k++) {
+        if (p[k] != (uint8_t)(f + k)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_heap_stress(void) {
+    enum { N = 2000, ROUNDS = 4000, MANY = 300000 };
+    static uint8_t *blk[N];
+    static size_t len[N];
+    static uint8_t fill[N];
+    uint32_t s = 12345;
+    uint8_t *start = sbrk(0);
+
+    for (int round = 0; round < ROUNDS; round++) {
+        int i = (int)(rnd(&s) % N);
+        if (blk[i]) {
+            /* what is kept is whole, or the allocator wrote over it */
+            if (!whole(blk[i], len[i], fill[i])) {
+                printf("FAIL: a kept block of %lu bytes was written over\n",
+                       (unsigned long)len[i]);
+                return 1;
+            }
+            free(blk[i]);
+            blk[i] = NULL;
+        }
+        size_t n = rnd(&s) % 5000;
+        if (!n) {
+            continue;
+        }
+        blk[i] = malloc(n);
+        if (!blk[i]) {
+            printf("FAIL: malloc(%lu) gave nothing\n", (unsigned long)n);
+            return 1;
+        }
+        fill[i] = (uint8_t)rnd(&s);
+        fill_block(blk[i], n, fill[i]);
+        len[i] = n;
+        uint32_t r = rnd(&s) % 8;
+        if (r < 2) {
+            /* grown: what was written stays, and the rest is the block's */
+            size_t m = n + rnd(&s) % 3000 + 1;
+            uint8_t *q = realloc(blk[i], m);
+            if (!q) {
+                printf("FAIL: realloc(%lu) gave nothing\n", (unsigned long)m);
+                return 1;
+            }
+            fill_block(q + n, m - n, (uint8_t)(fill[i] + n));
+            blk[i] = q;
+            len[i] = m;
+        } else if (r == 2) {
+            /* shrunk: the head stays */
+            size_t m = n / 2 + 1;
+            uint8_t *q = realloc(blk[i], m);
+            if (!q) {
+                printf("FAIL: realloc(%lu) gave nothing\n", (unsigned long)m);
+                return 1;
+            }
+            blk[i] = q;
+            len[i] = m;
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        if (blk[i]) {
+            if (!whole(blk[i], len[i], fill[i])) {
+                printf("FAIL: a kept block of %lu bytes was written over at the end\n",
+                       (unsigned long)len[i]);
+                return 1;
+            }
+            free(blk[i]);
+            blk[i] = NULL;
+        }
+    }
+
+    /* All freed: one run, nearly as wide as the heap grew, and none of it
+     * asked of the system */
+    uint8_t *top = sbrk(0);
+    size_t wide = (size_t)(top - start) - 4096;
+    uint8_t *big = malloc(wide);
+    if (!big) {
+        printf("FAIL: the freed heap has no run of %lu bytes\n", (unsigned long)wide);
+        return 1;
+    }
+    if (sbrk(0) != (void *)top) {
+        printf("FAIL: the heap grew for a block it had room for\n");
+        return 1;
+    }
+    fill_block(big, wide, 0x5A);
+    if (!whole(big, wide, 0x5A)) {
+        printf("FAIL: the wide block is not whole\n");
+        return 1;
+    }
+    free(big);
+
+    /* A block freed twice is freed once: the blocks after it lie one beside
+     * the other, each whole */
+    uint8_t *twice = malloc(1000);
+    if (!twice) {
+        printf("FAIL: malloc(1000) gave nothing\n");
+        return 1;
+    }
+    free(twice);
+    free(twice);
+    uint8_t *x = malloc(wide);
+    uint8_t *y = malloc(1000);
+    if (!x || !y) {
+        printf("FAIL: no blocks after a block was freed twice\n");
+        return 1;
+    }
+    fill_block(x, wide, 0x33);
+    fill_block(y, 1000, 0x77);
+    if (!whole(x, wide, 0x33) || !whole(y, 1000, 0x77)) {
+        printf("FAIL: blocks overlap after a block was freed twice\n");
+        return 1;
+    }
+    free(x);
+    free(y);
+
+    /* The compiler's load: 300,000 blocks, none freed while they are
+     * taken.  A walk over the blocks held for each one taken came to
+     * two minutes on the hardware; twenty seconds leave room for a
+     * slower machine and for the emulator */
+    static uint8_t *kept[MANY];
+    int64_t t0 = uptime_ms();
+    for (int i = 0; i < MANY; i++) {
+        kept[i] = malloc(16);
+        if (!kept[i]) {
+            printf("FAIL: malloc(16) gave nothing at %d\n", i);
+            return 1;
+        }
+        fill_block(kept[i], 16, (uint8_t)i);
+    }
+    int64_t ms = uptime_ms() - t0;
+    if (ms > 20000) {
+        printf("FAIL: %d blocks kept took %lu ms\n", MANY, (unsigned long)ms);
+        return 1;
+    }
+    for (int i = 0; i < MANY; i++) {
+        if (!whole(kept[i], 16, (uint8_t)i)) {
+            printf("FAIL: a kept block was written over\n");
+            return 1;
+        }
+        free(kept[i]);
+    }
+    puts("[t1test] PASS heap_stress");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "hang") == 0) {
         puts("[t1test] sleeping...");
@@ -298,6 +468,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (test_heap_and_mmap() != 0) return 1;
+    if (test_heap_stress() != 0) return 1;
     if (test_cow_fork() != 0) return 1;
     if (test_signals_and_wnohang() != 0) return 1;
     if (test_file_modes_and_times() != 0) return 1;
