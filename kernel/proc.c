@@ -743,6 +743,9 @@ static int kill_pgrp_locked(pid_t pgrp, int sig, bool *woke_out) {
             continue;
         }
         delivered++;
+        if (sig == 0) {
+            continue; /* nothing to send: the group is there to send to */
+        }
         if (sig == SIGCONT) {
             group_continue_locked(leader, woke_out);
         } else if (sig == SIGKILL) {
@@ -755,7 +758,7 @@ static int kill_pgrp_locked(pid_t pgrp, int sig, bool *woke_out) {
 }
 
 int proc_kill_pgrp(pid_t pgrp, int sig) {
-    if (sig <= 0 || sig >= NSIG) {
+    if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
     if (pgrp <= 0) {
@@ -795,7 +798,9 @@ void proc_hangup_session(pid_t sid) {
 }
 
 int proc_kill(pid_t pid, int sig) {
-    if (sig <= 0 || sig >= NSIG) {
+    /* Signal 0 sends nothing: it says whether there is a process to send to,
+     * which a shell asks of its own with kill -0 */
+    if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
     if (pid == -1) {
@@ -836,6 +841,10 @@ int proc_kill(pid_t pid, int sig) {
             return -EPERM;
         }
         if (p->state == PSTATE_ZOMBIE) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return 0;
+        }
+        if (sig == 0) {
             spin_unlock_irqrestore(&proc_lock, daif);
             return 0;
         }
@@ -1435,6 +1444,13 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
 
 /* --- Signal masks & helpers --- */
 
+/* The signals whose default in Linux is to do nothing.  With no handler for
+ * one, it wakes nothing and is taken by nothing: a sigsuspend does not
+ * return for it, and a blocking call does not either */
+static bool sig_default_ignored(int s) {
+    return s == SIGCHLD || s == SIGCONT || s == 23 /* SIGURG */ || s == 28 /* SIGWINCH */;
+}
+
 uint64_t sig_actionable_mask(struct proc *p) {
     uint64_t mask = p->sig_pending;
     struct proc *leader = p->leader ? p->leader : p;
@@ -1443,12 +1459,24 @@ uint64_t sig_actionable_mask(struct proc *p) {
     struct sighand *sh = p->sighand;
     if (sh) {
         for (int s = 1; s < NSIG; s++) {
-            if (sh->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_IGN) {
+            if (sh->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_IGN ||
+                (sh->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_DFL && sig_default_ignored(s))) {
                 mask &= ~(1ULL << s);
             }
         }
     }
     return mask;
+}
+
+/* sigsuspend keeps the mask it was given until its signal is taken: by a
+ * handler's frame, which carries the mask of before for sigreturn to put
+ * back, as in Linux.  When nothing takes it, the mask of before is put back
+ * here */
+static void sigsuspend_end(struct proc *p) {
+    if (p->sig_in_sigsuspend) {
+        p->sig_in_sigsuspend = false;
+        p->sig_blocked = p->sig_suspend_saved;
+    }
 }
 
 /* True when SIGPIPE (or another signal) still has the default disposition
@@ -1660,9 +1688,12 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     mc->pstate = tf->spsr_el1 & 0xF0000000UL;
 
     /* The handler runs with sa_mask and the signal itself blocked (unless
-     * SA_NODEFER); the frame keeps the interrupted mask for sigreturn */
-    uint64_t saved_mask = p->sig_blocked;
-    uint64_t deliver_mask = saved_mask | p->sighand->sig_sa_mask[sig] |
+     * SA_NODEFER); the frame keeps the interrupted mask for sigreturn.  A
+     * handler that ends a sigsuspend runs with the mask sigsuspend was
+     * given, and the frame keeps the mask of before it */
+    uint64_t saved_mask = p->sig_in_sigsuspend ? p->sig_suspend_saved : p->sig_blocked;
+    p->sig_in_sigsuspend = false;
+    uint64_t deliver_mask = p->sig_blocked | p->sighand->sig_sa_mask[sig] |
                             (flags & SA_NODEFER ? 0 : (1ULL << (uint32_t)sig));
     sig_set_blocked(p, deliver_mask, 2);
     frame->uc.uc_sigmask[0] = saved_mask;
@@ -1762,9 +1793,25 @@ void proc_check_signals(struct trap_frame *tf) {
             spin_unlock_irqrestore(&proc_lock, daif);
             proc_exit(128 + SIGKILL);
         }
+        /* A signal nothing will do, with no handler and nothing blocking it,
+         * is dropped here: nothing would take it later, and sigpending would
+         * tell of it for ever */
+        if (p->sighand) {
+            for (int s = 1; s < NSIG; s++) {
+                uint64_t bit = 1ULL << s;
+                if (((p->sig_pending | p->leader->sig_pending_grp) & bit) &&
+                    !(p->sig_blocked & bit) &&
+                    p->sighand->sig_handlers[s] == (uint64_t)(uintptr_t)SIG_DFL &&
+                    sig_default_ignored(s)) {
+                    p->sig_pending &= ~bit;
+                    p->leader->sig_pending_grp &= ~bit;
+                }
+            }
+        }
         uint64_t pending = sig_actionable_mask(p);
         if (pending == 0) {
             spin_unlock_irqrestore(&proc_lock, daif);
+            sigsuspend_end(p);
             return;
         }
 
@@ -1815,6 +1862,7 @@ void proc_check_signals(struct trap_frame *tf) {
         spin_unlock_irqrestore(&proc_lock, daif);
 
         if (sig == 0) {
+            sigsuspend_end(p);
             return;
         }
 

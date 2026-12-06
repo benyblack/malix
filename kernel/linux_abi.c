@@ -2569,14 +2569,17 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         }
         uint64_t saved = p->sig_blocked;
         sig_set_blocked(p, newmask, SIG_SETMASK);
+        p->sig_suspend_saved = saved;
         p->sig_in_sigsuspend = true;
         while (sig_actionable_mask(p) == 0) {
             proc_sleep(p);
         }
-        p->sig_in_sigsuspend = false;
-        p->sig_blocked = saved;
-        /* An actionable signal is pending; the trap-return path delivers it.
-         * POSIX requires sigsuspend itself to report EINTR. */
+        /* The mask given stays until the signal is taken at the return to
+         * EL0: the handler runs under it, and its frame keeps the mask of
+         * before for sigreturn, as Linux has it.  Restored here, the signal
+         * would be blocked again before anything could take it, and the
+         * next sigsuspend would return at once, for ever: dash's wait for a
+         * background job did.  POSIX requires sigsuspend to report EINTR */
         ret = -EINTR;
         break;
     }
