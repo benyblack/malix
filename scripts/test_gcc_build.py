@@ -43,7 +43,7 @@ BUILD_TIMEOUT = 3600
 
 
 def tree_files() -> list:
-    """(path here, path under malix/ on the disk) for what the Makefile reads"""
+    """(path here, path in the repository) for what the Makefile reads"""
     out = []
     for rel in TREE:
         src = os.path.join(ROOT, rel)
@@ -91,7 +91,9 @@ def main() -> int:
 
         print("[test-gcc-build] Staging the disk: the toolchain and %d files of the tree..."
               % len(tree), flush=True)
-        dt.make_disk(disk_img, parts, tree=tree, size_mib=1024)
+        # the tree beside the toolchain on the disk, under malix/
+        dt.make_disk(disk_img, parts, tree=[(src, "malix/" + rel) for src, rel in tree],
+                     size_mib=1024)
 
         sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024)
         print("[test-gcc-build] Booting Malix with the toolchain and its own sources on the "
