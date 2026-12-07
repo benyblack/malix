@@ -159,8 +159,16 @@ $(OUT)/rootfs/lib/mcc/%.o: lib/%.S $(COMMON) | dirs
 	$(CC) -c $(CFLAGS) $< -o $@
 
 # The root file system, then the loader, then this tree as the payload;
-# its etc is /etc as well
-$(OUT)/initrd.tar: $(BINS) $(RUNTIME_OBJS) Makefile | dirs
+# its etc is /etc as well.  The payload is the tree, and the archive is
+# packed again when anything in it that the archive takes is newer: the
+# sources, the headers of COMMON among them, the files of /etc and the
+# layout of the kernel's link.  An archive that kept the tree as it was
+# would put in the image a /src its kernel was not built from, and a build
+# on Malix would come to other bytes than the host's.
+PAYLOAD := $(KERNEL_SRCS) $(LIB_SRCS) $(RUNTIME_SRCS) $(wildcard bin/*.c etc/* kernel/*.ld) \
+           $(COMMON) $(wildcard ../lib/ld-linux-aarch64.so.1)
+
+$(OUT)/initrd.tar: $(BINS) $(RUNTIME_OBJS) $(PAYLOAD) | dirs
 	$(TAR) -cf $@ -C $(OUT)/rootfs . -C ../../.. $(LOADER) \
 		$(TREE)/Makefile $(TREE)/bin $(TREE)/lib $(TREE)/kernel $(TREE)/include $(TREE)/etc \
 		-C $(TREE) etc

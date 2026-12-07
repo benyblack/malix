@@ -8,13 +8,14 @@ with an empty disk, and from its shell
     make -C /src
 
 builds the kernel, the library and every program with /bin/mcc, packs the
-initrd and links malix.img.  make again compiles nothing.  sha256sum on
-Malix then tells what malix.img, malix.elf, initrd.tar and malix.map came
-to, and its lines must be the lines coreutils prints for the tree the host
-built with GNU make and mcc-host (make selfhost): the same bytes, out of
-Malix's own tools, on Malix.  The image is copied to the disk, and on the
-host it is compared with the host's to the byte and booted through the
-smoke suite.
+initrd and links malix.img.  make again compiles nothing, and a file of
+the payload touched has the initrd packed again and the kernel linked
+again, with nothing else compiled.  sha256sum on Malix then tells what malix.img, malix.elf, initrd.tar and
+malix.map came to, and its lines must be the lines coreutils prints for the
+tree the host built with GNU make and mcc-host (make selfhost): the same
+bytes, out of Malix's own tools, on Malix.  The image is copied to the
+disk, and on the host it is compared with the host's to the byte and
+booted through the smoke suite.
 
 Runs inside the build container:  make test-selfhost
   or directly:  python3 scripts/test_selfhost.py <build/malix.elf> \\
@@ -205,6 +206,22 @@ def main() -> int:
         assert "-kernel 0x40200000" not in out, out[-3000:]
         assert "-cf out/initrd.tar" not in out, out[-3000:]
         print("[pass] make again compiles nothing: everything is up to date")
+
+        # A file of the payload touched: the initrd is packed again, with it
+        # the kernel linked again, and nothing else is compiled: the image
+        # carries the tree as it is.  A kernel source changed on the host
+        # was once left out of the image that way: its kernel was built from
+        # the new file and /src in it still had the old one.
+        sess.run("touch /src/etc/motd")
+        out = sess.run("make -C /src")
+        assert "-cf out/initrd.tar" in out, out[-3000:]
+        assert re.findall(r"^\[mcc\] compiled (\S+)", out, re.M) == ["kernel/initrd.S"], out[-3000:]
+        assert "-kernel 0x40200000 -o out/malix.elf" in out, out[-3000:]
+        out = sess.run("make -C /src")
+        assert "-cf out/initrd.tar" not in out, out[-3000:]
+        assert "-kernel 0x40200000" not in out, out[-3000:]
+        assert not re.findall(r"^\[mcc\] ", out, re.M), out[-3000:]
+        print("[pass] a file of the payload touched: the initrd is packed again and the kernel linked, nothing else compiled")
 
         got = hash_lines(sess.run("sha256sum " + " ".join("/src/out/" + n for n in NAMES)), "/src/out/")
         assert got == want.splitlines(), (
