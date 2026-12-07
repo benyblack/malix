@@ -168,7 +168,7 @@ GUI_LIB_OBJS := \
 # to move what is built and to tell whether two builds are the same
 BUILD_TOOLS := make tar cp sha256sum
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest desktop gterm gfile gmon gstall \
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest netstress desktop gterm gfile gmon gstall \
              $(BUILD_TOOLS)
 GUI_PROGS  := desktop gterm gfile gmon gstall
 USER_BINS  := $(addprefix $(GCC_DIR)/rootfs/bin/,$(USER_PROGS))
@@ -180,7 +180,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software \
-        test test-ext2 test-net test-net-unbound test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
         test-make test-tools test-selfhost-build test-selfhost-tools \
@@ -310,6 +310,9 @@ test-net: build
 
 test-net-unbound: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net-unbound
+
+test-net-stress: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net-stress
 
 test-gpu: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-gpu
@@ -484,6 +487,12 @@ test-net: $(KERNEL_ELF)
 test-net-unbound: $(KERNEL_ELF)
 	python3 scripts/test_net_unbound.py $(KERNEL_ELF)
 
+# Traffic both ways at once, on two CPUs and then on four: the handler of
+# CPU 0 answers what arrives while threads of other CPUs send and read, and
+# what crosses must come through whole
+test-net-stress: $(KERNEL_ELF)
+	python3 scripts/test_net_stress.py $(KERNEL_ELF)
+
 test-gpu: $(KERNEL_ELF)
 	python3 scripts/test_gpu.py $(KERNEL_ELF)
 
@@ -618,7 +627,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-software test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-software test-reboot-host test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -778,7 +787,7 @@ $(KERNEL_IMG): selfhost $(SELFHOST_IMG)
 # tree: what tells a fault of the kernel's from one of the compiler's code.
 # test-mcc and test-bootstrap read the payload of the default image and are
 # not among them.
-KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-gpu test-desktop test-desktop-smp \
+KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-busybox test-dyn test-python test-image
 
 test-gcc-kernel:
