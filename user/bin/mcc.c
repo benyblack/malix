@@ -6674,6 +6674,19 @@ static void e_sub_reg(int rd, int rn, int rm) {
     emit(0xCB206000u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
 }
 
+/* The power of two a value is, or -1 when it is not one */
+static int pow2_of(uint64_t v) {
+    if (v == 0 || (v & (v - 1)) != 0) {
+        return -1;
+    }
+    int k = 0;
+    while (!(v & 1)) {
+        v >>= 1;
+        k++;
+    }
+    return k;
+}
+
 /* rd = rn + rm << shift */
 static void e_add_lsl(int rd, int rn, int rm, int shift) {
     emit(0x8B000000u | ((uint32_t)rm << 16) | ((uint32_t)shift << 10) |
@@ -7621,6 +7634,69 @@ static void e_binop_reg(int kind, Type *ty, int dst, int rm) {
 
 /* dst = dst OP c with c in the instruction itself; false when it does not
  * fit one.  A count a shift is not defined for does not fit. */
+/* dst = dst * c where c is a power of two, or one more or one less than
+ * one, or any of those times a power of two: in shifts, an add or a sub and
+ * a neg.  False when c is of no such shape, and the caller multiplies in the
+ * ordinary way */
+static bool e_mul_imm(Type *ty, int dst, int64_t c) {
+    bool x = ty->size == 8;
+    uint32_t sf = x ? 1u << 31 : 0u;
+    uint32_t r = (uint32_t)dst << 5 | (uint32_t)dst;
+    int bits = x ? 64 : 32;
+    /* the constant as the type has it, as many bits as the type, and its
+     * size without the sign when it has one */
+    uint64_t m = x ? (uint64_t)c : (uint64_t)(uint32_t)c;
+    bool neg = !ty->is_unsigned && (x ? c < 0 : (int32_t)m < 0);
+    if (neg) {
+        m = x ? (uint64_t)0 - m : (uint64_t)(0u - (uint32_t)m);
+    }
+    if (m == 0) {
+        emit((x ? 0xAA1F03E0u : 0x2A1F03E0u) | (uint32_t)dst); /* mov dst, zr */
+    } else if (m != 1) {
+        int j = pow2_of(m);
+        if (j < 0) {
+            /* the odd part, and the power of two it is scaled by */
+            j = 0;
+            while (!(m & 1)) {
+                m >>= 1;
+                j++;
+            }
+        } else {
+            m = 1;
+        }
+        if (m != 1) {
+            int k = pow2_of(m - 1);
+            if (k >= 1) {
+                /* add dst, dst, dst, lsl #k: times 2^k + 1 */
+                emit(sf | 0x0B000000u | ((uint32_t)dst << 16) | ((uint32_t)k << 10) | r);
+            } else {
+                k = pow2_of(m + 1);
+                if (k < 1 || k >= bits) {
+                    /* not of the shape, or 2^k - 1 all the bits of the type:
+                     * the shift would not fit the instruction */
+                    return false;
+                }
+                /* sub dst, dst, dst, lsl #k: times 1 - 2^k, which is the
+                 * size of 2^k - 1 the other way round */
+                emit(sf | 0x4B000000u | ((uint32_t)dst << 16) | ((uint32_t)k << 10) | r);
+                neg = !neg;
+            }
+        }
+        if (j > 0) {
+            /* lsl dst, dst, #j: ubfm from bit bits - j */
+            emit(sf | (x ? 1u << 22 : 0u) | (1u << 30) | 0x13000000u |
+                 ((uint32_t)(bits - j) << 16) | ((uint32_t)(bits - 1 - j) << 10) | r);
+        }
+    }
+    if (neg) {
+        emit(sf | 0x4B0003E0u | ((uint32_t)dst << 16) | (uint32_t)dst); /* neg dst, dst */
+    }
+    if (!x) {
+        canon_narrow(ty, dst);
+    }
+    return true;
+}
+
 static bool e_binop_imm(int kind, Type *ty, int dst, int64_t c) {
     bool x = ty->size == 8;
     uint32_t sf = x ? 1u << 31 : 0u;
@@ -7664,6 +7740,26 @@ static bool e_binop_imm(int kind, Type *ty, int dst, int64_t c) {
         uint32_t upto = left ? (uint32_t)(bits - 1 - c) : (uint32_t)(bits - 1);
         emit(sf | (x ? 1u << 22 : 0u) | (arith ? 0u : 1u << 30) | 0x13000000u | (from << 16) |
              (upto << 10) | r);
+    } else if (kind == ND_MUL || kind == ND_A_MUL) {
+        return e_mul_imm(ty, dst, c);
+    } else if ((kind == ND_DIV || kind == ND_A_DIV || kind == ND_MOD || kind == ND_A_MOD) &&
+               ty->is_unsigned) {
+        /* unsigned, by a power of two: a shift, or the bits a mask keeps */
+        uint64_t m = x ? (uint64_t)c : (uint64_t)(uint32_t)c;
+        int k = pow2_of(m);
+        if (k < 0) {
+            return false;
+        }
+        if (k == 0) {
+            if (kind == ND_DIV || kind == ND_A_DIV) {
+                return true;
+            }
+            emit((x ? 0xAA1F03E0u : 0x2A1F03E0u) | (uint32_t)dst); /* mov dst, zr */
+        } else if (kind == ND_DIV || kind == ND_A_DIV) {
+            return e_binop_imm(ND_SHR, ty, dst, k);
+        } else {
+            return e_binop_imm(ND_AND, ty, dst, (int64_t)m - 1);
+        }
     } else {
         return false;
     }

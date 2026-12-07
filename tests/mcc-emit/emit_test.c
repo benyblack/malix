@@ -396,8 +396,13 @@ int main(int argc, char **argv) {
     }
 
     /* --- the operations, in the instruction when the constant fits --- */
-    static const int64_t imms[] = {1,   3,   0xff, 0x100, 0xffff, 0x10000, 0x8000, -1,  -3,
-                                   0x7f, 0x40, 31,   32,   63,     255,     4095,   2047};
+    static const int64_t imms[] = {1,    2,    3,    4,     5,     6,     7,     9,    10,
+                                   12,   15,   16,   17,    24,    31,    32,    33,   40,
+                                   48,   63,   64,   100,   0xff,  0x100,  0x101,  0x7f,  0x40,
+                                   127,  129,  255,  4095,  4096,  2047,  0xffff, 0x10000,
+                                   0x10001, 0x100000001LL, 0x8000, 0x40000001LL, -1, -2, -3,
+                                   -5,   -6,   -7,   -9,    -10,   -16,   -17,   -33,  -100,
+                                   -0x7fffffffLL - 1, -4096, -0x100000001LL, -0x40000000LL};
     static const int64_t shifts[] = {1, 4, 7, 15, 16, 31, 32, 63};
     for (int t = 5; t < 10; t++) { /* int .. ulong */
         Type *ty = types[t];
@@ -405,7 +410,7 @@ int main(int argc, char **argv) {
             int kind = ops[o];
             bool is_shift = kind == ND_SHL || kind == ND_SHR;
             const int64_t *list = is_shift ? shifts : imms;
-            int n = is_shift ? 8 : 17;
+            int n = is_shift ? 8 : (int)(sizeof(imms) / sizeof(imms[0]));
             for (int i = 0; i < n; i++) {
                 long vals[3] = {0x7fffffffffffffffL, 12345, -12345};
                 for (int k = 0; k < 3; k++) {
@@ -418,6 +423,42 @@ int main(int argc, char **argv) {
                     RUN1(10);
                     expect(out[0], fit ? opv(kind, ty, a, b) : a, "%s %s 0x%llx fit=%d",
                            tyname[t], opname[o], (unsigned long long)list[i], (int)fit);
+                }
+            }
+        }
+    }
+
+    /* --- a multiplication, a division and a remainder by a constant, on
+     * every integer type: in a shift and an add when the constant has the
+     * shape for it, and by a multiply otherwise --- */
+    static const int64_t muls[] = {0,    1,    2,     3,     5,     6,     7,     9,    10,
+                                   12,   17,   24,    31,    32,    33,    100,   255,  4096,
+                                   -1,   -2,   -3,    -5,    -6,    -7,    -9,    -16,  -100,
+                                   -256, 1000, 65536, 65537, -32768};
+    int nmuls = (int)(sizeof(muls) / sizeof(muls[0]));
+    for (int t = 0; t < (int)(sizeof(types) / sizeof(types[0])); t++) {
+        Type *ty = types[t];
+        if (ty->kind == TY_BOOL) {
+            continue;
+        }
+        for (int op = 0; op < 3; op++) {
+            int kind = op == 0 ? ND_MUL : op == 1 ? ND_DIV : ND_MOD;
+            for (int q = 0; q < nmuls; q++) {
+                long vals[4] = {0x7fffffffffffffffL, 12345, -12345, INT64_MIN};
+                for (int k = 0; k < 4; k++) {
+                    long a = canon(ty, vals[k]);
+                    long b = canon(ty, muls[q]);
+                    if (op != 0 && b == 0) {
+                        continue;
+                    }
+                    begin("mul div mod imm");
+                    in[0] = a;
+                    e_mov_reg(10, 0);
+                    bool fit = e_binop_imm(kind, ty, 10, muls[q]);
+                    RUN1(10);
+                    expect(out[0], fit ? opv(kind, ty, a, b) : a, "%s %s 0x%llx on 0x%lx fit=%d",
+                           tyname[t], op == 0 ? "mul" : op == 1 ? "div" : "mod",
+                           (unsigned long long)muls[q], (unsigned long)a, (int)fit);
                 }
             }
         }
