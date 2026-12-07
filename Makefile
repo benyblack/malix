@@ -511,6 +511,17 @@ $(MCC_HOST): $(BUILD_DIR)/obj/user/bin/mcc.o $(BUILD_DIR)/obj/host/rt_linux.o $(
 test-mcc-native: $(MCC_HOST)
 	python3 scripts/test_mcc_native.py --mcc $(MCC_HOST)
 
+# The compiler's emitters on the CPU of the build host: the compiler is
+# compiled into tests/mcc-emit/emit_test.c, which makes every instruction
+# form its generator emits, runs each and compares with what C makes
+test-mcc-emit: user/bin/mcc.c user/lib/ulibc.h sysroot/include/*.h include/malix/*.h \
+               tests/mcc-emit/emit_test.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -O1 -Wall -Wextra -Werror -ffreestanding -fno-builtin -std=gnu11 \
+		-Iuser/lib -Isysroot/include -Iinclude -Iuser/bin tests/mcc-emit/emit_test.c \
+		-o $(BUILD_DIR)/mcc-emit-test
+	$(BUILD_DIR)/mcc-emit-test
+
 # The assembler against GNU as: the same files both ways, the same bytes
 test-as: $(MCC_HOST)
 	python3 scripts/test_as.py --mcc $(MCC_HOST)
@@ -562,7 +573,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-mcc-emit test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-reboot-host test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
