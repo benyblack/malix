@@ -5,10 +5,11 @@
  * with the host's own.
  *
  *   echo <host> <port> <piece>  send back what comes, in pieces of <piece>
- *   sink <host> <port>          count what comes, and sum it; a byte goes
- *                               back for every 2 KiB taken
  *   udp  <host> <port>          check a stream of numbered records, four at
  *                               a time: a datagram back lets the next four go
+ *   drain <host> <port> [pause] read a download to the end of it, and sum
+ *                               it; with a pause, sleep so many ms every 64
+ *                               reads: a reader slower than the wire
  *   fanout <host> <port> <n> <records>
  *                               n processes send records on one socket at
  *                               once, a round at a time: each record must
@@ -18,7 +19,7 @@
  *                               round after round, and each is echoed a line
  */
 
-#define RECV_MAX 8192U /* what a socket holds at the most */
+#define RECV_MAX 8192U
 
 /* CRC-32 as zlib computes it: a sum both sides take of the same bytes */
 static uint32_t crc_table[256];
@@ -98,23 +99,25 @@ static int do_echo(uint32_t host, uint16_t port, uint32_t piece) {
     return 0;
 }
 
-/* A byte goes back for every SINK_CREDIT bytes taken.  A socket holds what
- * it holds, and what comes over that is dropped: so the host sends no more
- * than a few of these before a byte says they were taken. */
-#define SINK_CREDIT 2048U
+/* What comes is counted and summed to the end of the stream: the host
+ * sends all it has and closes.  With a pause the reader is the slower of
+ * the two, and nothing but the window keeps the bytes that wait for it. */
+#define DRAIN_READ 4096U
+#define DRAIN_PAUSE_EVERY 64U
 
-static int do_sink(uint32_t host, uint16_t port) {
-    static uint8_t buf[RECV_MAX];
+static int do_drain(uint32_t host, uint16_t port, uint32_t pause_ms) {
+    static uint8_t buf[DRAIN_READ];
     int fd = connect_to(host, port, SOCK_STREAM);
     if (fd < 0) {
         return 1;
     }
-    uint64_t total = 0, credited = 0;
+    uint64_t t0 = uptime_ms();
+    uint64_t total = 0, reads = 0;
     uint32_t crc = 0xFFFFFFFFU;
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf));
         if (n < 0) {
-            printf("netstress: sink: recv failed (%ld) after %lu bytes\n", (long)n, total);
+            printf("netstress: drain: recv failed (%ld) after %lu bytes\n", (long)n, total);
             close(fd);
             return 1;
         }
@@ -123,18 +126,14 @@ static int do_sink(uint32_t host, uint16_t port) {
         }
         crc = crc_feed(crc, buf, (size_t)n);
         total += (uint64_t)n;
-        while (total - credited >= SINK_CREDIT) {
-            uint8_t tick = 1;
-            if (send(fd, &tick, 1) != 1) {
-                printf("netstress: sink: a byte back did not go, after %lu bytes\n", total);
-                close(fd);
-                return 1;
-            }
-            credited += SINK_CREDIT;
+        reads++;
+        if (pause_ms != 0U && reads % DRAIN_PAUSE_EVERY == 0U) {
+            msleep(pause_ms);
         }
     }
     close(fd);
-    printf("netstress: sink %lu bytes crc %08x\n", total, crc ^ 0xFFFFFFFFU);
+    printf("netstress: drain %lu bytes crc %08x in %lu ms\n",
+           total, crc ^ 0xFFFFFFFFU, uptime_ms() - t0);
     return 0;
 }
 
@@ -542,8 +541,8 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         dprintf(STDERR_FILENO,
                 "usage: netstress echo <host> <port> <piece>\n"
-                "       netstress sink <host> <port>\n"
                 "       netstress udp <host> <port>\n"
+                "       netstress drain <host> <port> [pause]\n"
                 "       netstress fanout <host> <port> <n> <records>\n"
                 "       netstress clients <host> <port> <n> <rounds>\n");
         return 2;
@@ -572,11 +571,11 @@ int main(int argc, char **argv) {
         }
         return do_echo(host, port, piece);
     }
-    if (strcmp(argv[1], "sink") == 0 && argc == 4) {
-        return do_sink(host, port);
-    }
     if (strcmp(argv[1], "udp") == 0 && argc == 4) {
         return do_udp(host, port);
+    }
+    if (strcmp(argv[1], "drain") == 0 && (argc == 4 || argc == 5)) {
+        return do_drain(host, port, argc == 5 ? (uint32_t)atoi(argv[4]) : 0U);
     }
     if ((strcmp(argv[1], "fanout") == 0 || strcmp(argv[1], "clients") == 0) && argc == 6) {
         uint32_t procs = (uint32_t)atoi(argv[4]);
