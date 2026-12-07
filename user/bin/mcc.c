@@ -7769,11 +7769,41 @@ static bool e_binop_imm(int kind, Type *ty, int dst, int64_t c) {
     return true;
 }
 
+/* Whether an expression, made, is seen of no one and keeps no order with
+ * anything else: a constant, a local variable not declared volatile, what
+ * such a one names through its members, and operations on those.  C leaves
+ * the order of the two operands of an operation open, so one of these can be
+ * made after the other one, whatever that one does */
+static bool is_quiet(Node *n) {
+    switch (n->kind) {
+    case ND_NUM:
+        return true;
+    case ND_VAR:
+        return n->var->is_local && !n->var->is_volatile;
+    case ND_MEMBER:
+    case ND_DEREF:
+        return !n->ty->is_volatile && is_quiet(n->lhs);
+    case ND_CAST:
+    case ND_NOT:
+    case ND_NEG:
+    case ND_BNOT:
+        return is_quiet(n->lhs);
+    case ND_ADD: case ND_SUB: case ND_MUL: case ND_DIV: case ND_MOD:
+    case ND_AND: case ND_OR: case ND_XOR: case ND_SHL: case ND_SHR:
+    case ND_EQ: case ND_NE: case ND_LT: case ND_LE:
+        return is_quiet(n->lhs) && is_quiet(n->rhs);
+    default:
+        return false;
+    }
+}
+
 /* A binary operation, a comparison among them, into dst: the left operand
  * into dst first and the right one after it, in the instruction when it is
  * a constant that fits one and in a scratch register otherwise.  The left
  * first keeps the registers an expression needs to those its right side
- * goes down. */
+ * goes down.  The right one comes first when it calls and the left one is
+ * quiet: a value made before a call is pushed around the call, and made
+ * after it is not. */
 static void gen_binary(Node *node, int dst) {
     Node *lhs = node->lhs, *rhs = node->rhs;
     int64_t rc, lc;
@@ -7785,6 +7815,22 @@ static void gen_binary(Node *node, int dst) {
         rhs = t;
         rc = lc;
         rconst = true;
+    }
+    if (node_has_call(rhs) && is_quiet(lhs)) {
+        /* the one that calls first */
+        int t = take_scratch(dst);
+        gen_expr_r(rhs, t, true);
+        gen_expr_r(lhs, dst, true);
+        if (is_cmp_kind(node->kind)) {
+            gen_compare(lhs->ty, dst, t);
+            /* cset dst, cond: csinc rd, xzr, xzr, invert(cond) */
+            emit(0x9A9F07E0u | ((uint32_t)((cond_code_for(node) ^ 1) & 0xF) << 12) |
+                 (uint32_t)dst);
+        } else {
+            e_binop_reg(node->kind, node->ty, dst, t);
+        }
+        give_scratch();
+        return;
     }
     gen_expr_r(lhs, dst, true);
     /* the right operand: in the instruction, or in its own register when it
@@ -7981,6 +8027,40 @@ static void gen_assign(Node *node, int dst, bool used) {
 
 /* x OP= v, and so x++ and x--: the place once, the old value operated on
  * and stored back; the value of the assignment in dst when it is one */
+/* The operation of a compound assignment on dst, which holds the old value
+ * of the variable: with the constant in the instruction where there is one
+ * the instruction takes, else with the operand made in a scratch register
+ * that leaves the registers named alone.  A division or a remainder by an
+ * operand of a type wider than the variable's runs in that type, as C has
+ * it, and what comes out is cut back to the variable's. */
+static void compound_op(Node *node, Type *ty, int dst, int keep, int keep2) {
+    Type *ot = ty;
+    bool cut = false;
+    if ((node->kind == ND_A_DIV || node->kind == ND_A_MOD) && ty->size < 8 &&
+        node->rhs->ty->size == 8) {
+        ot = node->rhs->ty;
+        cut = true;
+        /* the old value made a value of the wider type: a signed one widens,
+         * an unsigned one is whole already */
+        if (!ty->is_unsigned) {
+            emit(0x93407C00u | ((uint32_t)dst << 5) | (uint32_t)dst); /* sxtw dst, dst */
+        }
+    }
+    int64_t d;
+    if (!cut && fold_int(node->rhs, &d) && e_binop_imm(node->kind, ty, dst, d)) {
+        /* in the instruction */
+        return;
+    }
+    int t = take_scratch2(keep, keep2);
+    gen_expr_r(node->rhs, t, true);
+    e_binop_reg(node->kind, ot, dst, t);
+    give_scratch();
+    if (cut) {
+        emit(0x2A0003E0u | ((uint32_t)dst << 16) | (uint32_t)dst); /* mov wd, wm */
+        canon_narrow(ty, dst);
+    }
+}
+
 static void gen_compound_assign(Node *node, int dst, bool used) {
     Node *lhs = node->lhs;
     Type *ty = node->ty;
@@ -7989,15 +8069,7 @@ static void gen_compound_assign(Node *node, int dst, bool used) {
         /* the old value is in the register, and the new one is made there:
          * the operation reads the register before it writes it */
         int r = lhs->var->reg;
-        int64_t d;
-        if (fold_int(node->rhs, &d) && e_binop_imm(node->kind, ty, r, d)) {
-            /* in the instruction */
-        } else {
-            int t = take_scratch(r);
-            gen_expr_r(node->rhs, t, true);
-            e_binop_reg(node->kind, ty, r, t);
-            give_scratch();
-        }
+        compound_op(node, ty, r, r, -1);
         if (used && dst != r) {
             e_mov_typed(ty, dst, r);
         }
@@ -8006,15 +8078,7 @@ static void gen_compound_assign(Node *node, int dst, bool used) {
     int rb = reg_deref_base(lhs, &off);
     if (rb >= 0) {
         gen_load_at(lhs->ty, rb, off, dst);
-        int64_t d;
-        if (fold_int(node->rhs, &d) && e_binop_imm(node->kind, ty, dst, d)) {
-            /* in the instruction */
-        } else {
-            int t = take_scratch(dst);
-            gen_expr_r(node->rhs, t, true);
-            e_binop_reg(node->kind, ty, dst, t);
-            give_scratch();
-        }
+        compound_op(node, ty, dst, dst, rb);
         gen_store_at(ty, rb, off, dst);
         return;
     }
@@ -8034,23 +8098,9 @@ static void gen_compound_assign(Node *node, int dst, bool used) {
         gen_addr_off(lhs, a, &off);
         gen_load_at(lhs->ty, a, off, dst);
     }
-    int64_t c;
-    if (fold_int(node->rhs, &c) && e_binop_imm(node->kind, ty, dst, c)) {
-        /* in the instruction */
-    } else {
-        /* the place, when it is in a register, and the old value are both in
-         * use at the operation */
-        int held[2];
-        int nheld = 0;
-        held[nheld++] = dst;
-        if (a >= 0) {
-            held[nheld++] = a;
-        }
-        int t = take_scratch_n(held, nheld);
-        gen_expr_r(node->rhs, t, true);
-        e_binop_reg(node->kind, ty, dst, t);
-        give_scratch();
-    }
+    /* the place, when it is in a register, and the old value are both in
+     * use at the operation */
+    compound_op(node, ty, dst, dst, a);
     if (base) {
         gen_store_at(ty, R_X29, off, dst);
     } else if (lhs->kind == ND_VAR) {
