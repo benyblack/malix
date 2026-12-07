@@ -178,11 +178,17 @@ def main() -> int:
               % len(names), flush=True)
         dt.make_disk(disk_img, parts, tree=tree, size_mib=1024)
 
-        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024)
+        # The image has no time of its own in it, and its clock reads 1970
+        # unless the command line names an epoch: configure refuses to build
+        # in a clock behind the files of the package, so the host's time is
+        # given as the loader gives it
+        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024,
+                                  cmdline="epoch=%d" % int(time.time()))
         print("[test-software] Booting Malix with the toolchain and the sources on the disk...",
               flush=True)
         boot = sess.read_until("malix:/# ", timeout=20.0)
         assert "[ext2]" in boot, f"The disk was not mounted:\n{boot}"
+        assert "[time] wall clock from the command line: epoch=" in boot, boot[-3000:]
         sess.check_kernel_log("the boot")
 
         for name in names:

@@ -4,6 +4,7 @@
 #include "gic.h"
 #include "input.h"
 #include "proc.h"
+#include "kprintf.h"
 #include "kstring.h"
 #include "smp.h"
 #include "spinlock.h"
@@ -14,6 +15,47 @@ static volatile uint64_t g_ticks;
 /* the monotonic counter where it stood when the timer started: the wall
  * clock's zero, see timer_walltime_ns */
 static uint64_t g_mono0;
+
+#ifndef BUILD_EPOCH
+#define BUILD_EPOCH 1700000000UL
+#endif
+
+/* Where the wall clock counts from: the build's epoch, or the seconds the
+ * loader names on the command line, epoch=<seconds>, a word of its own.  An
+ * image has no time of its own in it, so that two builds of one tree are
+ * the same file; the loader knows the time of the day, and make run and
+ * the window of a Mac give it.  The build by Malix's own compiler sets no
+ * epoch: booted without one on the command line, its clock counts from
+ * 1970. */
+static uint64_t wall_epoch = BUILD_EPOCH;
+static bool     epoch_from_cmdline;
+
+static void read_epoch(void) {
+    const char *s = g_board.cmdline;
+    while (*s != '\0') {
+        while (*s == ' ') {
+            s++;
+        }
+        if (strncmp(s, "epoch=", 6) == 0) {
+            const char *p = s + 6;
+            uint64_t v = 0;
+            bool any = false;
+            while (*p >= '0' && *p <= '9' && v <= (~0UL - 9U) / 10U) {
+                v = v * 10U + (uint64_t)(*p - '0');
+                any = true;
+                p++;
+            }
+            if (any && (*p == ' ' || *p == '\0')) {
+                wall_epoch = v;
+                epoch_from_cmdline = true;
+            }
+            return;
+        }
+        while (*s != ' ' && *s != '\0') {
+            s++;
+        }
+    }
+}
 
 static inline uint64_t read_cntfrq(void) {
     uint64_t v;
@@ -58,6 +100,14 @@ void timer_init(void) {
         freq = 62500000UL;
     }
     tick_interval = freq / TIMER_HZ;
+    read_epoch();
+    if (epoch_from_cmdline) {
+        kprintf("[time] wall clock from the command line: epoch=%lu\n", (unsigned long)wall_epoch);
+    } else if (BUILD_EPOCH == 0) {
+        kprintf("[time] wall clock from 1970: the build set no epoch and the command line names none\n");
+    } else {
+        kprintf("[time] wall clock from the build's epoch: %lu\n", (unsigned long)BUILD_EPOCH);
+    }
     g_ticks = 0;
     g_mono0 = timer_mono_ns();
 
@@ -103,10 +153,6 @@ uint64_t timer_uptime_ms(void) {
 
 /* --- Nanosecond clocks & fast PRNG --- */
 
-#ifndef BUILD_EPOCH
-#define BUILD_EPOCH 1700000000UL
-#endif
-
 uint64_t timer_mono_ns(void) {
     uint64_t pct = read_cntpct();
     uint64_t frq = read_cntfrq();
@@ -120,7 +166,7 @@ uint64_t timer_mono_ns(void) {
  * made from it a moment before, where a time to the second could not. */
 uint64_t timer_walltime_ns(void) {
     uint64_t since = g_mono0 ? timer_mono_ns() - g_mono0 : 0;
-    return BUILD_EPOCH * 1000000000UL + since;
+    return wall_epoch * 1000000000UL + since;
 }
 
 uint64_t timer_walltime_s(void) {

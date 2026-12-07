@@ -460,9 +460,11 @@ test-vm-full:
 test-reboot-host: $(KERNEL_ELF)
 	python3 scripts/test_reboot_host.py $(KERNEL_ELF)
 
+# The image has no time of its own in it: the kernel's clock counts from the
+# epoch the command line names, so QEMU is given the time of now
 run: $(KERNEL_ELF)
 	@echo "Booting Malix in QEMU (Ctrl-A then X to exit, or run 'poweroff')..."
-	$(QEMU) $(QEMU_FLAGS) -kernel $(KERNEL_ELF)
+	$(QEMU) $(QEMU_FLAGS) -kernel $(KERNEL_ELF) -append "epoch=$(shell date +%s)"
 
 test: $(KERNEL_ELF)
 	python3 scripts/smoke_test.py $(KERNEL_ELF)
