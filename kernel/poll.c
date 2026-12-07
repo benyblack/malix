@@ -144,9 +144,9 @@ int poll_block(uint64_t deadline_tick, uint64_t *gen0_inout) {
     spin_unlock_irqrestore(&poll_gen_lk, daif);
     /* Re-check under proc_lock: a waker (gen_lk -> proc_lock) that ran
      * between the unlock above and here has already bumped the generation,
-     * so no wakeup can be lost across this window.  proc_lock MUST be
-     * acquired with interrupts enabled: the swtch handoff to the scheduler
-     * relies on intena to restore them after the switch. */
+     * so no wakeup can be lost across this window.  The lock is taken with
+     * the counting kind, spin_lock: a sleep crosses the switch with the
+     * count of the locks held (the note in proc.h). */
     proc_lock_take();
     if (poll_gen != *gen0_inout) {
         *gen0_inout = poll_gen;

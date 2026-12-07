@@ -11,8 +11,13 @@ a network and runs netstress against a partner on the host:
      from the handler of CPU 0;
   2. numbered records over UDP, four at a time, where a record that comes
      twice or broken can only be the receive queue taken by two CPUs at once;
+  3. four processes sending on one socket at once, a round at a time: every
+     record must come once, and whole, which takes the numbers of the
+     socket's segments to be handed out by one CPU at a time;
+  4. four processes connecting at once, round after round: each must get a
+     port of its own, and its line echoed back;
 
-and then both again on four CPUs.
+and then all of it again on four CPUs.
 
 The exchange keeps inside what the stack gives (a socket holds 8 KiB, and
 nothing is retransmitted): the echo is in lock step, a burst goes when the
@@ -20,7 +25,8 @@ last one came back, and the sink and the records go no further than the
 guest's word that they were taken.
 
     python3 scripts/test_net_stress.py <build/malix.elf> [--seconds 6]
-           [--records 2000] [--timeout 60] [--diagnose]
+           [--records 2000] [--procs 4] [--fanout-records 100] [--rounds 150]
+           [--timeout 60] [--diagnose]
 """
 
 import argparse
@@ -43,6 +49,14 @@ import zlib
 REC_MAGIC = 0x53545231
 REC_HDR = struct.Struct("<IIHHI")
 SEQ_END = 0xFFFFFFFF
+
+# A record of the fanout: the magic, who sends, its number, the length of
+# the payload, the payload's sum.  One segment of the socket (a write of a
+# socket goes 256 bytes at a time), so that what several processes send at
+# once interleaves by the record, never in one.
+FAN_MAGIC = 0x314E4146
+FAN_HDR = struct.Struct("<IIIII")
+FAN_RECORD = 256
 
 # The guest sends the echo back in pieces of this many bytes.  A read of a
 # socket gives 256 bytes at a time, so a chunk is two pieces.
@@ -102,11 +116,16 @@ class Partner:
         self.echo_port = self.echo_srv.getsockname()[1]
         self.sink_port = self.sink_srv.getsockname()[1]
         self.udp_port = self.udp_srv.getsockname()[1]
+        self.fanout_srv = self._listen()
+        self.clients_srv = self._listen()
+        self.fanout_port = self.fanout_srv.getsockname()[1]
+        self.clients_port = self.clients_srv.getsockname()[1]
 
     def close_tcp(self):
         """The exchange's connections and servers: what a thread may be
         waiting on."""
-        for name in ("echo_conn", "sink_conn", "echo_srv", "sink_srv"):
+        for name in ("echo_conn", "sink_conn", "fanout_conn",
+                     "echo_srv", "sink_srv", "fanout_srv", "clients_srv"):
             s = getattr(self, name, None)
             if s is not None:
                 try:
@@ -116,7 +135,7 @@ class Partner:
 
     def close(self):
         self.close_tcp()
-        for name in ("echo_srv", "sink_srv", "udp_srv"):
+        for name in ("echo_srv", "sink_srv", "udp_srv", "fanout_srv", "clients_srv"):
             s = getattr(self, name, None)
             if s is not None:
                 try:
@@ -266,6 +285,71 @@ class Partner:
         return count
 
 
+    def fanout(self, procs, records):
+        """`procs` processes send `records` each on one socket, let go
+        together a round at a time.  Every record is echoed as it comes, and
+        must come once and whole."""
+        conn, _ = self.fanout_srv.accept()
+        self.fanout_conn = conn
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(self.timeout)
+        want = procs * records
+        buf = bytearray()
+        seen = set()
+        good = again = broken = 0
+        while good + again + broken < want:
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= FAN_RECORD:
+                rec = bytes(buf[:FAN_RECORD])
+                del buf[:FAN_RECORD]
+                conn.sendall(rec)
+                magic, who, seq, length, crc = FAN_HDR.unpack_from(rec)
+                if (magic != FAN_MAGIC or who >= procs or seq >= records
+                        or length != FAN_RECORD - FAN_HDR.size
+                        or zlib.crc32(rec[FAN_HDR.size:]) != crc):
+                    broken += 1
+                elif (who, seq) in seen:
+                    again += 1
+                else:
+                    seen.add((who, seq))
+                    good += 1
+        return dict(good=good, again=again, broken=broken, want=want)
+
+    def clients(self, procs, rounds):
+        """The server the clients come to: each is echoed its line, and
+        closed."""
+        srv = self.clients_srv
+        srv.settimeout(self.timeout)
+        came = 0
+        for round_no in range(rounds):
+            conns = []
+            for i in range(procs):
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    raise Failure(f"round {round_no}: {i} of {procs} connections came, "
+                                  f"then none for {self.timeout:.0f} s")
+                conns.append(conn)
+            for conn in conns:
+                conn.settimeout(self.timeout)
+                line = bytearray()
+                while not line.endswith(b"\n"):
+                    chunk = conn.recv(256)
+                    if not chunk:
+                        break
+                    line += chunk
+                conn.sendall(bytes(line))
+                conn.close()
+                came += 1
+        return came
+
+
 class Console:
     """A machine started with `cmd`, on its serial console.  A thread of its
     own keeps reading the console, so that nothing is lost while the host is
@@ -354,6 +438,8 @@ COUNT = {
     "echo": re.compile(r" (\d+) bytes in (\d+) pieces$"),
     "sink": re.compile(r" (\d+) bytes crc ([0-9a-f]{8})$"),
     "udp": re.compile(r" (\d+) records, (\d+) again, (\d+) broken, (\d+) stray, (\d+) lost$"),
+    "fanout": re.compile(r" (\d+) records by (\d+) processes, (\d+) came back$"),
+    "clients": re.compile(r" (\d+) rounds of (\d+): (\d+) failed of (\d+)$"),
 }
 
 
@@ -428,6 +514,7 @@ def read_count(sess, mode, timeout, start):
             m = COUNT[mode].search(rest)
             if m:
                 return m.groups()
+            raise Failure(f"netstress {mode}{rest}")
         if "[KERNEL PANIC]" in sess.text(start):
             raise Failure("the kernel panicked:\n" + sess.text(start)[-1500:])
         if time.monotonic() > deadline:
@@ -501,6 +588,32 @@ def gateway_of(boot):
     return m.group(1) if m else None
 
 
+def phase_fanout(sess, partner, procs, records, timeout):
+    """Several processes on one socket at once: each record once, and whole."""
+    start = len(sess.text())
+    sess.send(f"netstress fanout {partner.host} {partner.fanout_port} {procs} {records} &")
+    got = while_watching(sess, start, lambda: partner.fanout(procs, records), timeout)
+    total, each, back = (int(x) for x in read_count(sess, "fanout", timeout, start))
+    check(got["broken"] == 0, f"{got['broken']} records came broken, of {got['want']}")
+    check(got["again"] == 0, f"{got['again']} records came twice, of {got['want']}")
+    check(got["good"] == got["want"], f"{got['good']} records came once, and {got['want']} went")
+    check(back == total == got["want"],
+          f"the guest had {back} of {total} back, and the host echoed {got['want']}")
+    return f"{each} processes sent {total} records on one socket: each came once, and whole"
+
+
+def phase_clients(sess, partner, procs, rounds, timeout):
+    """Several processes connecting at once, round after round."""
+    start = len(sess.text())
+    sess.send(f"netstress clients {partner.host} {partner.clients_port} {procs} {rounds} &")
+    came = while_watching(sess, start, lambda: partner.clients(procs, rounds), timeout)
+    did, each, failed, tried = (int(x) for x in read_count(sess, "clients", timeout, start))
+    check(failed == 0 and tried == procs * rounds,
+          f"{failed} of {tried} connections failed ({did} rounds of {each})")
+    check(came == tried, f"the host took {came} connections, and the guest made {tried}")
+    return f"{did} rounds of {each} connecting at once: {came} connections, each echoed its line"
+
+
 def run_on(sess, cpus, args):
     """Every phase on a machine that is starting, and its poweroff.  True
     when all held.  With no `host` given, the gateway of the boot is the
@@ -520,14 +633,18 @@ def run_on(sess, cpus, args):
         partner.open()
 
         phases = [
-            ("echo and sink at once",
+            ("echo", "echo and sink at once",
              lambda: phase_tcp(sess, partner, args.seconds, args.timeout)),
-            ("records over UDP",
+            ("records", "records over UDP",
              lambda: phase_udp(sess, partner, args.records, args.timeout)),
+            ("fanout", "processes on one socket",
+             lambda: phase_fanout(sess, partner, args.procs, args.fanout_records, args.timeout)),
+            ("clients", "processes connecting at once",
+             lambda: phase_clients(sess, partner, args.procs, args.rounds, args.timeout)),
         ]
-        if args.only:
-            phases = [ph for ph in phases if args.only in ph[0]]
-        for name, run in phases:
+        for key, name, run in phases:
+            if args.only and args.only != key:
+                continue
             try:
                 print(f"[pass] {cpus} CPUs, {name}: {run()}")
             except (Failure, OSError) as e:
@@ -567,9 +684,13 @@ def main() -> int:
     ap.add_argument("--pace", type=float, default=1.0, help="what the sleeps are multiplied by")
     ap.add_argument("--seconds", type=float, default=6.0, help="how long the echo goes")
     ap.add_argument("--records", type=int, default=2000, help="how many records go over UDP")
+    ap.add_argument("--procs", type=int, default=4, help="how many processes share a socket or connect at once")
+    ap.add_argument("--fanout-records", type=int, default=250, help="how many records each of them sends")
+    ap.add_argument("--rounds", type=int, default=60, help="how many rounds of connections go")
     ap.add_argument("--timeout", type=float, default=60.0, help="how long a wait may be")
     ap.add_argument("--diagnose", action="store_true", help="go on after a phase that did not hold")
-    ap.add_argument("--only", choices=["echo", "records"], help="one phase on its own")
+    ap.add_argument("--only", choices=["echo", "records", "fanout", "clients"],
+                    help="one phase on its own")
     ap.add_argument("--dump", help="write what crossed the network to this file, as tcpdump does")
     ap.add_argument("--cpus", type=int, nargs="*", default=[2, 4], help="the boots to make")
     args = ap.parse_args()
