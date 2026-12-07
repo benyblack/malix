@@ -7,11 +7,18 @@
 #include "pci.h"
 #include "poll.h"
 #include "proc.h"
+#include "smp.h"
 #include "spinlock.h"
 #include "timer.h"
 #include "virtio_net.h"
 
 static struct spinlock net_lock = SPINLOCK_INIT;
+
+/* True while the CPU this runs on holds net_lock: each way of taking it
+ * says which CPU did. */
+static bool net_lock_held_by_me(void) {
+    return net_lock.owner_cpu == (int)smp_cpu_id();
+}
 
 /* Default QEMU user-mode SLIRP IPv4 config (fallback when DHCP is unavailable) */
 #define NET_LOCAL_IP    IPV4_ADDR(10, 0, 2, 15)
@@ -210,10 +217,6 @@ static uint32_t dhcp_rx_len;
 static int      dhcp_chan;
 static bool     dhcp_active;
 
-/* Set while a frame is being received, with net_lock held: an answer made
- * to it must not wait for an address (arp_resolve) */
-static bool     net_in_rx;
-
 static uint64_t net_now_ms(void) {
     uint64_t freq = 0, cnt = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
@@ -348,7 +351,7 @@ static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
      * frames under the lock it holds, for a tick that never comes to end
      * it.  The address is asked for and the answer is dropped: the next
      * packet finds the address, or asks again. */
-    if (net_in_rx) {
+    if (net_lock_held_by_me()) {
         send_arp(1, hop_ip, bcast);
         return false;
     }
@@ -790,19 +793,11 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
     }
 }
 
-/* The frame is dealt with: the lock is let go, and with it the mark that an
- * answer to the frame must not wait for an address */
-static void net_rx_done(uint64_t daif) {
-    net_in_rx = false;
-    spin_unlock_irqrestore(&net_lock, daif);
-}
-
 void net_rx_frame(const uint8_t *frame, size_t len) {
     if (len < sizeof(struct eth_hdr)) {
         return;
     }
     uint64_t daif = spin_lock_irqsave(&net_lock);
-    net_in_rx = true;
     const struct eth_hdr *eth = (const struct eth_hdr *)frame;
     uint16_t etype = ntohs(eth->ethertype);
     const uint8_t *payload = frame + sizeof(struct eth_hdr);
@@ -810,23 +805,23 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
 
     if (etype == ETH_TYPE_ARP) {
         handle_arp(payload, plen);
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     if (etype != ETH_TYPE_IPV4 || plen < sizeof(struct ipv4_hdr)) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
     const struct ipv4_hdr *ip = (const struct ipv4_hdr *)payload;
     uint32_t ihl = (uint32_t)(ip->ver_ihl & 0x0FU) * 4U;
     if ((ip->ver_ihl >> 4) != 4 || ihl < sizeof(struct ipv4_hdr) || ihl > plen) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     uint16_t ip_len = ntohs(ip->total_len);
     if (ip_len < ihl || ip_len > plen) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
@@ -835,7 +830,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     arp_learn(src_ip, eth->src);
 
     if (dst_ip != my_ip && dst_ip != 0xFFFFFFFFU && !dhcp_active) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
@@ -850,7 +845,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
         handle_udp(src_ip, l4, l4_len, ip);
     }
     net_reap_closed();
-    net_rx_done(daif);
+    spin_unlock_irqrestore(&net_lock, daif);
 }
 
 /* Parse a DHCP reply; returns the message type (0 on malformed/xid mismatch) */
