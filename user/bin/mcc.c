@@ -2476,8 +2476,18 @@ struct Obj {
                              were declared, the parameters first */
     bool no_reg_vars;     /* an __asm__ of the function clobbers a register
                              that a local could live in */
-    bool can_inline;     /* a call of this function is made in the caller */
+    bool can_inline;     /* small enough: a call of this function is made in
+                            the caller as it is read */
     long inline_cost;    /* what the body costs where it is made */
+    bool inline_shape;   /* of what is made inline: scalars in and out, no
+                            __asm__ and no va_list */
+    bool make_once;      /* one call is left to it, and it is made there */
+    long ncalls;         /* the calls of it left in the file, once it was
+                            read whole */
+    long nrefs;          /* the places its name is in, those calls too */
+    bool is_ret_marker;  /* the local a function made inline is returned
+                            through: of no frame, the same one where the body
+                            is made again */
     bool was_inlined;    /* a call of this function was made in a caller */
     bool inlined_away;   /* a static function no call is left to, nor any
                             address: nothing of it is written */
@@ -4467,24 +4477,25 @@ static Node *compound_literal(Token **rest, Token *t, Type *ty, Token *start) {
 
 static void plan_registers(Obj *fn);
 static int64_t saved_locals_bytes(Obj *fn);
+static void lay_out_frame(Obj *fn);
 
 /* ================= inlining ================= */
 
 static bool is_register_type(Type *ty);
 static char *uniq_label(char *prefix);
 
-/* A call of a small static function is made where it is: the body of the
- * function, read whole before this one came to the call, with variables of
- * its own among the caller's, each parameter bound to its argument, and
- * every return going to the end of the whole, where the value waited for
- * is.  What the body costs is estimated in instructions of the code the
- * generator makes of it, after the calls in it were made; a function that
- * costs more than INLINE_MAX_COST keeps its calls. */
+/* A static function is made where it is called: the body of the function,
+ * with variables of its own among the caller's, each parameter bound to its
+ * argument, and every return going to the end of the whole, where the value
+ * waited for is.  Two kinds of function are.  A small one, at every call,
+ * read whole before the caller came to it.  And one that a single call is
+ * left to once the whole file was read: the body moves to the one place it
+ * came from.  What a body costs is estimated in instructions of the code the
+ * generator makes of it, after the calls in it were made.  Of a function
+ * that nothing is left to (no call, no address, no name in data) nothing is
+ * written. */
 
 #define INLINE_MAX_COST 24
-
-static bool tu_has_asm; /* an __asm__ anywhere in the file: a name in one
-                           is not seen here */
 
 typedef struct InlineVar {
     Obj *from, *to;
@@ -4510,7 +4521,6 @@ typedef struct InlineParam {
     Obj *param;
     Node *arg;
     Obj *temp;
-    bool kept;
 } InlineParam;
 
 typedef struct Inl {
@@ -4577,11 +4587,12 @@ static bool body_inlineable(Node *n) {
     return true;
 }
 
-/* Whether the calls of a function are made in their callers, and what its
- * body costs where it is made: said when the function is read whole, so
- * that a function never comes to be made in itself.  A static function of
- * scalar parameters, eight at the most, that returns a scalar or nothing,
- * has no __asm__ and no va_list, and costs at most INLINE_MAX_COST. */
+/* Whether a function is of what is made inline, and what its body costs
+ * where it is made: said when the function is read whole, so that it never
+ * comes to be made in itself (a call of it inside its own body was read
+ * before this was said).  A static function of scalar parameters, eight at
+ * the most, that returns a scalar or nothing, and has no __asm__ and no
+ * va_list; small enough, its calls are made as they are read. */
 static void plan_inline(Obj *fn) {
     Type *ft = fn->ty;
     fn->can_inline = false;
@@ -4596,8 +4607,15 @@ static void plan_inline(Obj *fn) {
         }
     }
     fn->inline_cost = cost_of(fn->fn_body);
+    fn->inline_shape = true;
     fn->can_inline = fn->inline_cost <= INLINE_MAX_COST;
 }
+
+/* the function a call is made in once the whole file was read, and the end
+ * of its locals: what is made for it goes there, and its frame is laid out
+ * again when the call is made */
+static Obj *late_fn;
+static Obj *late_tail;
 
 /* a local of the function made inline as one of the caller's: of the same
  * type, come to in the same ways, and in no scope, so that it is nobody's
@@ -4606,6 +4624,15 @@ static Obj *inline_local(char *name, Type *ty, bool addr_taken) {
     Obj *v = new_var(name, ty, true);
     v->is_volatile = ty->is_volatile;
     v->addr_taken = addr_taken;
+    if (late_fn) {
+        if (late_tail) {
+            late_tail->next = v;
+        } else {
+            late_fn->locals = v;
+        }
+        late_tail = v;
+        return v;
+    }
     place_in_frame(v);
     v->next = locals;
     locals = v;
@@ -4626,7 +4653,7 @@ static int param_of(Inl *in, Obj *o) {
  * on: the local the parameter's argument was put in, or a copy of its own
  * made once */
 static Obj *map_var(Inl *in, Obj *o) {
-    if (!o->is_local) {
+    if (!o->is_local || o->is_ret_marker) {
         return o;
     }
     int i = param_of(in, o);
@@ -4804,7 +4831,8 @@ static void var_uses(Node *n, Obj *v, long *uses, bool *modified) {
 
 /* The call of a function that is made inline, as an expression: a block of
  * statements, the arguments put where the parameters were and then the body,
- * whose value is the local what was returned went into. */
+ * whose value is what was returned, written where the value of the call
+ * goes. */
 static Node *try_inline(Obj *fn, Node *call) {
     Token *tok = call->tok;
     Type *rt = fn->ty->ret;
@@ -4827,7 +4855,6 @@ static Node *try_inline(Obj *fn, Node *call) {
         Node *value = NULL;
         if (uses == 0) {
             /* read by nobody: made for what it does, if anything */
-            p->kept = true;
             if (p->arg && !plain_arg(p->arg)) {
                 value = p->arg;
             }
@@ -4850,6 +4877,7 @@ static Node *try_inline(Obj *fn, Node *call) {
          * for nothing is kept in it; the returns write where the value of the
          * call goes (gen_expr_r, ND_COMPOUND). */
         in->ret = new_var((char *)".L.inl.ret", rt, true);
+        in->ret->is_ret_marker = true;
     }
     Node *body = clone_in(in, fn->fn_body->body, true);
     fn->was_inlined = true;
@@ -5036,25 +5064,7 @@ static void declaration(Token **rest, Token *t,
              * function is read, and one that does keeps no slot: the frame is
              * laid out again for the others. */
             plan_registers(fn);
-            /* The frame, from the bottom: the saved fp/lr, the callee-saved
-             * registers the locals live in above them, and the slots of the
-             * other locals above those. */
-            locals_total = 16 + saved_locals_bytes(fn);
-            for (Obj *v = fn->locals; v; v = v->next) {
-                if (v->reg < 0) {
-                    place_in_frame(v);
-                }
-            }
-            if (ty->is_varargs) {
-                /* the unnamed arguments arrive in x0..x7: their slots, 8
-                 * bytes each, sit at the top of the frame for va_arg */
-                fn->va_area_off = align_to(locals_total, 8);
-                locals_total = fn->va_area_off + 64;
-            }
-            cur_fn->frame_size = align_to(locals_total, 16);
-            if (cur_fn->frame_size < 16) {
-                cur_fn->frame_size = 16;
-            }
+            lay_out_frame(fn);
             leave_scope();
             /* resolve gotos */
             for (struct GotoRef *g = gotos; g; g = g->next) {
@@ -9416,7 +9426,6 @@ static void count_uses_1(Node *n, int weight) {
     }
     if (n->kind == ND_ASM) {
         body_has_asm = true;
-        tu_has_asm = true;
     }
     if (n->kind == ND_FOR || n->kind == ND_DO) {
         weight++; /* what is in a loop is come to as often as the loop turns */
@@ -9554,6 +9563,154 @@ static int64_t saved_locals_bytes(Obj *fn) {
         }
     }
     return align_to(n * 8, 16);
+}
+
+/* The frame, from the bottom: the saved fp/lr, the callee-saved registers the
+ * locals live in above them, and the slots of the other locals above those.
+ * Made when the function is read whole, and made again when a call in it is
+ * made inline after that. */
+static void lay_out_frame(Obj *fn) {
+    locals_total = 16 + saved_locals_bytes(fn);
+    for (Obj *v = fn->locals; v; v = v->next) {
+        if (v->reg < 0) {
+            place_in_frame(v);
+        }
+    }
+    if (fn->ty->is_varargs) {
+        /* the unnamed arguments arrive in x0..x7: their slots, 8 bytes each,
+         * sit at the top of the frame for va_arg */
+        fn->va_area_off = align_to(locals_total, 8);
+        locals_total = fn->va_area_off + 64;
+    }
+    fn->frame_size = align_to(locals_total, 16);
+    if (fn->frame_size < 16) {
+        fn->frame_size = 16;
+    }
+}
+
+/* ---- what one call is left to ---- */
+
+/* A function that one call is left to, once the small ones were made in
+ * their callers, is made there, whatever it costs up to INLINE_ONCE_COST: the
+ * body moves to the one place it came from, and the call, the way there and
+ * back, and the frame of its own are what is saved.  A function that anything
+ * else comes to (a second call, its address, a name in data) stays as it is,
+ * and one that comes to itself.  A body that took another in costs what the
+ * two make together, and past INLINE_ONCE_COST it is not moved. */
+#define INLINE_ONCE_COST 80
+
+/* how many calls of every function are left in the bodies of the file, and
+ * in how many places its name otherwise is */
+static void count_calls(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_VAR && n->var->is_function) {
+            n->var->nrefs++;
+        }
+        if (n->kind == ND_CALL && n->lhs->kind == ND_VAR && n->lhs->var->is_function) {
+            n->lhs->var->ncalls++;
+        }
+        count_calls(n->lhs);
+        count_calls(n->rhs);
+        count_calls(n->cond);
+        count_calls(n->then_s);
+        count_calls(n->els);
+        count_calls(n->init);
+        count_calls(n->inc);
+        count_calls(n->body);
+        count_calls(n->args);
+    }
+}
+
+/* The body of a function read whole, the calls in it made where the function
+ * called is made in its only caller; whether one was.  A function does not
+ * come to be made in itself.  What was made is not gone into in this walk:
+ * a call that came there is counted first, and made in the next one. */
+static bool inline_singles_in(Obj *owner, Node *n) {
+    bool made = false;
+    for (; n; n = n->next) {
+        if (n->kind == ND_CALL && n->lhs->kind == ND_VAR && n->lhs->var->make_once &&
+            n->lhs->var != owner) {
+            Obj *fn = n->lhs->var;
+            Node *next = n->next;
+            Node *inl = try_inline(fn, n);
+            /* what was made stands where the call was: one expression in the
+             * place of another, in whatever lists it is */
+            *n = *inl;
+            n->next = next;
+            made = true;
+            continue;
+        }
+        made = inline_singles_in(owner, n->lhs) || made;
+        made = inline_singles_in(owner, n->rhs) || made;
+        made = inline_singles_in(owner, n->cond) || made;
+        made = inline_singles_in(owner, n->then_s) || made;
+        made = inline_singles_in(owner, n->els) || made;
+        made = inline_singles_in(owner, n->init) || made;
+        made = inline_singles_in(owner, n->inc) || made;
+        made = inline_singles_in(owner, n->body) || made;
+        made = inline_singles_in(owner, n->args) || made;
+    }
+    return made;
+}
+
+/* a function read whole whose body took in another: which locals live in a
+ * register and where the others are, are found again, the new among the old */
+static void replan(Obj *fn) {
+    for (Obj *v = fn->locals; v; v = v->next) {
+        v->nuses = 0;
+        v->reg = -1;
+    }
+    plan_registers(fn);
+    lay_out_frame(fn);
+}
+
+/* In every function read whole, the calls of the functions one call is left
+ * to.  Again while one was made: a function made in another may have brought
+ * the one call left to a third, which is made where it is now. */
+static void inline_singles(void) {
+    for (;;) {
+        for (Obj *g = all_globals; g; g = g->next) {
+            g->ncalls = g->nrefs = 0;
+            g->make_once = false;
+        }
+        for (Obj *g = all_globals; g; g = g->next) {
+            if (g->is_function && g->is_definition) {
+                count_calls(g->fn_body);
+            }
+        }
+        for (Obj *g = all_globals; g; g = g->next) {
+            if (g->is_function && g->is_definition && g->is_static && g->inline_shape &&
+                !g->referenced && g->ncalls == 1 && g->nrefs == 1 &&
+                g->inline_cost <= INLINE_ONCE_COST) {
+                g->make_once = true;
+            }
+        }
+        bool made = false;
+        for (Obj *g = all_globals; g; g = g->next) {
+            if (!g->is_function || !g->is_definition) {
+                continue;
+            }
+            late_fn = g;
+            late_tail = NULL;
+            for (Obj *v = g->locals; v; v = v->next) {
+                late_tail = v;
+            }
+            if (inline_singles_in(g, g->fn_body)) {
+                replan(g);
+                /* The body costs what it is now, with what it took in, and is
+                 * not moved again in this pass: were every body to go on
+                 * growing and moving, a chain of such functions would be
+                 * walked whole for each of them. */
+                g->inline_cost = cost_of(g->fn_body);
+                g->make_once = false;
+                made = true;
+            }
+        }
+        late_fn = NULL;
+        if (!made) {
+            break;
+        }
+    }
 }
 
 /* The branches a function's code left open, now that its labels are all
@@ -9867,15 +10024,8 @@ static void compile_unit(char *src_path, char *obj_path) {
     root = preprocess(root);
     parse_program(root);
 
-    /* What functions are still come to: called, by their address, or named
-     * in the initial values of data.  A static function whose every call
-     * was made in its callers, and that no __asm__ in the file may name, is
-     * not made at all. */
-    for (Obj *g = all_globals; g; g = g->next) {
-        if (g->is_function && g->is_definition) {
-            mark_fn_refs(g->fn_body);
-        }
-    }
+    /* What functions the initial values of data name: one of them stays,
+     * whatever its calls came to. */
     for (Obj *g = all_globals; g; g = g->next) {
         for (Reloc *r = g->init_relocs; r; r = r->next) {
             if (r->target->is_function) {
@@ -9883,9 +10033,23 @@ static void compile_unit(char *src_path, char *obj_path) {
             }
         }
     }
+
+    /* the calls left, of the functions one call is left to */
+    inline_singles();
+
+    /* What functions are still come to: called, by their address, or named
+     * in the initial values of data (an __asm__ cannot name one: a symbol
+     * goes through an operand, which is an address taken).  A static function
+     * whose every call was made in its callers is not made at all, main
+     * excepted, for the start of the program comes to it. */
+    for (Obj *g = all_globals; g; g = g->next) {
+        if (g->is_function && g->is_definition) {
+            mark_fn_refs(g->fn_body);
+        }
+    }
     for (Obj *g = all_globals; g; g = g->next) {
         if (g->is_function && g->is_definition && g->is_static && g->was_inlined &&
-            !g->referenced && !tu_has_asm) {
+            !g->referenced && strcmp(g->name, "main") != 0) {
             g->inlined_away = true;
         }
     }

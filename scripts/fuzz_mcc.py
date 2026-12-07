@@ -46,7 +46,8 @@ def run(cmd, timeout=240):
 def one(args, seed):
     src = os.path.join(WORK, "s%d.c" % seed)
     subprocess.run([sys.executable, "scripts/gen_mcc_expr.py", str(seed), "-o", src,
-                    "--statements", str(args.statements)], cwd=ROOT, check=True)
+                    "--statements", str(args.statements)], cwd=ROOT, check=True,
+                   capture_output=True)
     gno = src[:-2] + ".gnu.o"
     mco = src[:-2] + ".mcc.o"
     c, _, err = run(GCC + [src, "-o", gno])
@@ -61,8 +62,16 @@ def one(args, seed):
                                 "-o", obj[:-2]])
         if c:
             return seed, "LINK", err[-800:]
-    a = subprocess.run([gno[:-2]], capture_output=True, timeout=120)
-    b = subprocess.run([mco[:-2]], capture_output=True, timeout=120)
+    try:
+        a = subprocess.run([gno[:-2]], capture_output=True, timeout=120)
+        b = subprocess.run([mco[:-2]], capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        # a program too long in the running is the generator's fault, kept
+        # like one that differs
+        keep = os.path.join(args.keep, "%d.c" % seed)
+        with open(keep, "w") as f:
+            f.write(open(src).read())
+        return seed, "DIFFERENT", "kept %s: a program that did not end in 120 s\n" % keep
     if a.returncode != b.returncode or a.stdout != b.stdout:
         keep = os.path.join(args.keep, "%d.c" % seed)
         with open(keep, "w") as f:

@@ -71,6 +71,27 @@ class Gen:
         self.scalars = []
         # whether expressions may call: a leaf function's may not
         self.calls = True
+        # the functions of one call, and the statements not made yet to put
+        # one in: where none is left, each is called where the part ends
+        self.once_left = list(ONCE.keys())
+        self.rng.shuffle(self.once_left)
+        self.once_chance = 0.0
+
+    def once_stmt(self, depth):
+        """a statement with the one call of a function of one call: the value
+        it returns put somewhere, or combined with an expression"""
+        name = self.once_left.pop()
+        text = ONCE[name](self, depth)
+        if name == "o_void":
+            return "%s;" % text
+        longs = [n for n, t in self.scalars if t == "long"]
+        lv = self.pick(longs)
+        r = self.rng.random()
+        if r < 0.5:
+            return "%s = %s;" % (lv, text)
+        if r < 0.75:
+            return "%s %s= %s;" % (lv, self.pick(["+", "-", "^", "|", "*"]), text)
+        return "%s = %s %s (%s);" % (lv, self.operand("long", depth), self.pick(ARITH), text)
 
     def pick(self, seq):
         return self.rng.choice(seq)
@@ -164,8 +185,26 @@ class Gen:
                 "sl", "mk(%s)" % self.arg(depth, "long")])), "long", False
         if r < 0.94:
             return self.typed("long", "fbg(mkw(%s))" % self.arg(depth, "long")), "long", False
-        return self.typed("long", "mk(%s).%s" % (self.arg(depth, "long"),
-                                                 self.pick(["x", "y", "s"]))), "long", False
+        r = self.rng.random()
+        if r < 0.45:
+            return self.typed("long", "mk(%s).%s" % (self.arg(depth, "long"),
+                                                     self.pick(["x", "y", "s"]))), "long", False
+        # small functions of other shapes, made where they are called: a
+        # pointer parameter, parameters changed in the body, a static local,
+        # returns in branches, a local an address is taken of, a loop
+        if r < 0.85:
+            k = self.pick(["fa", "fb", "fc2", "fd", "ff"])
+            if k == "fa":
+                first = _array(self)
+                nargs = 2
+            else:
+                first = None
+                nargs = 1 if k in ("fc2", "fd", "ff") else 2
+            args = [first] if first else []
+            args += [self.arg(depth, "long") for _ in range(nargs - len(args))]
+            return self.typed("long", "%s(%s)" % (k, ", ".join(args))), "long", False
+        return self.typed("long", "fg(%s)" % ", ".join(self.arg(depth, "long") for _ in range(2))), \
+            "long", False
 
     def arg(self, depth, ty):
         """an argument of a type: a read or a constant for the most, and an
@@ -317,6 +356,9 @@ class Gen:
         """one statement"""
         pad = "    " * level
         inner = "    " * (level + 1)
+        if (self.calls and level == 1 and self.once_left and self.once_chance and
+                self.rng.random() < self.once_chance):
+            return self.once_stmt(depth)
         r = self.rng.random()
         if r < 0.34:
             name, ty = self.lvalue()
@@ -388,6 +430,9 @@ class Gen:
                 cases.append(inner + "break;")
             return "switch ((int)(%s) %% %d) {\n%s\n%s}" % (
                 self.expr(depth - 1)[0], max(labels) + 1, ("\n" + inner).join(cases), pad)
+        if r < 0.955:
+            # a call on its own, of a function called for what it does
+            return "fe(%s);" % self.operand("long", depth)
         # a call on its own, of one to twelve arguments made of expressions
         n = self.pick([1, 2, 3, 4, 9, 12])
         fn = {1: "pv1", 2: "pv2", 3: "pv3", 4: "pv4", 9: "pv9", 12: "pv12"}[n]
@@ -405,6 +450,24 @@ class Gen:
 
     def block(self, level, depth, n):
         return "\n".join(self.statement(level, depth) for _ in range(n))
+
+
+# What the one call of a function of one call looks like.  The arguments are
+# reads and constants and expressions without side effects, as everywhere; the
+# count o_sum is given stays small, and the arrays it may be given have eight.
+def _array(g):
+    return g.pick(["arr", "&st.v[0]", "arrg", "&rs[%d].v[0]" % g.rng.randrange(4)])
+
+
+ONCE = {
+    "o_sum": lambda g, d: "(o_sum(%s, (long)((unsigned long)(%s) & 15UL)))" % (_array(g), g.operand("unsigned long", d)),
+    "o_mix": lambda g, d: "(o_mix(%s, %s))" % (g.arg(d, "long"), g.arg(d, "long")),
+    "o_addr": lambda g, d: "(o_addr(%s))" % g.arg(d, "long"),
+    "o_state": lambda g, d: "(o_state(%s))" % g.arg(d, "long"),
+    "o_outer": lambda g, d: "(o_outer(%s))" % g.arg(d, "long"),
+    "o_kept": lambda g, d: "(o_kept(%s) + (o_fp == o_kept ? 1 : 0))" % g.arg(d, "long"),
+    "o_void": lambda g, d: "o_void(%s, %s)" % (g.arg(d, "long"), g.arg(d, "long")),
+}
 
 
 PROLOGUE = r'''/* expressions at random, of every shape the generator makes code for, and
@@ -507,6 +570,184 @@ static int gi;
 static long arrg[8];
 static long *gp = &g0;
 static long (*fp1)(long, long) = f2;
+
+/* Small functions of other shapes than those above, each made where it is
+ * called: a pointer for a parameter, parameters changed in the body, a static
+ * local of its own, returns in branches and in a loop, a local an address is
+ * taken of, a loop, and one called for what it does. */
+static long fa(long *p, long i) {
+    return (long)((unsigned long)p[i & 7] + (unsigned long)i * 2UL);
+}
+
+static long fb(long a, long b) {
+    /* parameters changed in the body */
+    a = (long)((unsigned long)a * 2UL + (unsigned long)b);
+    b = (long)((unsigned long)b ^ (unsigned long)a);
+    if (a > b) {
+        return (long)((unsigned long)a - (unsigned long)b);
+    }
+    return (long)((unsigned long)b - (unsigned long)a);
+}
+
+static long fc2(long a) {
+    static long c;
+    c = (long)((unsigned long)c * 5UL + (unsigned long)a);
+    return (long)((unsigned long)c ^ ((unsigned long)c >> 3));
+}
+
+static long fd(long a) {
+    /* returns in a loop and in a branch */
+    unsigned long x = (unsigned long)a;
+    for (long i = 0; i < 3; i++) {
+        x = x * 2UL + 1UL;
+        if (x > 100000UL) {
+            return (long)(x >> 3);
+        }
+    }
+    if ((x & 1UL) != 0) {
+        return (long)(x + 7UL);
+    }
+    return (long)(x ^ 9UL);
+}
+
+static long ff(long a) {
+    /* a local an address is taken of */
+    unsigned long t = (unsigned long)a * 3UL + 1UL;
+    unsigned long *p = &t;
+    *p += 7UL;
+    if (*p > t) {
+        t = *p - t;
+    }
+    return (long)(t * 2UL + *p);
+}
+
+static long fg(long a, long b) {
+    /* a loop, of at most sixteen turns whatever it is given */
+    unsigned long x = (unsigned long)a;
+    for (long i = 0; i < (b & 15); i++) {
+        x += (unsigned long)i * 2UL;
+    }
+    return (long)(x - (unsigned long)b);
+}
+
+static void fe(long a) {
+    g4 = (short)(unsigned short)((unsigned short)g4 + (unsigned short)a * 3u);
+}
+
+static long o_kept(long a);
+
+/* Functions of one call in the whole program: that call is where each is
+ * made, the body too much to be made where it is read.  One is called from
+ * another only, one has a static local, one has its address in a pointer,
+ * one is called for what it does. */
+static long o_sum(const long *p, long n) {
+    unsigned long s = 0, k = 1;
+    for (long i = 0; i < n; i++) {
+        s += (unsigned long)p[i & 7] * k;
+        k = k * 3UL + 1UL;
+        if (s > 100000UL) {
+            s -= 100000UL;
+        }
+    }
+    for (long i = 0; i < 3; i++) {
+        k = k * 7UL + (unsigned long)p[i] + (unsigned long)i;
+        if (k > 1000000UL) {
+            k -= 1000000UL;
+        }
+    }
+    if (s > 1000UL) {
+        return (long)(s - 1000UL + k);
+    }
+    return (long)(s ^ k);
+}
+
+static long o_mix(long a, long b) {
+    /* a switch with returns, and a loop */
+    unsigned long x = (unsigned long)a * 2UL + (unsigned long)b;
+    unsigned long y = (unsigned long)b;
+    switch (x & 3UL) {
+    case 0:
+        return (long)(x + 1UL);
+    case 1:
+        y += 5UL;
+        break;
+    case 2:
+        if ((x & 4UL) != 0) {
+            return (long)(x * 3UL);
+        }
+        break;
+    default:
+        y = 0UL - y;
+    }
+    while (y > 100UL) {
+        y = y / 2UL + 1UL;
+    }
+    return (long)(x * 5UL + y);
+}
+
+static long o_addr(long a) {
+    /* a local an address is taken of, and a loop */
+    unsigned long t = (unsigned long)a * 5UL + 3UL;
+    unsigned long *p = &t;
+    *p += 7UL;
+    for (long i = 0; i < 3; i++) {
+        t = t * 2UL + (unsigned long)i;
+    }
+    if (*p > t) {
+        t = *p - t;
+    }
+    return (long)(t * 2UL + *p);
+}
+
+static long o_state(long a) {
+    /* a static local of its own: one state, wherever this is made */
+    static unsigned long c = 7;
+    c = c * 3UL + (unsigned long)a;
+    if (c > 100000UL) {
+        c -= 100000UL;
+    }
+    for (long i = 0; i < 2; i++) {
+        c ^= c >> 5;
+    }
+    return (long)(c + 1UL);
+}
+
+static long o_inner(long a) {
+    unsigned long r = 0;
+    for (long i = 0; i < a; i++) {
+        r += (unsigned long)i * 3UL;
+        if (r > 5000UL) {
+            return (long)(r ^ (unsigned long)a);
+        }
+    }
+    return (long)(r + 17UL);
+}
+
+static long o_outer(long a) {
+    /* the one call of o_inner is here: made here first, then this where
+     * it is called */
+    unsigned long x = (unsigned long)o_inner(a & 15);
+    if (a < 0) {
+        x += 11UL;
+    } else if (a > 1000) {
+        return (long)(x * 2UL);
+    }
+    return (long)(x * 3UL + (unsigned long)o_kept((long)x));
+}
+
+static long o_kept(long a) {
+    unsigned long x = (unsigned long)a * 2654435761UL + 1UL;
+    x ^= x >> 13;
+    x *= 1274126177UL;
+    return (long)(x ^ (x >> 16));
+}
+
+static long (*const o_fp)(long) = o_kept;
+
+static void o_void(long a, long b) {
+    g2 = (int)((unsigned)g2 + (unsigned)a * 3u + (unsigned)b);
+    gi = (int)((unsigned)gi + (unsigned)(a & 0xff));
+}
 
 static void pv1(long a) {
     g0 = (long)((unsigned long)g0 * 31UL + (unsigned long)a);
@@ -649,6 +890,8 @@ def main():
     L0 = f1(1) + f2(3, 4) + f21(4, 5) + f4(5u, 6u) + f5(6, 7, 8, 9) +
          f9(1, 2, 3, 4, 5, 6, 7, 8, 9) + f12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) +
          fs(1, 2) + fc(3) + fsm(mk(4)) + fbg(mkw(5));
+    L1 = fa(arr, 1) + fb(2, 3) + fc2(4) + fd(5) + ff(6) + fg(7, 2);
+    fe(1);
     fp1 = f21;
     fp1(7, 8);
     fp1 = f2;
@@ -661,12 +904,18 @@ def main():
     TELL('#');
 ''')
     n = 0
+    g.once_chance = 0.08
     while n < args.statements:
         depth = rng.choice([1, 1, 2, 2, 2, 3, 3, 4])
         nstmt = rng.randrange(1, 4)
         fn.append(g.block(1, depth, nstmt))
         fn.append("")
         n += nstmt
+        fn.append("    TELL('%c');\n" % (ord('a') + n % 26))
+    # the functions of one call that no statement came to be the call of
+    while g.once_left:
+        fn.append("    " + g.once_stmt(2) + "\n")
+        n += 1
         fn.append("    TELL('%c');\n" % (ord('a') + n % 26))
     fn.append("}\n")
 
