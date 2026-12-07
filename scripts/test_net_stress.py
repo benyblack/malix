@@ -445,8 +445,11 @@ COUNT = {
 
 def said_since(sess, start):
     """The lines of netstress on the console from `start` on, as its mode and
-    what follows the name."""
-    return [(m.group(1), m.group(2)) for m in SAID.finditer(sess.text(start))]
+    what follows the name.  A line still on its way is left out: the console
+    comes in pieces, a piece ends anywhere, and half of a count is no count."""
+    text = sess.text(start)
+    whole = text[:text.rfind("\n") + 1]
+    return [(m.group(1), m.group(2)) for m in SAID.finditer(whole)]
 
 
 def went_wrong(lines):
