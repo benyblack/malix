@@ -189,6 +189,7 @@ struct proc {
     uint64_t           sig_blocked;       /* signals blocked from delivery */
     uint64_t           sig_saved_blocked; /* mask saved across rt_sigsuspend */
     bool               sig_in_sigsuspend;
+    uint64_t           sig_suspend_saved;   /* the mask of before the sigsuspend */
     uint64_t           sig_alt_sp;        /* sigaltstack registration */
     uint32_t           sig_alt_size;
     int32_t            sig_alt_flags;

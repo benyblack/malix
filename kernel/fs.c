@@ -15,6 +15,7 @@
 
 static struct spinlock  fs_lock   = SPINLOCK_INIT;
 static struct spinlock  pipe_lock = SPINLOCK_INIT;
+_Static_assert(PIPE_PAGES * PAGE_SIZE == PIPE_BUF_SIZE, "a pipe's pages are what it holds");
 
 static struct file      files[MAX_FILES];
 static struct pipe      pipes[MAX_PIPES];
@@ -517,10 +518,47 @@ struct inode *fs_resolve(struct inode *cwd, const char *path) {
 }
 
 struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
+    /* The path to the last name is taken as any path is, links followed;
+     * the last name is taken for what it is, a link included, and is what
+     * lstat, readlink and stat with AT_SYMLINK_NOFOLLOW ask for */
     spin_lock(&fs_lock);
-    struct inode *in = resolve_locked(cwd, path, 0);
+    struct inode *in = NULL;
+    char canon[PATH_MAX];
+    if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
+        spin_unlock(&fs_lock);
+        return NULL;
+    }
+    const char *rel = "";
+    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    if (mnt) {
+        /* a mounted file system's lookup follows nothing, and ext2 keeps a
+         * link as the file the disk was made of it */
+        if (mnt->ops && mnt->ops->lookup && mnt->ops->lookup(mnt, rel, &in) == 0) {
+            in = attach_mount_inode_locked(mnt, rel, in);
+        }
+    } else if (strcmp(canon, "/") == 0) {
+        in = inode_get_locked(root_inode);
+    } else {
+        char leaf[NAME_MAX];
+        struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
+        if (parent && parent->type == FT_DIR) {
+            struct inode *child = find_child(parent, leaf);
+            if (child) {
+                in = inode_get_locked(child);
+            }
+        }
+    }
     spin_unlock(&fs_lock);
     return in;
+}
+
+/* What a symlink holds, its target: what readlink tells of it.  Returns the
+ * length of it, or a negative errno */
+ssize_t fs_readlink(struct inode *in, char *buf, size_t bufsz) {
+    spin_lock(&fs_lock);
+    ssize_t n = symlink_target_locked(in, buf, bufsz);
+    spin_unlock(&fs_lock);
+    return n;
 }
 
 /* Ramfs writes go through the unified page cache: each 4 KiB page is created
@@ -1416,6 +1454,7 @@ void fs_close(struct file *f) {
     }
 
     if (type == FT_PIPE && pipe) {
+        uint8_t *pages[PIPE_PAGES];
         spin_lock(&pipe_lock);
         if (pipe_write) {
             if (pipe->writers > 0) pipe->writers--;
@@ -1424,9 +1463,18 @@ void fs_close(struct file *f) {
         }
         proc_wakeup(pipe);
         if (pipe->readers == 0 && pipe->writers == 0) {
+            /* the pipe is gone, and its pages with it: taken out under the
+             * lock, before the slot is another pipe's */
+            memcpy(pages, pipe->pages, sizeof(pages));
+            memset(pipe->pages, 0, sizeof(pipe->pages));
             pipe->used = false;
+        } else {
+            memset(pages, 0, sizeof(pages));
         }
         spin_unlock(&pipe_lock);
+        for (int i = 0; i < PIPE_PAGES; i++) {
+            pfree(pages[i]);
+        }
         /* EOF for readers (last writer gone) / EPIPE+POLLOUT for writers is
          * a poll event: a select() on the pipe must rescan */
         poll_wake();
@@ -1470,6 +1518,12 @@ struct file *fs_file_from_socket(struct socket *sock) {
     return f;
 }
 
+/* where a byte at POS of what a pipe holds is: a page of the sixteen, and
+ * where in it */
+static inline uint8_t *pipe_at(struct pipe *p, uint32_t pos) {
+    return p->pages[(pos / PAGE_SIZE) % PIPE_PAGES] + (pos % PAGE_SIZE);
+}
+
 static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock) {
     uint8_t *d = (uint8_t *)buf;
     if (count == 0) {
@@ -1493,7 +1547,7 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock)
     }
     size_t n = 0;
     while (n < count && p->rpos < p->wpos) {
-        d[n++] = p->buf[p->rpos % PIPE_BUF_SIZE];
+        d[n++] = *pipe_at(p, p->rpos);
         p->rpos++;
     }
     proc_wakeup(p);
@@ -1524,7 +1578,7 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool no
             proc_sleep_unlock(p, &pipe_lock);
             continue;
         }
-        p->buf[p->wpos % PIPE_BUF_SIZE] = s[n++];
+        *pipe_at(p, p->wpos) = s[n++];
         p->wpos++;
     }
     proc_wakeup(p);
@@ -1940,6 +1994,24 @@ int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
         wf->refcnt = 0;
         spin_unlock(&fs_lock);
         return -ENOSPC;
+    }
+
+    /* its pages, before either end of it is anyone's */
+    for (int i = 0; i < PIPE_PAGES; i++) {
+        p->pages[i] = palloc();
+        if (!p->pages[i]) {
+            while (i-- > 0) {
+                pfree(p->pages[i]);
+            }
+            spin_lock(&pipe_lock);
+            p->used = false;
+            spin_unlock(&pipe_lock);
+            spin_lock(&fs_lock);
+            rf->refcnt = 0;
+            wf->refcnt = 0;
+            spin_unlock(&fs_lock);
+            return -ENOMEM;
+        }
     }
 
     rf->type = FT_PIPE;

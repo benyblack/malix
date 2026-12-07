@@ -179,6 +179,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         selfhost selfhost-stage test-gcc-kernel \
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
+        test-software \
         test test-ext2 test-net test-net-unbound test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
@@ -277,6 +278,12 @@ test-toolchain: docker-ensure
 # emulation
 test-gcc-build: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-gcc-build
+
+# Other software built on Malix with Debian's gcc: zlib, lua, tcc and dash,
+# each by its own build system, to what the build host's tools build and run.
+# The four builds take about half an hour under emulation
+test-software: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-software
 
 # A reboot asked of the host (reboot=host): the kernel says so on the
 # console and waits; with no host coming, the firmware's reset follows
@@ -606,7 +613,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-mcc-emit test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-software test-reboot-host test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -794,6 +801,12 @@ test-toolchain: $(KERNEL_ELF)
 # bytes the host builds with the same compiler; the image boots
 test-gcc-build: $(KERNEL_ELF)
 	python3 scripts/test_gcc_build.py $(KERNEL_ELF)
+
+# Other software on Malix: zlib, lua, tcc and dash, built by their own build
+# systems and run there, to the host's bytes and the host's lines; and the
+# memory a build may take
+test-software: $(KERNEL_ELF)
+	python3 scripts/test_software.py $(KERNEL_ELF)
 
 # --- Kernel ---
 

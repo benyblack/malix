@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Debian's build toolchain, put on a disk for Malix.
 
-Shared by test_toolchain.py and test_gcc_build.py, which run in the build
-container, where the toolchain is Debian's own.  On the disk the files keep
-the paths Debian gives them, under /disk: gcc finds its parts through -B,
-and the C library's headers and start files through --sysroot.  A symlink is
-copied as the file it points to, Malix's ext2 having none.  Nothing of
-Malix's is changed for any of it: the kernel's Linux ABI runs the lot.
+Shared by test_toolchain.py, test_gcc_build.py and test_software.py, which
+run in the build container, where the toolchain is Debian's own.  On the disk
+the files keep the paths Debian gives them, under /disk: gcc finds its parts
+through -B, and the C library's headers and start files through --sysroot.
+In front of Debian's gcc sits /disk/bin/gcc, two lines of shell that give it
+those, first in the path the kernel gives a Linux program, so that a build
+finds a gcc that works by name.  A symlink is copied as the file it points
+to, Malix's ext2 having none.  Nothing of Malix's is changed for any of it:
+the kernel's Linux ABI runs the lot.
 """
 
 import os
@@ -25,6 +28,9 @@ GCC_LIBS = ["crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o", "crtfastmath.o
             "libgcc_s.so", "libssp_nonshared.a", "liblto_plugin.so", "include"]
 LIBC_DEV = ["crt1.o", "crti.o", "crtn.o", "Scrt1.o", "gcrt1.o", "libc.so", "libm.so",
             "libc_nonshared.a", "libgcc_s.so.1"]
+# what libm.so names beside libm.so.6, as the link script says; where it is,
+# a -lm without it fails to find a file
+LIBMVEC = "libmvec.so.1"
 HASH_LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
@@ -64,6 +70,15 @@ def cc_freestanding(parts) -> str:
     return "gcc -B%s%s -B%s%s -B%s/usr/bin/" % (DISK, gcc_dir, DISK, libexec, DISK)
 
 
+def gcc_wrapper(parts) -> str:
+    """a script that is gcc for a package's build on Malix: Debian's own,
+    told as cc_sysroot tells it where its parts and the C library are.  It
+    is first in the path the kernel gives a Linux program, so a Makefile
+    that says CC=gcc, and a configure that looks for gcc, build as they are"""
+    cc = cc_sysroot(parts).replace("gcc ", DISK + "/usr/bin/gcc ", 1)
+    return '#!/disk/bin/sh\nexec %s "$@"\n' % cc
+
+
 def toolchain_files(parts):
     """(path here, path on the disk) for the toolchain and every shared
     library any of it needs"""
@@ -71,11 +86,16 @@ def toolchain_files(parts):
     files = []
     for tool in BINUTILS + ["make", "gcc", "tar"]:
         files.append(("/usr/bin/" + tool, "usr/bin/" + tool))
-    for package in ("coreutils", "findutils", "grep"):
+    # GNU tar unpacks a compressed tarball through these, by name
+    for tool in ("gzip", "bzip2"):
+        files.append((shutil.which(tool), "usr/bin/" + tool))
+    for package in ("coreutils", "findutils", "grep", "sed", "mawk", "diffutils"):
         listing = subprocess.run(["dpkg", "-L", package], capture_output=True, text=True,
                                  check=True).stdout
         files += [(path, path.lstrip("/")) for path in listing.splitlines()
                   if path.startswith("/usr/bin/")]
+    # awk is mawk's name in Debian: the link is copied as the program
+    files.append(("/usr/bin/awk", "usr/bin/awk"))
     for shell in ("bash", "dash", "busybox"):
         files.append(("/bin/" + shell, "bin/" + shell))
     files.append(("/bin/dash", "bin/sh"))
@@ -85,6 +105,20 @@ def toolchain_files(parts):
         files.append((libexec + "/" + name, (libexec + "/" + name).lstrip("/")))
     for name in LIBC_DEV:
         files.append((libdir + "/" + name, (libdir + "/" + name).lstrip("/")))
+    # what a package's link asks for by name: -lm, -ldl, -lpthread, -lrt and
+    # the rest are archives or link scripts beside the C library, empty
+    # archives most of them since the C library took their work over, and a
+    # link fails without them.  libc.a is left out, as are the archives
+    # Debian keeps under a versioned name: a program linked -static is not
+    # among these builds
+    for name in sorted(os.listdir(libdir)):
+        if re.fullmatch(r"lib[a-z0-9_+]+\.(a|so)", name) and name != "libc.a":
+            files.append((libdir + "/" + name, (libdir + "/" + name).lstrip("/")))
+    # libm.so's link script names libm.so.6 and libmvec.so.1 by where the
+    # loader has them, and ld looks for them there inside the sysroot; the
+    # first comes with the programs, the second with nothing these need
+    if os.path.exists("/lib/aarch64-linux-gnu/" + LIBMVEC):
+        files.append(("/lib/aarch64-linux-gnu/" + LIBMVEC, "lib/aarch64-linux-gnu/" + LIBMVEC))
     # the link script of the C library names the loader by its path, and ld
     # looks for it inside the sysroot; at run time it is the initrd's
     files.append(("/lib/ld-linux-aarch64.so.1", "lib/ld-linux-aarch64.so.1"))
@@ -108,11 +142,12 @@ def toolchain_files(parts):
 
 
 def make_disk(disk_img: str, parts, tree=None, texts=None, size_mib: int = 512):
-    """an ext2 image with the toolchain on it.  TREE is a directory of the
-    repository whose files test_gcc_build.py lists, copied beside the
-    toolchain under malix/, every file dated at the epoch: Malix's clock is
-    its kernel's build time, and a file of the host's is from after it.
-    TEXTS maps a path on the disk to what it holds"""
+    """an ext2 image with the toolchain on it, and /disk/bin/gcc in front of
+    it.  TREE is a list of (path here, path on the disk), the files of a
+    source a build on Malix reads, every file dated at the epoch: Malix's
+    clock is its kernel's build time, and a file of the host's is from after
+    it.  A file keeps its permission bits.  TEXTS maps a path on the disk to
+    what it holds, or to that and the bits it gets"""
     with tempfile.TemporaryDirectory() as stage:
         for src, rel in toolchain_files(parts):
             real = os.path.realpath(src)
@@ -125,15 +160,20 @@ def make_disk(disk_img: str, parts, tree=None, texts=None, size_mib: int = 512):
                 shutil.copymode(real, dst)
         if tree:
             for src, rel in tree:
-                dst = os.path.join(stage, "malix", rel)
+                dst = os.path.join(stage, rel)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copyfile(src, dst)
+                shutil.copymode(src, dst)
                 os.utime(dst, (0, 0))
-        for rel, text in (texts or {}).items():
+        scripts = {"bin/gcc": (gcc_wrapper(parts), 0o755)}
+        for rel, value in (texts or {}).items():
+            scripts[rel] = value if isinstance(value, tuple) else (value, 0o644)
+        for rel, (text, mode) in scripts.items():
             dst = os.path.join(stage, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "w") as f:
                 f.write(text)
+            os.chmod(dst, mode)
             os.utime(dst, (0, 0))
         subprocess.run(["dd", "if=/dev/zero", "of=" + disk_img, "bs=1M", "count=%d" % size_mib,
                         "status=none"], check=True)
