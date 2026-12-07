@@ -199,7 +199,8 @@ def run(cmd, cwd=None):
 
 
 class QemuDiskSession:
-    def __init__(self, kernel_elf: str, disk_img: str, mem_mb: int = 512) -> None:
+    def __init__(self, kernel_elf: str, disk_img: str, mem_mb: int = 512,
+                 cmdline: str = "") -> None:
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -215,6 +216,8 @@ class QemuDiskSession:
             "-drive", f"file={disk_img},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
         ]
+        if cmdline:
+            cmd += ["-append", cmdline]
         self.proc = subprocess.Popen(
             cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True
         )

@@ -883,7 +883,15 @@ private func takeKernelFilesAway() {
 private func buildConfiguration(from options: Options, kernel kernelURL: URL,
                                 console: ConsoleRelay) throws -> VZVirtualMachineConfiguration {
     let bootLoader = VZLinuxBootLoader(kernelURL: kernelURL)
-    bootLoader.commandLine = options.cmdline
+    // An image has no time of its own in it: the kernel's clock counts from
+    // epoch=<seconds> on the command line, so the machine is given the time
+    // of the host as it starts.  A command line that names an epoch of its
+    // own keeps it.
+    var commandLine = options.cmdline
+    if !commandLine.split(separator: " ").contains(where: { $0.hasPrefix("epoch=") }) {
+        commandLine += " epoch=\(Int(Date().timeIntervalSince1970))"
+    }
+    bootLoader.commandLine = commandLine
 
     if let initrdPath = options.initrdPath {
         bootLoader.initialRamdiskURL = validateFileURL(path: initrdPath, label: "initrd image")

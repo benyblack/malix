@@ -2190,6 +2190,8 @@ struct Type {
     int  nparams;
     bool is_varargs;
     bool has_proto;
+    bool is_volatile;  /* the type as declared volatile: the built-in types
+                          are shared, so a volatile one is a copy */
 };
 
 struct Member {
@@ -2202,17 +2204,17 @@ struct Member {
     Member *next;
 };
 
-static Type ty_void_val    = { TY_VOID,  0, 1, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_bool_val    = { TY_BOOL,  1, 1, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_char_val    = { TY_CHAR,  1, 1, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_schar_val   = { TY_CHAR,  1, 1, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_uchar_val   = { TY_CHAR,  1, 1, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_short_val   = { TY_SHORT, 2, 2, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_ushort_val  = { TY_SHORT, 2, 2, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_int_val     = { TY_INT,   4, 4, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_uint_val    = { TY_INT,   4, 4, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_long_val    = { TY_LONG,  8, 8, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
-static Type ty_ulong_val   = { TY_LONG,  8, 8, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false };
+static Type ty_void_val    = { TY_VOID,  0, 1, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_bool_val    = { TY_BOOL,  1, 1, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_char_val    = { TY_CHAR,  1, 1, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_schar_val   = { TY_CHAR,  1, 1, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_uchar_val   = { TY_CHAR,  1, 1, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_short_val   = { TY_SHORT, 2, 2, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_ushort_val  = { TY_SHORT, 2, 2, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_int_val     = { TY_INT,   4, 4, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_uint_val    = { TY_INT,   4, 4, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_long_val    = { TY_LONG,  8, 8, false, NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
+static Type ty_ulong_val   = { TY_LONG,  8, 8, true,  NULL, -1, NULL, false, NULL, NULL, NULL, 0, false, false, false };
 
 #define ty_void    (&ty_void_val)
 #define ty_bool    (&ty_bool_val)
@@ -2239,6 +2241,13 @@ static Type *pointer_to(Type *base) {
     Type *t = new_type(TY_PTR, 8, 8);
     t->base = base;
     t->is_unsigned = true;
+    return t;
+}
+
+/* the same type, apart: for one that carries a qualifier */
+static Type *copy_type(Type *ty) {
+    Type *t = (Type *)xcalloc(1, sizeof(Type));
+    *t = *ty;
     return t;
 }
 
@@ -2416,7 +2425,8 @@ struct Node {
     Node *case_next;   /* switch case chain */
     int64_t case_val;
     Node *default_case;
-    Obj *ret_buf;      /* call: local the callee fills a returned struct into */
+    Obj *ret_buf;      /* call: local the callee fills a returned struct into;
+                          a struct argument: the local copy passed for it */
     char *asm_text;    /* ND_ASM: the assembly, its strings joined */
 };
 
@@ -2427,7 +2437,14 @@ struct Obj {
     char *name;
     Type *ty;
     bool is_local;
-    int  offset;          /* local: positive, addressed as [x29 - offset] */
+    int  offset;          /* local: its place in the frame, [x29 + offset] */
+    bool addr_taken;      /* local: its address is somewhere, so it is in memory
+                             for good */
+    bool is_volatile;     /* local: every access to the memory it names */
+    long nuses;           /* local: how often the function comes to it, a use
+                             in a loop counting for the loops around it */
+    int  reg;             /* local: the callee-saved register it lives in, -1
+                             for the frame */
     bool is_function;
     bool is_definition;
     bool is_static;
@@ -2455,6 +2472,25 @@ struct Obj {
     Obj  *ret_slot;       /* local holding x8, where a returned struct goes */
     int   va_area_off;    /* variadic functions: frame offset of the 64-byte
                            * area holding x0..x7 for va_arg (0: none) */
+    Obj  *locals;         /* the function's local variables in the order they
+                             were declared, the parameters first */
+    bool no_reg_vars;     /* an __asm__ of the function clobbers a register
+                             that a local could live in */
+    bool can_inline;     /* small enough: a call of this function is made in
+                            the caller as it is read */
+    long inline_cost;    /* what the body costs where it is made */
+    bool inline_shape;   /* of what is made inline: scalars in and out, no
+                            __asm__ and no va_list */
+    bool make_once;      /* one call is left to it, and it is made there */
+    long ncalls;         /* the calls of it left in the file, once it was
+                            read whole */
+    long nrefs;          /* the places its name is in, those calls too */
+    bool is_ret_marker;  /* the local a function made inline is returned
+                            through: of no frame, the same one where the body
+                            is made again */
+    bool was_inlined;    /* a call of this function was made in a caller */
+    bool inlined_away;   /* a static function no call is left to, nor any
+                            address: nothing of it is written */
 };
 
 struct Reloc {
@@ -2709,6 +2745,7 @@ static Obj *new_var(char *name, Type *ty, bool is_local) {
     v->is_local = is_local;
     v->align = ty->align;
     v->sym_idx = -1;
+    v->reg = -1;
     if (!is_local) {
         if (globals_tail) {
             globals_tail->next = v;
@@ -2722,9 +2759,10 @@ static Obj *new_var(char *name, Type *ty, bool is_local) {
 
 static int locals_total;
 
-static Obj *create_lvar(char *name, Type *ty) {
-    Obj *v = new_var(name, ty, true);
-    /* locals live at [x29 + offset]; offsets start above the saved fp/lr */
+/* A local's place in the frame, [x29 + offset], after the ones laid out
+ * before it; the offsets start above the saved fp/lr */
+static void place_in_frame(Obj *v) {
+    Type *ty = v->ty;
     locals_total = align_to(locals_total, ty->align ? ty->align : 1);
     v->offset = locals_total;
     locals_total += ty->size;
@@ -2732,6 +2770,12 @@ static Obj *create_lvar(char *name, Type *ty) {
         /* a struct parameter is filled in through a pointer kept in its slot */
         locals_total += 8 - ty->size;
     }
+}
+
+static Obj *create_lvar(char *name, Type *ty) {
+    Obj *v = new_var(name, ty, true);
+    v->is_volatile = ty->is_volatile;
+    place_in_frame(v);
     v->next = locals;
     locals = v;
     push_scope(name);
@@ -2860,6 +2904,7 @@ static Type *basetype(Token **rest, Token *t) {
     int nlong = 0;
     int nvoid = 0;
     int nbool = 0;
+    bool vol = false;
     Type *user = NULL;
 
     while (is_typename(t) || is_attribute(t)) {
@@ -2880,6 +2925,7 @@ static Type *basetype(Token **rest, Token *t) {
             is_keyword(t, "const") || is_keyword(t, "volatile") ||
             is_keyword(t, "restrict") || is_keyword(t, "register") ||
             is_keyword(t, "auto") || is_keyword(t, "_Noreturn")) {
+            vol = vol || is_keyword(t, "volatile");
             t = t->next;
             continue;
         }
@@ -2912,31 +2958,32 @@ static Type *basetype(Token **rest, Token *t) {
 
     *rest = t;
 
+    Type *ty;
     if (user) {
-        return user;
+        ty = user;
+    } else if (nvoid) {
+        ty = ty_void;
+    } else if (nbool) {
+        ty = ty_bool;
+    } else if (nchar) {
+        ty = nunsigned ? ty_uchar : nsigned ? ty_schar : ty_char;
+    } else if (nshort) {
+        ty = nunsigned ? ty_ushort : ty_short;
+    } else if (nlong) {
+        ty = nunsigned ? ty_ulong : ty_long;
+    } else if (nunsigned) {
+        ty = ty_uint;
+    } else {
+        ty = ty_int;
     }
-    if (nvoid) {
-        return ty_void;
+    /* volatile says of a variable that every access is to its memory: it is
+     * kept on the type, as the one thing that reads it is the choice of a
+     * register for a local */
+    if (vol && is_integer(ty)) {
+        ty = copy_type(ty);
+        ty->is_volatile = true;
     }
-    if (nbool) {
-        return ty_bool;
-    }
-    if (nchar) {
-        if (nunsigned) {
-            return ty_uchar;
-        }
-        return nsigned ? ty_schar : ty_char;
-    }
-    if (nshort) {
-        return nunsigned ? ty_ushort : ty_short;
-    }
-    if (nlong) {
-        return nunsigned ? ty_ulong : ty_long;
-    }
-    if (nunsigned) {
-        return ty_uint;
-    }
-    return ty_int;
+    return ty;
 }
 
 /* ---- small token cursor helpers ---- */
@@ -3292,12 +3339,15 @@ static Type *enum_spec(Token **rest, Token *t) {
 static Type *pointers(Token **rest, Type *ty) {
     while (equal_tok(*rest, "*")) {
         *rest = (*rest)->next;
+        bool vol = false;
         while (is_keyword(*rest, "const") || is_keyword(*rest, "volatile") ||
                is_keyword(*rest, "restrict") || is_keyword(*rest, "__restrict") ||
                is_keyword(*rest, "__restrict__")) {
+            vol = vol || is_keyword(*rest, "volatile");
             *rest = (*rest)->next;
         }
         ty = pointer_to(ty);
+        ty->is_volatile = vol;
     }
     return ty;
 }
@@ -4425,6 +4475,449 @@ static Node *compound_literal(Token **rest, Token *t, Type *ty, Token *start) {
     return new_var_node(var, start);
 }
 
+static void plan_registers(Obj *fn);
+static int64_t saved_locals_bytes(Obj *fn);
+static void lay_out_frame(Obj *fn);
+
+/* ================= inlining ================= */
+
+static bool is_register_type(Type *ty);
+static char *uniq_label(char *prefix);
+
+/* A static function is made where it is called: the body of the function,
+ * with variables of its own among the caller's, each parameter bound to its
+ * argument, and every return going to the end of the whole, where the value
+ * waited for is.  Two kinds of function are.  A small one, at every call,
+ * read whole before the caller came to it.  And one that a single call is
+ * left to once the whole file was read: the body moves to the one place it
+ * came from.  What a body costs is estimated in instructions of the code the
+ * generator makes of it, after the calls in it were made.  Of a function
+ * that nothing is left to (no call, no address, no name in data) nothing is
+ * written. */
+
+#define INLINE_MAX_COST 24
+
+typedef struct InlineVar {
+    Obj *from, *to;
+    struct InlineVar *next;
+} InlineVar;
+
+typedef struct InlineLbl {
+    char *from, *to;
+    struct InlineLbl *next;
+} InlineLbl;
+
+typedef struct InlineNode {
+    Node *from, *to;
+    struct InlineNode *next;
+} InlineNode;
+
+/* One parameter of the function made inline and what its argument became:
+ * the argument itself, read where the parameter was, when it is a constant
+ * or a local nothing else can change; else a local of the caller the
+ * argument is put in first.  A parameter nothing reads has its argument
+ * made for what it does alone, and only when it does something. */
+typedef struct InlineParam {
+    Obj *param;
+    Node *arg;
+    Obj *temp;
+} InlineParam;
+
+typedef struct Inl {
+    InlineParam *params;
+    int nparams;
+    InlineVar *vars;
+    InlineLbl *labels;
+    InlineNode *nodes;
+    Obj *ret;        /* where what is returned goes; NULL for void */
+    char *end_label; /* the end of the whole, where the returns go */
+} Inl;
+
+/* what one node costs, its children apart */
+static long cost_1(Node *n) {
+    switch (n->kind) {
+    case ND_NUM: case ND_NOP: case ND_LABEL: case ND_ADDR: case ND_MEMBER:
+        return 0;
+    case ND_A_ADD: case ND_A_SUB: case ND_A_MUL: case ND_A_DIV: case ND_A_MOD:
+    case ND_A_AND: case ND_A_OR: case ND_A_XOR: case ND_A_SHR:
+        return 3;
+    case ND_POST_INCDEC: case ND_COND: case ND_SWITCH:
+        return 3;
+    case ND_FOR: case ND_DO:
+        return 4;
+    case ND_CALL: case ND_CALLPTR:
+        return 6 + 2 * n->val;
+    case ND_ASM: case ND_ASMOP: case ND_VA_START: case ND_VA_ARG: case ND_VA_COPY:
+        return 10000;
+    case ND_ASSIGN: case ND_IF:
+        return 2;
+    default:
+        /* an operation, a comparison, a variable, a branch, a statement */
+        return 1;
+    }
+}
+
+/* what a list of nodes costs, each with all there is in it; the cases of a
+ * switch are in the body too and are counted there once */
+static long cost_of(Node *n) {
+    long c = 0;
+    for (; n; n = n->next) {
+        c += cost_1(n) + cost_of(n->lhs) + cost_of(n->rhs) + cost_of(n->cond) +
+             cost_of(n->then_s) + cost_of(n->els) + cost_of(n->init) + cost_of(n->inc) +
+             cost_of(n->body) + cost_of(n->args);
+    }
+    return c;
+}
+
+/* whether nothing in the body is of what is not made inline */
+static bool body_inlineable(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_ASM || n->kind == ND_ASMOP || n->kind == ND_VA_START ||
+            n->kind == ND_VA_ARG || n->kind == ND_VA_COPY) {
+            return false;
+        }
+        if (!body_inlineable(n->lhs) || !body_inlineable(n->rhs) ||
+            !body_inlineable(n->cond) || !body_inlineable(n->then_s) ||
+            !body_inlineable(n->els) || !body_inlineable(n->init) ||
+            !body_inlineable(n->inc) || !body_inlineable(n->body) ||
+            !body_inlineable(n->args)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Whether a function is of what is made inline, and what its body costs
+ * where it is made: said when the function is read whole, so that it never
+ * comes to be made in itself (a call of it inside its own body was read
+ * before this was said).  A static function of scalar parameters, eight at
+ * the most, that returns a scalar or nothing, and has no __asm__ and no
+ * va_list; small enough, its calls are made as they are read. */
+static void plan_inline(Obj *fn) {
+    Type *ft = fn->ty;
+    fn->can_inline = false;
+    if (!fn->is_static || ft->is_varargs || fn->npargs > 8 || fn->npargs < 0 ||
+        !(ft->ret->kind == TY_VOID || is_register_type(ft->ret)) ||
+        !body_inlineable(fn->fn_body)) {
+        return;
+    }
+    for (int i = 0; i < fn->npargs; i++) {
+        if (!is_register_type(fn->pargs[i]->ty)) {
+            return;
+        }
+    }
+    fn->inline_cost = cost_of(fn->fn_body);
+    fn->inline_shape = true;
+    fn->can_inline = fn->inline_cost <= INLINE_MAX_COST;
+}
+
+/* the function a call is made in once the whole file was read, and the end
+ * of its locals: what is made for it goes there, and its frame is laid out
+ * again when the call is made */
+static Obj *late_fn;
+static Obj *late_tail;
+
+/* a local of the function made inline as one of the caller's: of the same
+ * type, come to in the same ways, and in no scope, so that it is nobody's
+ * name where the caller is */
+static Obj *inline_local(char *name, Type *ty, bool addr_taken) {
+    Obj *v = new_var(name, ty, true);
+    v->is_volatile = ty->is_volatile;
+    v->addr_taken = addr_taken;
+    if (late_fn) {
+        if (late_tail) {
+            late_tail->next = v;
+        } else {
+            late_fn->locals = v;
+        }
+        late_tail = v;
+        return v;
+    }
+    place_in_frame(v);
+    v->next = locals;
+    locals = v;
+    return v;
+}
+
+/* the parameter a local is, or -1 */
+static int param_of(Inl *in, Obj *o) {
+    for (int i = 0; i < in->nparams; i++) {
+        if (in->params[i].param == o) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* a local of the function made inline, as the caller's own it is from now
+ * on: the local the parameter's argument was put in, or a copy of its own
+ * made once */
+static Obj *map_var(Inl *in, Obj *o) {
+    if (!o->is_local || o->is_ret_marker) {
+        return o;
+    }
+    int i = param_of(in, o);
+    if (i >= 0) {
+        return in->params[i].temp ? in->params[i].temp
+                                  : inline_local(o->name, o->ty, o->addr_taken);
+    }
+    for (InlineVar *m = in->vars; m; m = m->next) {
+        if (m->from == o) {
+            return m->to;
+        }
+    }
+    Obj *v = inline_local(o->name, o->ty, o->addr_taken);
+    InlineVar *m = (InlineVar *)xcalloc(1, sizeof(InlineVar));
+    m->from = o;
+    m->to = v;
+    m->next = in->vars;
+    in->vars = m;
+    return v;
+}
+
+/* a label of the function made inline, as one of the caller's own: the
+ * same new name for every node that had the old one */
+static char *map_label(Inl *in, char *l) {
+    for (InlineLbl *m = in->labels; m; m = m->next) {
+        if (strcmp(m->from, l) == 0) {
+            return m->to;
+        }
+    }
+    char *nl = uniq_label((char *)".L.inl.");
+    InlineLbl *m = (InlineLbl *)xcalloc(1, sizeof(InlineLbl));
+    m->from = l;
+    m->to = nl;
+    m->next = in->labels;
+    in->labels = m;
+    return nl;
+}
+
+/* The body of the function made inline as the caller's own: every node a
+ * new one, a node come to twice one new node still, and a return the
+ * storing of what it returns, in a block with the way to the end of the
+ * whole after it;  the way is not made where the end is what comes next,
+ * a return last at the top of the body.  top says whether the node is a
+ * statement of the body itself. */
+static Node *clone_in(Inl *in, Node *n, bool top) {
+    if (!n) {
+        return NULL;
+    }
+    for (InlineNode *m = in->nodes; m; m = m->next) {
+        if (m->from == n) {
+            return m->to;
+        }
+    }
+    Node *c;
+    if (n->kind == ND_RETURN) {
+        bool go_on = !(top && !n->next);
+        if (go_on && !in->end_label) {
+            in->end_label = uniq_label((char *)".L.inl.end.");
+        }
+        Node *st = NULL;
+        if (in->ret && n->lhs) {
+            Node *dst = new_var_node(in->ret, n->tok);
+            Node *asg = new_binary(ND_ASSIGN, dst, clone_in(in, n->lhs, false), n->tok);
+            asg->ty = dst->ty;
+            st = new_unary(ND_EXPR_STMT, asg, n->tok);
+        }
+        if (!go_on) {
+            /* the end of the whole is what comes: nothing is gone to */
+            c = st;
+            if (!c) {
+                c = new_node(ND_NOP, n->tok);
+            }
+            c->next = clone_in(in, n->next, top);
+        } else {
+            Node *go = new_node(ND_GOTO, n->tok);
+            go->label = in->end_label;
+            go->next = clone_in(in, n->next, top);
+            if (!st) {
+                c = go;
+            } else {
+                /* one statement where the return was one: the generator
+                 * makes what it is given of a branch, a loop or a case, and
+                 * that is one statement */
+                st->next = go;
+                c = new_node(ND_BLOCK, n->tok);
+                c->ty = ty_void;
+                c->body = st;
+            }
+        }
+    } else {
+        c = new_node(n->kind, n->tok);
+        c->ty = n->ty;
+        c->member = n->member;
+        c->val = n->val;
+        c->case_val = n->case_val;
+        c->asm_text = n->asm_text;
+        if (n->kind == ND_VAR && n->var->is_local && param_of(in, n->var) >= 0) {
+            /* a parameter read where the argument was put in its place */
+            InlineParam *p = &in->params[param_of(in, n->var)];
+            if (!p->temp) {
+                Node *a = p->arg;
+                if (a->kind == ND_NUM) {
+                    c->kind = ND_NUM;
+                    c->val = a->val;
+                } else {
+                    c->var = a->var;
+                }
+                c->ty = n->ty;
+                c->next = clone_in(in, n->next, top);
+                return c;
+            }
+            c->var = p->temp;
+        } else {
+            if (n->var) {
+                c->var = map_var(in, n->var);
+            }
+            if (n->ret_buf) {
+                c->ret_buf = map_var(in, n->ret_buf);
+            }
+        }
+        if (n->label) {
+            c->label = map_label(in, n->label);
+        }
+        c->lhs = clone_in(in, n->lhs, false);
+        c->rhs = clone_in(in, n->rhs, false);
+        c->cond = clone_in(in, n->cond, false);
+        c->then_s = clone_in(in, n->then_s, false);
+        c->els = clone_in(in, n->els, false);
+        c->init = clone_in(in, n->init, false);
+        c->inc = clone_in(in, n->inc, false);
+        c->body = clone_in(in, n->body, n->kind == ND_BLOCK ? top : false);
+        c->args = clone_in(in, n->args, false);
+        c->case_next = clone_in(in, n->case_next, false);
+        c->default_case = clone_in(in, n->default_case, false);
+        c->next = clone_in(in, n->next, top);
+    }
+    InlineNode *m = (InlineNode *)xcalloc(1, sizeof(InlineNode));
+    m->from = n;
+    m->to = c;
+    m->next = in->nodes;
+    in->nodes = m;
+    return c;
+}
+
+/* an expression that can be read where a parameter was, after the call was
+ * made, as the parameter would have been: a constant, or a local that no
+ * address is taken of and that is not volatile, which nothing else changes */
+static bool plain_arg(Node *a) {
+    return a->kind == ND_NUM ||
+           (a->kind == ND_VAR && a->var->is_local && !a->var->is_volatile &&
+            !a->var->addr_taken);
+}
+
+/* how often a body reads a variable, and whether it writes it */
+static void var_uses(Node *n, Obj *v, long *uses, bool *modified) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_VAR && n->var == v) {
+            (*uses)++;
+        }
+        if ((n->kind == ND_ASSIGN || (n->kind >= ND_A_ADD && n->kind <= ND_A_SHR)) &&
+            n->lhs && n->lhs->kind == ND_VAR && n->lhs->var == v) {
+            *modified = true;
+        }
+        var_uses(n->lhs, v, uses, modified);
+        var_uses(n->rhs, v, uses, modified);
+        var_uses(n->cond, v, uses, modified);
+        var_uses(n->then_s, v, uses, modified);
+        var_uses(n->els, v, uses, modified);
+        var_uses(n->init, v, uses, modified);
+        var_uses(n->inc, v, uses, modified);
+        var_uses(n->body, v, uses, modified);
+        var_uses(n->args, v, uses, modified);
+    }
+}
+
+/* The call of a function that is made inline, as an expression: a block of
+ * statements, the arguments put where the parameters were and then the body,
+ * whose value is what was returned, written where the value of the call
+ * goes. */
+static Node *try_inline(Obj *fn, Node *call) {
+    Token *tok = call->tok;
+    Type *rt = fn->ty->ret;
+    Inl *in = (Inl *)xcalloc(1, sizeof(Inl));
+    in->nparams = fn->npargs;
+    in->params = (InlineParam *)xcalloc((size_t)(in->nparams ? in->nparams : 1),
+                                        sizeof(InlineParam));
+    Node *first = NULL;
+    Node **tail = &first;
+    Node *arg = call->args;
+    for (int i = 0; i < in->nparams; i++) {
+        InlineParam *p = &in->params[i];
+        p->param = fn->pargs[i];
+        p->arg = arg;
+        arg = arg ? arg->next : NULL;
+        long uses = 0;
+        bool modified = false;
+        var_uses(fn->fn_body, p->param, &uses, &modified);
+        modified = modified || p->param->addr_taken;
+        Node *value = NULL;
+        if (uses == 0) {
+            /* read by nobody: made for what it does, if anything */
+            if (p->arg && !plain_arg(p->arg)) {
+                value = p->arg;
+            }
+        } else if (modified || !p->arg || !plain_arg(p->arg)) {
+            p->temp = inline_local(p->param->name, p->param->ty, p->param->addr_taken);
+            Node *dst = new_var_node(p->temp, tok);
+            Node *asg = new_binary(ND_ASSIGN, dst, p->arg ? new_cast(p->arg, p->param->ty)
+                                                         : new_num(0, tok), tok);
+            asg->ty = dst->ty;
+            value = asg;
+        }
+        if (value) {
+            Node *st = new_unary(ND_EXPR_STMT, value, tok);
+            *tail = st;
+            tail = &st->next;
+        }
+    }
+    if (rt->kind != TY_VOID) {
+        /* What the returns are known by: a local of no frame and no register,
+         * for nothing is kept in it; the returns write where the value of the
+         * call goes (gen_expr_r, ND_COMPOUND). */
+        in->ret = new_var((char *)".L.inl.ret", rt, true);
+        in->ret->is_ret_marker = true;
+    }
+    Node *body = clone_in(in, fn->fn_body->body, true);
+    fn->was_inlined = true;
+    *tail = body;
+    while (*tail) {
+        tail = &(*tail)->next;
+    }
+    if (in->end_label) {
+        Node *l = new_node(ND_LABEL, tok);
+        l->label = in->end_label;
+        *tail = l;
+    }
+    Node *blk = new_node(ND_BLOCK, tok);
+    blk->ty = ty_void;
+    blk->body = first;
+    Node *res = in->ret ? new_var_node(in->ret, tok) : new_num(0, tok);
+    Node *n = new_binary(ND_COMPOUND, blk, res, tok);
+    n->ty = rt;
+    n->var = in->ret; /* what the returns write; NULL for void */
+    return n;
+}
+
+/* the functions a body comes to by name: in a call or by its address */
+static void mark_fn_refs(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_VAR && n->var->is_function) {
+            n->var->referenced = true;
+        }
+        mark_fn_refs(n->lhs);
+        mark_fn_refs(n->rhs);
+        mark_fn_refs(n->cond);
+        mark_fn_refs(n->then_s);
+        mark_fn_refs(n->els);
+        mark_fn_refs(n->init);
+        mark_fn_refs(n->inc);
+        mark_fn_refs(n->body);
+        mark_fn_refs(n->args);
+    }
+}
+
 /* declaration or function definition */
 static void declaration(Token **rest, Token *t,
                         Node **out_head, Node **out_tail) {
@@ -4557,16 +5050,21 @@ static void declaration(Token **rest, Token *t,
                                            ty_long);
             }
             Node *body = compound_stmt(&t2, t2);
-            if (ty->is_varargs) {
-                /* the unnamed arguments arrive in x0..x7: their slots, 8
-                 * bytes each, sit at the top of the frame for va_arg */
-                fn->va_area_off = align_to(locals_total, 8);
-                locals_total = fn->va_area_off + 64;
+            fn->fn_body = body;
+            /* The list of the locals ran from the last declared to the first:
+             * turned around, the parameters are at its head. */
+            fn->locals = NULL;
+            while (locals) {
+                Obj *next = locals->next;
+                locals->next = fn->locals;
+                fn->locals = locals;
+                locals = next;
             }
-            cur_fn->frame_size = align_to(locals_total, 16);
-            if (cur_fn->frame_size < 16) {
-                cur_fn->frame_size = 16;
-            }
+            /* Which locals live in a register is known now that the whole
+             * function is read, and one that does keeps no slot: the frame is
+             * laid out again for the others. */
+            plan_registers(fn);
+            lay_out_frame(fn);
             leave_scope();
             /* resolve gotos */
             for (struct GotoRef *g = gotos; g; g = g->next) {
@@ -4586,6 +5084,7 @@ static void declaration(Token **rest, Token *t,
             gotos = NULL;
             labels = NULL;
             fn->fn_body = body;
+            plan_inline(fn);
             fn->is_extern_proto = false;
             *rest = t2;
             return;
@@ -5235,6 +5734,10 @@ static Node *unary(Token **rest, Token *t) {
     }
     if (equal_tok(t, "&")) {
         Node *n = cast_expr(&t, t->next);
+        if (n->kind == ND_VAR) {
+            /* the address is out there: the variable is where it is */
+            n->var->addr_taken = true;
+        }
         Node *a = new_unary(ND_ADDR, n, t);
         a->ty = pointer_to(n->ty);
         *rest = t;
@@ -5385,6 +5888,11 @@ static Node *funcall(Token **rest, Token *t, Node *fn) {
         /* the callee receives its address in x8 and returns it in x0 */
         n->ret_buf = create_lvar(new_unique_name((char *)".L.ret"), ftype->ret);
     }
+    if (n->kind == ND_CALL && fn->var->can_inline) {
+        Node *inl = try_inline(fn->var, n);
+        *rest = t;
+        return inl;
+    }
     *rest = t;
     return n;
 }
@@ -5405,6 +5913,7 @@ static Node *struct_arg_copy(Node *arg) {
     addr->ty = pointer_to(arg->ty);
     Node *n = new_binary(ND_COMMA, copy, addr, t);
     n->ty = addr->ty;
+    n->ret_buf = tmp; /* says the argument is a struct, and where its copy is */
     return n;
 }
 
@@ -5901,9 +6410,10 @@ static bool asm_reg_clobber(char *name) {
 }
 
 /* what the statement says it changes besides its operands.  Memory and the
- * flags are nothing to this compiler, which keeps no value of the function
- * in a register or a flag from one statement to the next; the registers
- * the frame lives in are not allowed */
+ * flags are nothing to a variable kept in a register, of which no address
+ * was ever taken; x19..x28 are where such a variable lives, and a function
+ * that clobbers one of them keeps none there; the registers the frame
+ * lives in are not allowed */
 static void asm_clobber(char *name, Token *t) {
     static const char *const frame[] = {
         "x29", "w29", "fp", "x30", "w30", "lr", "sp", "wsp"
@@ -5918,6 +6428,17 @@ static void asm_clobber(char *name, Token *t) {
     }
     if (!asm_reg_clobber(name)) {
         error_tok(t, strcat2("unknown clobber \"", strcat2(name, "\": memory, cc, or a register x0..x30")));
+    }
+    /* x19..x28 are where a local lives when one is kept in a register: in a
+     * function with such a clobber none is */
+    if (cur_fn) {
+        int n = name[1] - '0';
+        if (name[2]) {
+            n = n * 10 + (name[2] - '0');
+        }
+        if (n >= 19 && n <= 28) {
+            cur_fn->no_reg_vars = true;
+        }
     }
 }
 
@@ -6303,8 +6824,12 @@ static void parse_program(Token *root) {
 
 /* ================= codegen (AArch64) ================= */
 
-/* registers used: x0 (value), x1/x2 (operands), x8 (address), x9/x10/x16/x17
- * (scratch). Everything else is untouched; callee-saved x19+ never used. */
+/* Registers used: x0-x7 carry a call's arguments and x0 its result; x8 says
+ * where a returned struct goes; x9-x17 hold the values an expression makes
+ * on its way; x19-x28 hold the local variables a function keeps in
+ * registers, each saved in the frame of a function that uses them; a
+ * function that calls nothing keeps its locals in the top of x9-x17 instead
+ * and saves nothing; x29 is the frame. */
 
 #define R_X0 0
 #define R_X1 1
@@ -6312,6 +6837,11 @@ static void parse_program(Token *root) {
 #define R_X8 8
 #define R_X9 9
 #define R_X10 10
+#define R_X11 11
+#define R_X12 12
+#define R_X13 13
+#define R_X14 14
+#define R_X15 15
 #define R_X16 16
 #define R_X17 17
 #define R_SP 31
@@ -6340,6 +6870,10 @@ struct Fixup {
 #define ASM_14  3
 #define ASM_21  4
 
+/* the compiler's own tests of a register: cbz and cbnz */
+#define JF_CBZ  5
+#define JF_CBNZ 6
+
 struct JumpFix {
     int  insn_idx;
     char *label;
@@ -6347,7 +6881,9 @@ struct JumpFix {
     int  cond_code;   /* for conditional branches */
     bool invert;      /* invert the condition */
     int  form;        /* 0 for the compiler's own branches, else a branch of
-                        the inline assembly with its field still empty */
+                        * the inline assembly with its field still empty,
+                        * else JF_CBZ or JF_CBNZ */
+    int  reg;         /* the register a JF_CBZ or JF_CBNZ tests */
 };
 
 static uint32_t *codebuf;
@@ -6364,9 +6900,6 @@ static char **label_names;
 static int   *label_pos;
 static int   nlabels;
 static int   labels_cap;
-
-static int cur_push_depth;
-static int max_push_depth;
 
 /* the __asm__ statement being assembled: its number in the function, and
  * how many numeric labels it has defined so far (the assembler keeps the
@@ -6399,6 +6932,19 @@ static void add_fixup(int insn_idx, int kind, Obj *sym, int64_t addend, int rtyp
 }
 
 static int define_label(char *name) {
+    /* A branch to what comes next goes nowhere: it is not made, where no
+     * label was already set to what comes next, for that one would come to
+     * point past it. */
+    bool followed = false;
+    for (int i = 0; i < nlabels; i++) {
+        followed = followed || label_pos[i] == codelen;
+    }
+    if (!followed && jfix_len > 0 && codelen > 0 &&
+        jfix_buf[jfix_len - 1].insn_idx == codelen - 1 &&
+        !jfix_buf[jfix_len - 1].conditional && jfix_buf[jfix_len - 1].label == name) {
+        codelen--;
+        jfix_len--;
+    }
     for (int i = 0; i < nlabels; i++) {
         if (strcmp(label_names[i], name) == 0) {
             label_pos[i] = codelen;
@@ -6431,7 +6977,180 @@ static void branch_to(char *name, bool conditional, int cond_code, bool invert) 
     jfix_buf[jfix_len].invert = invert;
     jfix_buf[jfix_len].form = 0; /* not a branch of inline assembly, whatever
                                   * an earlier function left in this slot */
+    jfix_buf[jfix_len].reg = 0;
     jfix_len++;
+}
+
+/* forward */
+static void gen_stmt(Node *node);
+static void gen_expr_r(Node *node, int dst, bool used);
+static void gen_cond_jump(Node *cond, char *label, bool if_true);
+static void gen_asm(Node *node);
+
+static void e_push_xreg(int reg);
+static void e_pop(int reg);
+static void e_stp_pre(int r1, int r2);
+static void e_ldp_post(int r1, int r2);
+
+/* --- the registers of an expression --- */
+
+/* The values an expression makes on their way live in scratch_regs, taken in
+ * this order and given back in the reverse, as from a stack: scratch_top is
+ * how many are in use.  A call leaves none of them what it was, and pushes
+ * the ones in use before it and pops them after.  An expression nested
+ * deeper than there are registers has the oldest of them give up its
+ * register to the stack until the deeper one is done; so does the next
+ * register when it is one the caller said to keep.  A register given up
+ * this way has its value back by the time the deeper expression is made, as
+ * every slot taken inside one is given back inside it; so a value is safe
+ * across a deeper expression unless it is used while that expression's own
+ * register is still in use, and then the two are named together to
+ * take_scratch_n. */
+static int scratch_regs[] = {R_X9, R_X10, R_X11, R_X12, R_X13, R_X14, R_X15, R_X16, R_X17};
+/* how many of them an expression can have: in a function that calls nothing
+ * the top ones hold its locals (plan_registers).  No part of this generator
+ * holds more than N_SCRATCH - N_LEAF_REGS of them at once, the block copy
+ * above all. */
+#define N_SCRATCH ((int)(sizeof(scratch_regs) / sizeof(scratch_regs[0])))
+static int n_scratch = N_SCRATCH;
+static int scratch_top;
+
+#define MAX_SLOTS 64
+
+static int  slot_regno[MAX_SLOTS];    /* the register of each slot in use */
+static int  slot_gave[MAX_SLOTS];     /* the slot whose register this one took */
+static bool slot_on_stack[MAX_SLOTS];
+static bool slot_holds[MAX_SLOTS];    /* whether the expression that took the slot waits for a value in its register: so unless it said the register was empty to begin with, and again from the moment a deeper one names the register to leave alone */
+static bool slot_gave_empty[MAX_SLOTS]; /* the register this slot took had nothing in it: nothing was pushed for it */
+
+/* A scratch register; the registers named in keep, as many as there are,
+ * are not handed out.  The caller gives the register back with give_scratch
+ * once its value is used.  A slot holds a value, and keeps it around a call,
+ * unless the one that took it said the register was empty to begin with
+ * (scratch_empty): the register a statement or a condition is made in holds
+ * nothing while its first operand is made, and is not saved around a call in
+ * that operand, nor is anything pushed when a deeper slot takes it.  From
+ * the moment a deeper one names the register it holds a value again. */
+static int take_scratch_n(const int *keep, int nkeep) {
+    if (scratch_top >= MAX_SLOTS) {
+        error_nof("internal error: an expression nested too deeply");
+    }
+    int slot = scratch_top;
+    int r;
+    bool free_one = slot < n_scratch;
+    for (int k = 0; k < nkeep; k++) {
+        free_one = free_one && scratch_regs[slot] != keep[k];
+        for (int i = 0; i < slot; i++) {
+            if (slot_regno[i] == keep[k]) {
+                slot_holds[i] = true;
+            }
+        }
+    }
+    if (free_one) {
+        r = scratch_regs[slot];
+        slot_gave[slot] = -1;
+    } else {
+        /* a slot that holds nothing gives its register before any other does,
+         * and for nothing */
+        int giver = -1;
+        for (int pass = 0; pass < 2 && giver < 0; pass++) {
+            for (int i = 0; i < slot; i++) {
+                if (slot_on_stack[i] || (pass == 0 && slot_holds[i])) {
+                    continue;
+                }
+                bool kept = false;
+                for (int k = 0; k < nkeep; k++) {
+                    kept = kept || slot_regno[i] == keep[k];
+                }
+                if (!kept) {
+                    giver = i;
+                    break;
+                }
+            }
+        }
+        if (giver < 0) {
+            error_nof("internal error: no register for an expression");
+        }
+        r = slot_regno[giver];
+        slot_gave_empty[slot] = !slot_holds[giver];
+        if (!slot_gave_empty[slot]) {
+            e_push_xreg(r);
+        }
+        slot_on_stack[giver] = true;
+        slot_gave[slot] = giver;
+    }
+    slot_regno[slot] = r;
+    slot_holds[slot] = true;
+    scratch_top++;
+    return r;
+}
+
+static int take_scratch2(int keep, int keep2) {
+    int keep_both[2] = {keep, keep2};
+    return take_scratch_n(keep_both, 2);
+}
+
+/* that nothing is in the register yet: an expression is about to be made
+ * in it, and until a deeper one names it nothing waits for it.  A slot
+ * whose value is on the stack, because a deeper one took its register,
+ * keeps its mark: the value comes back into the register with the slot */
+static void scratch_empty(int reg) {
+    for (int i = 0; i < scratch_top; i++) {
+        if (slot_regno[i] == reg && !slot_on_stack[i]) {
+            slot_holds[i] = false;
+        }
+    }
+}
+
+static int take_scratch(int keep) {
+    return take_scratch2(keep, -1);
+}
+
+static void give_scratch(void) {
+    scratch_top--;
+    if (slot_gave[scratch_top] >= 0) {
+        if (!slot_gave_empty[scratch_top]) {
+            e_pop(slot_regno[scratch_top]);
+        }
+        slot_on_stack[slot_gave[scratch_top]] = false;
+    }
+}
+
+/* The scratch registers in use that have to come through a call: those with
+ * a value in them waited for, and in their registers, with dst, which the
+ * call is about to fill, left out.  The list goes to saved, and how many
+ * there are is what comes back. */
+static int live_for_call(int dst, int *saved) {
+    int n = 0;
+    for (int i = 0; i < scratch_top; i++) {
+        if (slot_holds[i] && !slot_on_stack[i] && slot_regno[i] != dst) {
+            saved[n++] = slot_regno[i];
+        }
+    }
+    return n;
+}
+
+/* registers onto the stack, two to 16 bytes, and back off it in the other
+ * order */
+static void push_regs(const int *regs, int n) {
+    int i = n;
+    for (; i >= 2; i -= 2) {
+        e_stp_pre(regs[i - 2], regs[i - 1]);
+    }
+    if (i == 1) {
+        e_push_xreg(regs[0]);
+    }
+}
+
+static void pop_regs(const int *regs, int n) {
+    int i = 0;
+    if (n & 1) {
+        e_pop(regs[0]);
+        i = 1;
+    }
+    for (; i < n; i += 2) {
+        e_ldp_post(regs[i], regs[i + 1]);
+    }
 }
 
 /* --- instruction emitters --- */
@@ -6446,44 +7165,157 @@ static void e_sub_reg(int rd, int rn, int rm) {
     emit(0xCB206000u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
 }
 
-static void e_add_imm(int rd, int rn, int64_t imm) {
-    /* 64-bit add immediate; large immediates go through x17 */
-    if (imm >= 0 && imm <= 4095) {
-        emit(0x91000000u | ((uint32_t)imm << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
-    } else {
-        /* movz/movk x17, imm; add rd, rn, x17 */
-        uint64_t u = (uint64_t)imm;
-        int emitted = 0;
-        for (int g = 0; g < 4; g++) {
-            uint32_t part = (uint32_t)((u >> (16 * g)) & 0xFFFFu);
-            if (g == 0) {
-                emit(0xD2800000u | ((uint32_t)g << 21) | (part << 5) | (uint32_t)R_X17);
-                emitted = 1;
-            } else if (part != 0) {
-                emit(0xF2800000u | ((uint32_t)g << 21) | (part << 5) | (uint32_t)R_X17);
+/* The power of two a value is, or -1 when it is not one */
+static int pow2_of(uint64_t v) {
+    if (v == 0 || (v & (v - 1)) != 0) {
+        return -1;
+    }
+    int k = 0;
+    while (!(v & 1)) {
+        v >>= 1;
+        k++;
+    }
+    return k;
+}
+
+/* rd = rn + rm << shift */
+static void e_add_lsl(int rd, int rn, int rm, int shift) {
+    emit(0x8B000000u | ((uint32_t)rm << 16) | ((uint32_t)shift << 10) |
+         ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
+static int log2i(int64_t v) {
+    int n = 0;
+    while (v > 1) {
+        v >>= 1;
+        n++;
+    }
+    return n;
+}
+
+/* The fields of a logical immediate, the mask a single and, orr or eor can
+ * carry: N, immr and imms for a value of the given width; -1 when the value
+ * is not one.  The mask is a run of ones, turned anywhere, in an element of
+ * 2, 4, 8, 16, 32 or 64 bits that fills the width by repetition; the element
+ * is the smallest the value allows, and it is neither all ones nor all
+ * zeros.  Checked against every field combination GNU's disassembler
+ * accepts. */
+static int enc_logical_imm(uint64_t val, int width) {
+    for (int e = 2; e <= width; e *= 2) {
+        uint64_t mask = e == 64 ? ~0ULL : ((1ULL << e) - 1);
+        uint64_t v = val & mask;
+        bool repeated = true;
+        for (int r = e; r < width; r += e) {
+            if (((val >> r) & mask) != v) {
+                repeated = false;
+                break;
             }
         }
-        if (!emitted) {
-            emit(0xD2800000u | (0u << 5) | (uint32_t)R_X17);
+        if (!repeated || v == 0 || v == mask) {
+            continue;
         }
-        e_add_reg(rd, rn, R_X17);
+        int ones = 0;
+        for (uint64_t w = v; w; w >>= 1) {
+            ones += (int)(w & 1);
+        }
+        uint64_t run = (1ULL << ones) - 1;
+        for (int r = 0; r < e; r++) {
+            /* the run turned right by r: immr */
+            uint64_t turned = r ? ((run >> r) | (run << (e - r))) : run;
+            if ((turned & mask) == v) {
+                int len = log2i(e);
+                /* S is the run less its first one; the bits of imms above S
+                 * say the size of the element, and N the widest one */
+                int imms = e == 64 ? ones - 1
+                                  : ((((1 << (5 - len)) - 1) << (len + 1)) | (ones - 1));
+                return (e == 64 ? 1 << 12 : 0) | (r << 6) | imms;
+            }
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/* rd = imm */
+static void e_load_imm(int rd, int64_t imm) {
+    uint64_t u = (uint64_t)imm;
+    int f = enc_logical_imm(u, 64);
+    if (f >= 0) {
+        /* orr rd, xzr, #mask */
+        emit(0xB2000000u | ((uint32_t)f << 10) | (31u << 5) | (uint32_t)rd);
+        return;
+    }
+    if (imm < 0 && imm >= -65536) {
+        /* movn rd, #~imm */
+        emit(0x92800000u | ((uint32_t)(~u & 0xFFFFu) << 5) | (uint32_t)rd);
+        return;
+    }
+    uint32_t part[4];
+    for (int g = 0; g < 4; g++) {
+        part[g] = (uint32_t)((u >> (16 * g)) & 0xFFFFu);
+    }
+    bool first = true;
+    for (int g = 0; g < 4; g++) {
+        if (part[g] == 0 && !first) {
+            continue;
+        }
+        emit((first ? 0xD2800000u : 0xF2800000u) | ((uint32_t)g << 21) | (part[g] << 5) |
+             (uint32_t)rd);
+        first = false;
+    }
+}
+
+/* rd = the low 32 bits of imm and nothing above: a value of a 4-byte type */
+static void e_load_imm32(int rd, int64_t imm) {
+    uint32_t u = (uint32_t)(uint64_t)imm;
+    int f = enc_logical_imm(u, 32);
+    if (f >= 0) {
+        emit(0x32000000u | ((uint32_t)f << 10) | (31u << 5) | (uint32_t)rd);
+        return;
+    }
+    if ((int32_t)u < 0 && (int32_t)u >= -65536) {
+        /* movn wd, #~imm */
+        emit(0x12800000u | ((uint32_t)(~u & 0xFFFFu) << 5) | (uint32_t)rd);
+        return;
+    }
+    uint32_t part[2] = {u & 0xFFFFu, u >> 16};
+    bool first = true;
+    for (int g = 0; g < 2; g++) {
+        if (part[g] == 0 && !first) {
+            continue;
+        }
+        emit((first ? 0x52800000u : 0x72800000u) | ((uint32_t)g << 21) | (part[g] << 5) |
+             (uint32_t)rd);
+        first = false;
+    }
+}
+
+/* rd = rn + imm and rd = rn - imm for any imm: in the instruction when it
+ * fits and through a scratch register when it does not; rn is kept, and so
+ * is the register rd is in, whose turn to be written is still to come */
+static void e_add_imm(int rd, int rn, int64_t imm) {
+    if (imm >= 0 && imm <= 4095) {
+        emit(0x91000000u | ((uint32_t)imm << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+    } else if (imm < 0 && imm >= -4095) {
+        emit(0xD1000000u | ((uint32_t)(-imm) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+    } else {
+        int t = take_scratch2(rn, rd);
+        e_load_imm(t, imm);
+        e_add_reg(rd, rn, t);
+        give_scratch();
     }
 }
 
 static void e_sub_imm(int rd, int rn, int64_t imm) {
     if (imm >= 0 && imm <= 4095) {
         emit(0xD1000000u | ((uint32_t)imm << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+    } else if (imm < 0 && imm >= -4095) {
+        emit(0x91000000u | ((uint32_t)(-imm) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
     } else {
-        uint64_t u = (uint64_t)imm;
-        for (int g = 0; g < 4; g++) {
-            uint32_t part = (uint32_t)((u >> (16 * g)) & 0xFFFFu);
-            if (g == 0) {
-                emit(0xD2800000u | ((uint32_t)g << 21) | (part << 5) | (uint32_t)R_X17);
-            } else if (part != 0) {
-                emit(0xF2800000u | ((uint32_t)g << 21) | (part << 5) | (uint32_t)R_X17);
-            }
-        }
-        e_sub_reg(rd, rn, R_X17);
+        int t = take_scratch2(rn, rd);
+        e_load_imm(t, imm);
+        e_sub_reg(rd, rn, t);
+        give_scratch();
     }
 }
 
@@ -6501,162 +7333,574 @@ static void e_mov_reg(int rd, int rm) {
     }
 }
 
-static void e_load_imm(int rd, int64_t v) {
-    uint64_t u = (uint64_t)v;
-    bool first = true;
-    for (int g = 0; g < 4; g++) {
-        uint32_t part = (uint32_t)((u >> (16 * g)) & 0xFFFFu);
-        if (first) {
-            emit(0xD2800000u | ((uint32_t)g << 21) | (part << 5) | (uint32_t)rd);
-            first = false;
-        } else if (part != 0) {
-            emit(0xF2800000u | ((uint32_t)g << 21) | (part << 5) | (uint32_t)rd);
-        }
+/* rd = the value of the type in rm: 8 bytes whole, or the low 32 bits,
+ * which is all a narrower type keeps in a register; a write to a w register
+ * sees to the rest */
+static void e_mov_typed(Type *ty, int rd, int rm) {
+    if (rd == rm) {
+        return;
     }
-    if (first) {
-        /* all groups zero (v == 0) */
-        emit(0xD2800000u | (0u << 5) | (uint32_t)rd);
+    if (ty->size == 8) {
+        e_mov_reg(rd, rm);
+    } else {
+        emit(0x2A0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd); /* mov wd, wm */
     }
-}
-
-/* unsigned-offset load/store; imm is the BYTE offset (already scaled) */
-static void e_ldr_uimm(int rt, int rn, int64_t byte_off, uint32_t base) {
-    int64_t scaled = byte_off;
-    emit(base | ((uint32_t)scaled << 10) | ((uint32_t)rn << 5) | (uint32_t)rt);
 }
 
 static void e_push_xreg(int reg) {
     /* str Xreg, [sp, #-16]! */
     emit(0xF8000C00u | ((uint32_t)(-16 & 0x1FF) << 12) | ((uint32_t)R_SP << 5) |
          (uint32_t)reg);
-    cur_push_depth++;
-    if (cur_push_depth > max_push_depth) {
-        max_push_depth = cur_push_depth;
-    }
-}
-
-static void e_push_x0(void) {
-    e_push_xreg(R_X0);
 }
 
 static void e_pop(int reg) {
     /* ldr Xreg, [sp], #16 */
     emit(0xF8400400u | ((uint32_t)16 << 12) | ((uint32_t)R_SP << 5) | (uint32_t)reg);
-    cur_push_depth--;
 }
 
-/* load/store value of type ty between x-reg `reg` and address in `addr` */
-static void gen_load(Type *ty, int addr, int reg) {
-    switch (ty->kind) {
-    case TY_BOOL:
-    case TY_CHAR:
-        if (ty->is_unsigned || ty->kind == TY_BOOL) {
-            e_ldr_uimm(reg, addr, 0, 0x39400000u); /* ldrb Wreg */
-        } else {
-            e_ldr_uimm(reg, addr, 0, 0x39800000u); /* ldrsb Xreg */
-        }
-        break;
-    case TY_SHORT:
-        if (ty->is_unsigned) {
-            e_ldr_uimm(reg, addr, 0, 0x79400000u); /* ldrh Wreg */
-        } else {
-            e_ldr_uimm(reg, addr, 0, 0x79800000u); /* ldrsh Xreg */
-        }
-        break;
-    case TY_INT:
-    case TY_ENUM:
-        if (ty->is_unsigned) {
-            e_ldr_uimm(reg, addr, 0, 0xB9400000u); /* ldr Wreg */
-        } else {
-            e_ldr_uimm(reg, addr, 0, 0xB9800000u); /* ldrsw Xreg */
-        }
-        break;
-    default: /* long, ptr */
-        e_ldr_uimm(reg, addr, 0, 0xF9400000u); /* ldr Xreg */
-        break;
+/* two x registers to [sp] and back: stp r1, r2, [sp, #-16]! and
+ * ldp r1, r2, [sp], #16 */
+static void e_stp_pre(int r1, int r2) {
+    emit(0xA9BF0000u | ((uint32_t)r2 << 10) | ((uint32_t)R_SP << 5) | (uint32_t)r1);
+}
+
+static void e_ldp_post(int r1, int r2) {
+    emit(0xA8C10000u | ((uint32_t)r2 << 10) | ((uint32_t)R_SP << 5) | (uint32_t)r1);
+}
+
+/* ldp or stp of two x registers at rn: by a signed offset of whole 8-byte
+ * steps (mode 0), or after it with the offset added to rn (mode 1) */
+static void e_pair(int mode, bool load, int r1, int r2, int rn, int64_t steps) {
+    emit((mode == 1 ? 0xA8800000u : 0xA9000000u) | (load ? 0x00400000u : 0u) |
+         ((uint32_t)(steps & 0x7F) << 15) | ((uint32_t)r2 << 10) | ((uint32_t)rn << 5) |
+         (uint32_t)r1);
+}
+
+/* cbz or cbnz rt, label */
+static void branch_zero(int rt, char *label, bool nonzero) {
+    int idx = emit(0xB4000000u | (nonzero ? 0x01000000u : 0u) | (uint32_t)rt);
+    if (jfix_len >= jfix_cap) {
+        jfix_cap = jfix_cap ? jfix_cap * 2 : 64;
+        jfix_buf = (struct JumpFix *)xrealloc(jfix_buf,
+                                              sizeof(struct JumpFix) * (size_t)jfix_cap);
     }
+    jfix_buf[jfix_len].insn_idx = idx;
+    jfix_buf[jfix_len].label = label;
+    jfix_buf[jfix_len].conditional = false;
+    jfix_buf[jfix_len].cond_code = 0;
+    jfix_buf[jfix_len].invert = false;
+    jfix_buf[jfix_len].form = nonzero ? JF_CBNZ : JF_CBZ;
+    jfix_buf[jfix_len].reg = rt;
+    jfix_len++;
 }
 
-static void gen_store(Type *ty, int addr, int reg) {
-    switch (ty->kind) {
-    case TY_BOOL:
-    case TY_CHAR:
-        e_ldr_uimm(reg, addr, 0, 0x39000000u); /* strb Wreg */
-        break;
-    case TY_SHORT:
-        e_ldr_uimm(reg, addr, 0, 0x79000000u); /* strh Wreg */
-        break;
-    case TY_INT:
-    case TY_ENUM:
-        e_ldr_uimm(reg, addr, 0, 0xB9000000u); /* str Wreg */
-        break;
-    default:
-        e_ldr_uimm(reg, addr, 0, 0xF9000000u); /* str Xreg */
-        break;
+/* --- loads and stores --- */
+
+/* the size of the access a type loads and stores with: log2 of its bytes */
+static int size_shift(Type *ty) {
+    return ty->size == 1 ? 0 : ty->size == 2 ? 1 : ty->size == 4 ? 2 : 3;
+}
+
+static bool fits_uimm(int64_t off, int shift) {
+    return off >= 0 && !(off & ((1 << shift) - 1)) && (off >> shift) < 4096;
+}
+
+/* The size and opc fields of a load or a store of type ty.  A load of a
+ * narrower type extends it as the type's signedness says, and to 32 bits
+ * only: see "a value in a register" below. */
+static uint32_t ls_head(Type *ty, bool load) {
+    int size = size_shift(ty);
+    int opc = 0;
+    if (load) {
+        if (size < 2) {
+            /* ldrb or ldrh, or ldrsb or ldrsh into a w register */
+            opc = ty->is_unsigned || ty->kind == TY_BOOL ? 1 : 3;
+        } else {
+            opc = 1;
+        }
     }
+    return ((uint32_t)size << 30) | ((uint32_t)opc << 22);
 }
 
-/* canonicalize x0 according to the type (narrow types re-extended) */
-static void gen_canon(Type *ty) {
-    if (!is_integer(ty)) {
+/* load ty from [rn + off] into rt */
+static void gen_load_at(Type *ty, int rn, int64_t off, int rt) {
+    uint32_t head = ls_head(ty, true);
+    if (fits_uimm(off, size_shift(ty))) {
+        emit(head | 0x39000000u | ((uint32_t)(off >> size_shift(ty)) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
         return;
     }
+    int t = take_scratch2(rn, rt);
+    e_add_imm(t, rn, off);
+    emit(head | 0x39000000u | ((uint32_t)t << 5) | (uint32_t)rt);
+    give_scratch();
+}
+
+/* store rt as ty at [rn + off] */
+static void gen_store_at(Type *ty, int rn, int64_t off, int rt) {
+    uint32_t head = ls_head(ty, false);
+    if (fits_uimm(off, size_shift(ty))) {
+        emit(head | 0x39000000u | ((uint32_t)(off >> size_shift(ty)) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+        return;
+    }
+    int t = take_scratch2(rn, rt);
+    e_add_imm(t, rn, off);
+    emit(head | 0x39000000u | ((uint32_t)t << 5) | (uint32_t)rt);
+    give_scratch();
+}
+
+/* load or store of type ty at [rn + rm] or [rn + rm << the size of ty] */
+static void gen_ls_indexed(Type *ty, bool load, int rn, int rm, bool by_size, int rt) {
+    emit(ls_head(ty, load) | 0x38200800u | ((uint32_t)rm << 16) | (3u << 13) |
+         (by_size ? 1u << 12 : 0u) | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+
+/* the relocation of a load or a store through the low 12 bits of a symbol */
+static int ldst_reloc(Type *ty) {
+    static const int types[4] = {
+        R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC,
+        R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC
+    };
+    return types[size_shift(ty)];
+}
+
+/* adrp rd, sym */
+static void emit_adrp(int rd, Obj *sym) {
+    int i = emit(0x90000000u | (uint32_t)rd);
+    add_fixup(i, FX_ADRPG, sym, 0, R_AARCH64_ADR_PREL_PG_HI21);
+}
+
+/* add rd, rd, :lo12:sym */
+static void emit_lo12_add(int rd, Obj *sym) {
+    int i = emit(0x91000000u | ((uint32_t)rd << 5) | (uint32_t)rd);
+    add_fixup(i, FX_LO12_ADD, sym, 0, R_AARCH64_ADD_ABS_LO12_NC);
+}
+
+/* ldr rt, [page, :lo12:sym] or str rt there */
+static void emit_ls_lo12(Type *ty, bool load, int page, int rt, Obj *sym) {
+    int i = emit(ls_head(ty, load) | 0x39000000u | ((uint32_t)page << 5) | (uint32_t)rt);
+    add_fixup(i, FX_LO12_LD, sym, 0, ldst_reloc(ty));
+}
+
+/* load a variable that is not a local: its page and the load in two
+ * instructions */
+static void load_var(Obj *var, Type *ty, int dst) {
+    emit_adrp(dst, var);
+    emit_ls_lo12(ty, true, dst, dst, var);
+}
+
+/* store to a variable that is not a local */
+static void store_var(Obj *var, Type *ty, int src) {
+    int page = take_scratch(src);
+    emit_adrp(page, var);
+    emit_ls_lo12(ty, false, page, src, var);
+    give_scratch();
+}
+
+/* A value in a register.  One of 8 bytes fills the register.  One of 1, 2
+ * or 4 bytes sits in its low bits with everything above them zero, the
+ * narrow type extended to 32 bits as its signedness says: a write to a w
+ * register sees to the upper half, and so do the loads.  So an operation on
+ * a 4-byte type is one w instruction and needs nothing after it, and a value
+ * of such a type widens to 8 bytes with one sxtw when the type is signed. */
+
+/* The value of a 1 or 2-byte type after an operation on it in 32 bits: the
+ * low bits again, as the type says; a bool, which only an assignment like
+ * b += 1 operates on, 0 or 1 */
+static void canon_narrow(Type *ty, int rd) {
+    if (ty->kind == TY_BOOL) {
+        emit(0x7100001Fu | ((uint32_t)rd << 5)); /* cmp wd, #0 */
+        emit(0x9A9F07E0u | (uint32_t)rd);        /* cset rd, ne */
+        return;
+    }
+    bool sign = !ty->is_unsigned;
     if (ty->size == 1) {
-        if (ty->is_unsigned || ty->kind == TY_BOOL) {
-            emit(0x53001C00u); /* uxtb w0, w0 */
-        } else {
-            emit(0x93401C00u); /* sxtb x0, w0 */
-        }
+        emit((sign ? 0x13001C00u : 0x53001C00u) | ((uint32_t)rd << 5) | (uint32_t)rd);
     } else if (ty->size == 2) {
-        if (ty->is_unsigned) {
-            emit(0x53003C00u); /* uxth w0, w0 */
-        } else {
-            emit(0x93403C00u); /* sxth x0, w0 */
-        }
-    } else if (ty->size == 4) {
-        if (ty->is_unsigned) {
-            emit(0x2A0003E0u); /* mov w0, w0 (zero-extend) */
-        } else {
-            emit(0x93407C00u); /* sxtw x0, w0 */
-        }
+        emit((sign ? 0x13003C00u : 0x53003C00u) | ((uint32_t)rd << 5) | (uint32_t)rd);
     }
 }
 
-/* forward */
-static void gen_expr(Node *node);
-static void gen_stmt(Node *node);
-static void gen_expr_top(Node *node);
-static void gen_asm(Node *node);
+/* a constant of a type in a register */
+static void load_const(Type *ty, int dst, int64_t v) {
+    /* v is of the type already, a narrow one extended to 32 bits */
+    if (ty->size == 8) {
+        e_load_imm(dst, v);
+    } else {
+        e_load_imm32(dst, v);
+    }
+}
 
-/* --- address generation: result in x0 --- */
+/* What a call left in a register as its result, made a value of its type:
+ * the callee says nothing of the bits above a narrow one */
+static void canon_result(Type *ty, int rd) {
+    if (ty->size == 4 && is_integer(ty)) {
+        emit(0x2A0003E0u | ((uint32_t)rd << 16) | (uint32_t)rd); /* mov wd, wd */
+    } else if (ty->size < 4 && is_integer(ty)) {
+        emit(0x2A0003E0u | ((uint32_t)rd << 16) | (uint32_t)rd); /* mov wd, wd */
+        canon_narrow(ty, rd);
+    }
+}
 
-static void gen_addr(Node *node) {
-    switch (node->kind) {
-    case ND_VAR: {
-        Obj *var = node->var;
-        if (var->is_local) {
-            e_add_imm(R_X0, R_X29, (int64_t)var->offset);
-        } else {
-            int i = emit(0x90000000u | ((uint32_t)R_X0)); /* adrp x0, sym */
-            add_fixup(i, FX_ADRPG, var, 0, R_AARCH64_ADR_PREL_PG_HI21);
-            i = emit(0x91000000u | ((uint32_t)R_X0 << 5) | (uint32_t)R_X0);
-            add_fixup(i, FX_LO12_ADD, var, 0, R_AARCH64_ADD_ABS_LO12_NC);
+/* a cast: the value of node->lhs->ty in rd becomes one of node->ty */
+static void gen_cast(Node *node, int rd) {
+    Type *to = node->ty;
+    Type *from = node->lhs->ty;
+    uint32_t r = (uint32_t)rd << 5 | (uint32_t)rd;
+    if (to->kind == TY_BOOL) {
+        /* x0 = (x0 != 0) */
+        emit((from->size == 8 ? 0xF100001Fu : 0x7100001Fu) | ((uint32_t)rd << 5));
+        emit(0x9A9F07E0u | (uint32_t)rd); /* cset rd, ne */
+        return;
+    }
+    if (from->kind == TY_BOOL) {
+        /* a bool is loaded as the byte it was stored as: 0 or 1 when it was
+         * stored as one, and made that here whatever it was */
+        emit(0x7100001Fu | ((uint32_t)rd << 5)); /* cmp wd, #0 */
+        emit(0x9A9F07E0u | (uint32_t)rd);        /* cset rd, ne */
+        return;
+    }
+    if (!is_integer(from)) {
+        /* a pointer to an integer: a value of 8 bytes */
+        if (to->size == 4) {
+            emit(0x2A0003E0u | ((uint32_t)rd << 16) | (uint32_t)rd);
+        } else if (to->size < 4) {
+            emit(0x2A0003E0u | ((uint32_t)rd << 16) | (uint32_t)rd);
+            canon_narrow(to, rd);
         }
         return;
     }
-    case ND_DEREF:
-        gen_expr(node->lhs);
-        return;
-    case ND_MEMBER:
-        gen_addr(node->lhs);
-        if (node->member->offset > 0) {
-            e_add_imm(R_X0, R_X0, (int64_t)node->member->offset);
+    bool sign = !(from->is_unsigned || from->kind == TY_BOOL);
+    if (to->size == 8) {
+        if (from->size == 4 && sign) {
+            emit(0x93407C00u | r); /* sxtw xd, wd */
+        } else if (from->size == 2 && sign) {
+            emit(0x93403C00u | r); /* sxth xd, wd */
+        } else if (from->size == 1 && sign) {
+            emit(0x93401C00u | r); /* sxtb xd, wd */
         }
         return;
-    case ND_COMMA:
-        gen_expr(node->lhs);
-        gen_addr(node->rhs);
+    }
+    if (to->size == 4) {
+        if (from->size == 8) {
+            emit(0x2A0003E0u | ((uint32_t)rd << 16) | (uint32_t)rd); /* mov wd, wd */
+        } else if (from->size < 4 && sign) {
+            emit((from->size == 2 ? 0x13003C00u : 0x13001C00u) | r); /* sxth/sxtb wd, wd */
+        }
         return;
+    }
+    canon_narrow(to, rd);
+}
+
+/* a value one register holds: an integer, an enum or a pointer.  An array
+ * is not one, pointer-like as the arithmetic of its name is. */
+static bool is_register_type(Type *ty) {
+    return is_integer(ty) || ty->kind == TY_PTR;
+}
+
+/* whether the expression comes to the variable at all: it is read, or
+ * written, anywhere in it */
+static bool uses_var(Node *n, Obj *var) {
+    if (!n) {
+        return false;
+    }
+    if (n->kind == ND_VAR && n->var == var) {
+        return true;
+    }
+    if (uses_var(n->lhs, var) || uses_var(n->rhs, var) || uses_var(n->cond, var) ||
+        uses_var(n->then_s, var) || uses_var(n->els, var) || uses_var(n->init, var) ||
+        uses_var(n->inc, var) || uses_var(n->body, var)) {
+        return true;
+    }
+    for (Node *a = n->args; a; a = a->next) {
+        if (uses_var(a, var)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static Node *strip_const(Node *addr, int64_t *dist);
+
+/* A place through a pointer that lives in a register: *p, p->a, p->a->b,
+ * and one a constant distance from them.  The register is what comes back
+ * and the distance goes to *off; -1 when the place is not of that kind. */
+static int reg_deref_base(Node *node, int64_t *off) {
+    Node *n = node;
+    int64_t d = 0;
+    while (n->kind == ND_MEMBER) {
+        d += n->member->offset;
+        n = n->lhs;
+    }
+    if (n->kind != ND_DEREF) {
+        return -1;
+    }
+    int64_t c;
+    Node *p = strip_const(n->lhs, &c);
+    if (p->kind != ND_VAR || !p->var->is_local || p->var->reg < 0) {
+        return -1;
+    }
+    *off = d + c;
+    return p->var->reg;
+}
+
+/* --- addresses --- */
+
+static bool is_pow2(int64_t v) {
+    return v > 0 && (v & (v - 1)) == 0;
+}
+
+/* The value of a node that is a constant integer expression, as the
+ * instructions would make it; false when it is not one. */
+static bool fold_int(Node *n, int64_t *out) {
+    if (!is_integer(n->ty)) {
+        return false;
+    }
+    int64_t v = 0;
+    switch (n->kind) {
+    case ND_NUM:
+        v = n->val;
+        break;
+    case ND_CAST:
+    case ND_NEG:
+    case ND_BNOT:
+    case ND_NOT: {
+        if (!fold_int(n->lhs, &v)) {
+            return false;
+        }
+        if (n->kind == ND_NEG) {
+            v = (int64_t)0 - v;
+        } else if (n->kind == ND_BNOT) {
+            v = ~v;
+        } else if (n->kind == ND_NOT) {
+            v = v == 0;
+        }
+        break;
+    }
+    case ND_ADD: case ND_SUB: case ND_MUL:
+    case ND_AND: case ND_OR: case ND_XOR:
+    case ND_SHL: case ND_SHR: case ND_DIV: case ND_MOD:
+    case ND_EQ: case ND_NE: case ND_LT: case ND_LE: {
+        int64_t a, b;
+        if (!fold_int(n->lhs, &a) || !fold_int(n->rhs, &b)) {
+            return false;
+        }
+        bool uns = n->lhs->ty->is_unsigned;
+        switch (n->kind) {
+        case ND_ADD: v = (int64_t)((uint64_t)a + (uint64_t)b); break;
+        case ND_SUB: v = (int64_t)((uint64_t)a - (uint64_t)b); break;
+        case ND_MUL: v = (int64_t)((uint64_t)a * (uint64_t)b); break;
+        case ND_AND: v = a & b; break;
+        case ND_OR: v = a | b; break;
+        case ND_XOR: v = a ^ b; break;
+        case ND_SHL:
+        case ND_SHR: {
+            /* the count is taken to the bits the instruction works on */
+            int bits = n->lhs->ty->size == 8 ? 64 : 32;
+            int c = (int)(b & (bits - 1));
+            v = n->kind == ND_SHL ? (int64_t)((uint64_t)a << c)
+                                  : uns ? (int64_t)((uint64_t)a >> c) : a >> c;
+            break;
+        }
+        case ND_DIV:
+        case ND_MOD:
+            if (b == 0) {
+                return false;
+            }
+            if (uns) {
+                v = n->kind == ND_DIV ? (int64_t)((uint64_t)a / (uint64_t)b)
+                                      : (int64_t)((uint64_t)a % (uint64_t)b);
+            } else if (a == (int64_t)0x8000000000000000LL && b == -1) {
+                /* what sdiv and msub give where C leaves it open */
+                v = n->kind == ND_DIV ? a : 0;
+            } else {
+                v = n->kind == ND_DIV ? a / b : a % b;
+            }
+            break;
+        case ND_EQ: v = a == b; break;
+        case ND_NE: v = a != b; break;
+        case ND_LT: v = uns ? (uint64_t)a < (uint64_t)b : a < b; break;
+        case ND_LE: v = uns ? (uint64_t)a <= (uint64_t)b : a <= b; break;
+        default:
+            return false;
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+    *out = eval_wrap(n, v);
+    return true;
+}
+
+/* An address that is another one at a distance: the expression the address
+ * is made from is returned and the distance in *dist; the node itself, at
+ * no distance, when it is not one. */
+static Node *strip_const(Node *addr, int64_t *dist) {
+    *dist = 0;
+    if (addr->kind != ND_ADD && addr->kind != ND_SUB) {
+        return addr;
+    }
+    int64_t c;
+    if (is_ptr_like(addr->lhs->ty) && fold_int(addr->rhs, &c)) {
+        *dist = addr->kind == ND_ADD ? c : -c;
+        return addr->lhs;
+    }
+    if (addr->kind == ND_ADD && is_ptr_like(addr->rhs->ty) && fold_int(addr->lhs, &c)) {
+        *dist = c;
+        return addr->rhs;
+    }
+    return addr;
+}
+
+/* Whether an address is a pointer and an index beside it, the index times a
+ * scale that is a power of two: p + i, p + i * n, a[i].  The parts are
+ * returned; false when it is not one. */
+static bool index_parts(Node *addr, Node **ptr, Node **idx, int64_t *scale) {
+    if (addr->kind != ND_ADD) {
+        return false;
+    }
+    Node *p, *o;
+    if (is_ptr_like(addr->lhs->ty) && is_integer(addr->rhs->ty)) {
+        p = addr->lhs;
+        o = addr->rhs;
+    } else if (is_ptr_like(addr->rhs->ty) && is_integer(addr->lhs->ty)) {
+        p = addr->rhs;
+        o = addr->lhs;
+    } else {
+        return false;
+    }
+    Node *i;
+    int64_t s, other;
+    if (o->kind == ND_MUL) {
+        if (fold_int(o->lhs, &s) && !fold_int(o->rhs, &other)) {
+            i = o->rhs;
+        } else if (fold_int(o->rhs, &s) && !fold_int(o->lhs, &other)) {
+            i = o->lhs;
+        } else {
+            return false;
+        }
+    } else {
+        i = o;
+        s = 1;
+    }
+    /* the scale is the size of what the pointer reaches, and an instruction
+     * can shift by at most three */
+    if (!is_pow2(s) || s > 8 || p->ty->base == NULL || p->ty->base->size != s) {
+        return false;
+    }
+    *ptr = p;
+    *idx = i;
+    *scale = s;
+    return true;
+}
+
+/* The local variable an lvalue is a member of, and the byte distance into
+ * the frame to it; NULL when the lvalue is not one.  A plain local is at the
+ * distance of its own offset. */
+static Obj *local_member_base(Node *node, int64_t *off) {
+    *off = 0;
+    Node *n = node;
+    while (n->kind == ND_MEMBER) {
+        *off += n->member->offset;
+        n = n->lhs;
+    }
+    if (n->kind != ND_VAR || !n->var->is_local) {
+        return NULL;
+    }
+    *off += n->var->offset;
+    return n->var;
+}
+
+/* Whether an expression makes a call on its way */
+static bool node_has_call(Node *n);
+static bool stmts_have_call(Node *s) {
+    for (; s; s = s->next) {
+        if (node_has_call(s)) {
+            return true;
+        }
+    }
+    return false;
+}
+static bool node_has_call(Node *n) {
+    if (!n) {
+        return false;
+    }
+    switch (n->kind) {
+    case ND_CALL:
+    case ND_CALLPTR:
+        return true;
+    case ND_BLOCK:
+        return stmts_have_call(n->body);
+    case ND_COMPOUND:
+        return stmts_have_call(n->lhs) || node_has_call(n->rhs);
+    default:
+        return node_has_call(n->lhs) || node_has_call(n->rhs) || node_has_call(n->cond) ||
+               node_has_call(n->then_s) || node_has_call(n->els) || node_has_call(n->body) ||
+               node_has_call(n->init) || node_has_call(n->inc);
+    }
+}
+
+/* --- the address of an lvalue --- */
+
+/* The address of the lvalue in dst, with a constant distance to it left in
+ * *off for the load or the store to carry; the distance is added to what
+ * *off held. */
+static void gen_addr_off(Node *node, int dst, int64_t *off) {
+    switch (node->kind) {
+    case ND_VAR:
+        if (node->var->is_local) {
+            if (node->var->reg >= 0) {
+                error_nof("internal error: the address of a variable in a register");
+            }
+            e_add_imm(dst, R_X29, (int64_t)node->var->offset);
+        } else {
+            emit_adrp(dst, node->var);
+            emit_lo12_add(dst, node->var);
+        }
+        return;
+    case ND_DEREF: {
+        /* the pointer, with a constant distance left to the load */
+        Node *p = strip_const(node->lhs, off);
+        Node *base, *idx;
+        int64_t scale;
+        if (index_parts(p, &base, &idx, &scale)) {
+            gen_expr_r(base, dst, true);
+            int t = take_scratch(dst);
+            gen_expr_r(idx, t, true);
+            if (scale == 1) {
+                e_add_reg(dst, dst, t);
+            } else {
+                e_add_lsl(dst, dst, t, log2i(scale));
+            }
+            give_scratch();
+        } else {
+            gen_expr_r(p, dst, true);
+        }
+        return;
+    }
+    case ND_MEMBER:
+        gen_addr_off(node->lhs, dst, off);
+        *off += node->member->offset;
+        return;
+    case ND_CALL:
+    case ND_CALLPTR:
+        /* the member of a struct a call returns: the value of the call is
+         * where the struct is, in the frame of this function */
+        if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION) {
+            gen_expr_r(node, dst, true);
+            return;
+        }
+        break;
+    case ND_COMMA: {
+        int t = take_scratch(dst);
+        scratch_empty(dst);
+        gen_expr_r(node->lhs, t, false);
+        give_scratch();
+        gen_addr_off(node->rhs, dst, off);
+        return;
+    }
     case ND_ASSIGN:
     case ND_A_ADD:
     case ND_A_SUB:
@@ -6668,22 +7912,21 @@ static void gen_addr(Node *node) {
     case ND_A_XOR:
     case ND_A_SHL:
     case ND_A_SHR:
-        gen_addr(node->lhs);
+        /* the value of an assignment is the place it stored to */
+        gen_addr_off(node->lhs, dst, off);
         return;
     case ND_CAST:
-        gen_addr(node->lhs);
+        gen_addr_off(node->lhs, dst, off);
         return;
     case ND_COND: {
         /* ?: of lvalues (rare) */
         char *lelse = uniq_label((char *)".L.celse.");
         char *lend = uniq_label((char *)".L.cend.");
-        gen_expr(node->cond);
-        emit(0xF100001Fu); /* cmp x0, #0 */
-        branch_to(lelse, true, 0, false); /* b.eq */
-        gen_addr(node->then_s);
+        gen_cond_jump(node->cond, lelse, false);
+        gen_addr_off(node->then_s, dst, off);
         branch_to(lend, false, 0, false);
         define_label(lelse);
-        gen_addr(node->els);
+        gen_addr_off(node->els, dst, off);
         define_label(lend);
         return;
     }
@@ -6691,6 +7934,99 @@ static void gen_addr(Node *node) {
         error_tok(node->tok, "not an lvalue");
     }
 }
+
+/* the address of the lvalue in dst */
+static void gen_addr_r(Node *node, int dst) {
+    int64_t off = 0;
+    gen_addr_off(node, dst, &off);
+    if (off != 0) {
+        e_add_imm(dst, dst, off);
+    }
+}
+
+/* --- block copies --- */
+
+/* size bytes from [src] to [dst]; both are kept, and the scratch registers
+ * above the ones in use do the work: three at the most, since a function that
+ * calls nothing has four of the nine for its locals.  Few bytes go in pairs
+ * of instructions; many go 16 at a time in a loop that walks the two
+ * addresses, put back where they were when live says they are read after.
+ * Nothing is read or written beyond the bytes themselves. */
+static void gen_block_copy(int dst, int src, int64_t size, bool live) {
+    if (size <= 0) {
+        return;
+    }
+    int keep[4];
+    int nk = 0;
+    keep[nk++] = dst;
+    keep[nk++] = src;
+    int t0 = take_scratch_n(keep, nk);
+    keep[nk++] = t0;
+    int t1 = take_scratch_n(keep, nk);
+    if (size <= 64) {
+        int64_t d = 0;
+        for (; size - d >= 16; d += 16) {
+            e_pair(0, true, t0, t1, src, d / 8);
+            e_pair(0, false, t0, t1, dst, d / 8);
+        }
+        if (size - d >= 8) {
+            emit(0xF9400000u | ((uint32_t)(d / 8) << 10) | ((uint32_t)src << 5) | (uint32_t)t0);
+            emit(0xF9000000u | ((uint32_t)(d / 8) << 10) | ((uint32_t)dst << 5) | (uint32_t)t0);
+            d += 8;
+        }
+        if (size - d >= 4) {
+            emit(0xB9400000u | ((uint32_t)(d / 4) << 10) | ((uint32_t)src << 5) | (uint32_t)t0);
+            emit(0xB9000000u | ((uint32_t)(d / 4) << 10) | ((uint32_t)dst << 5) | (uint32_t)t0);
+            d += 4;
+        }
+        if (size - d >= 2) {
+            emit(0x79400000u | ((uint32_t)(d / 2) << 10) | ((uint32_t)src << 5) | (uint32_t)t0);
+            emit(0x79000000u | ((uint32_t)(d / 2) << 10) | ((uint32_t)dst << 5) | (uint32_t)t0);
+            d += 2;
+        }
+        if (size - d >= 1) {
+            emit(0x39400000u | ((uint32_t)d << 10) | ((uint32_t)src << 5) | (uint32_t)t0);
+            emit(0x39000000u | ((uint32_t)d << 10) | ((uint32_t)dst << 5) | (uint32_t)t0);
+        }
+        give_scratch();
+        give_scratch();
+        return;
+    }
+    keep[nk++] = t1;
+    int n = take_scratch_n(keep, nk);
+    char *loop = uniq_label((char *)".L.mcpy.");
+    char *tail = uniq_label((char *)".L.mcpytail.");
+    int64_t rest = size % 16;
+    e_load_imm(n, size / 16);
+    define_label(loop);
+    branch_zero(n, tail, false);
+    e_pair(1, true, t0, t1, src, 2);  /* ldp t0, t1, [src], #16 */
+    e_pair(1, false, t0, t1, dst, 2); /* stp t0, t1, [dst], #16 */
+    e_add_imm(n, n, -1);
+    branch_to(loop, false, 0, false);
+    define_label(tail);
+    int64_t d = 0;
+    if (rest >= 8) {
+        emit(0xF9400000u | ((uint32_t)src << 5) | (uint32_t)t0);
+        emit(0xF9000000u | ((uint32_t)dst << 5) | (uint32_t)t0);
+        d = 8;
+    }
+    for (; d < rest; d++) {
+        /* the rest by bytes: nothing says where it stands */
+        emit(0x39400000u | ((uint32_t)d << 10) | ((uint32_t)src << 5) | (uint32_t)t0);
+        emit(0x39000000u | ((uint32_t)d << 10) | ((uint32_t)dst << 5) | (uint32_t)t0);
+    }
+    give_scratch();
+    give_scratch();
+    give_scratch();
+    if (live) {
+        /* the two addresses again where they were */
+        e_sub_imm(src, src, size - rest);
+        e_sub_imm(dst, dst, size - rest);
+    }
+}
+
+/* --- expressions: the operation of a binary node --- */
 
 static int cond_code_for(Node *node) {
     switch (node->kind) {
@@ -6703,407 +8039,1182 @@ static int cond_code_for(Node *node) {
     }
 }
 
-/* struct block copy: src address in x0, dst address in x1; dst addr in x0.
- * Copies 8-byte words while possible, then bytes for the remainder. */
-static void gen_struct_copy(int64_t size) {
-    e_mov_reg(R_X9, R_X0);  /* src */
-    e_mov_reg(R_X10, R_X1); /* dst */
-    if (size == 0) {
-        return;
-    }
-    int64_t words = size / 8;
-    int64_t rem = size % 8;
-    if (words > 0) {
-        e_load_imm(R_X17, words);
-        char *loop = uniq_label((char *)".L.mcpyw.");
-        char *done = uniq_label((char *)".L.mcpywdone.");
-        define_label(loop);
-        emit(0xF100023Fu); /* cmp x17, #0 */
-        branch_to(done, true, 0, false); /* b.eq */
-        emit(0xF9400000u | ((uint32_t)R_X9 << 5) | (uint32_t)R_X2); /* ldr x2,[x9] */
-        emit(0xF9000000u | ((uint32_t)R_X10 << 5) | (uint32_t)R_X2); /* str x2,[x10] */
-        e_add_imm(R_X9, R_X9, 8);
-        e_add_imm(R_X10, R_X10, 8);
-        e_sub_imm(R_X17, R_X17, 1);
-        branch_to(loop, false, 0, false);
-        define_label(done);
-    }
-    if (rem > 0) {
-        e_load_imm(R_X17, rem);
-        char *loop = uniq_label((char *)".L.mcpyb.");
-        char *done = uniq_label((char *)".L.mcpybdone.");
-        define_label(loop);
-        emit(0xF100023Fu); /* cmp x17, #0 */
-        branch_to(done, true, 0, false); /* b.eq */
-        emit(0x39400000u | ((uint32_t)R_X9 << 5) | (uint32_t)R_X2); /* ldrb w2,[x9] */
-        emit(0x39000000u | ((uint32_t)R_X10 << 5) | (uint32_t)R_X2); /* strb w2,[x10] */
-        e_add_imm(R_X9, R_X9, 1);
-        e_add_imm(R_X10, R_X10, 1);
-        e_sub_imm(R_X17, R_X17, 1);
-        branch_to(loop, false, 0, false);
-        define_label(done);
-    }
-    /* the destination, where the loops left off minus its size: the value
-     * of a struct assignment (p3 = p2 = p1) */
-    e_sub_imm(R_X0, R_X10, size);
+static bool is_cmp_kind(int kind) {
+    return kind == ND_EQ || kind == ND_NE || kind == ND_LT || kind == ND_LE;
 }
 
-static void gen_expr(Node *node) {
-    switch (node->kind) {
-    case ND_NUM:
-        e_load_imm(R_X0, node->val);
-        gen_canon(node->ty);
-        return;
-    case ND_VAR: {
-        if (node->var->ty->kind == TY_ARRAY || node->var->ty->kind == TY_FUNC ||
-            node->var->ty->kind == TY_STRUCT || node->var->ty->kind == TY_UNION) {
-            gen_addr(node);
-            return;
-        }
-        gen_addr(node);
-        gen_load(node->ty, R_X0, R_X0);
-        return;
-    }
-    case ND_MEMBER:
-        if (node->member->ty->kind == TY_ARRAY || node->member->ty->kind == TY_STRUCT ||
-            node->member->ty->kind == TY_UNION) {
-            gen_addr(node);
-            return;
-        }
-        gen_addr(node);
-        gen_load(node->ty, R_X0, R_X0);
-        return;
-    case ND_DEREF:
-        if (node->ty->kind == TY_ARRAY || node->ty->kind == TY_STRUCT ||
-            node->ty->kind == TY_UNION || node->ty->kind == TY_FUNC) {
-            gen_expr(node->lhs);
-            return;
-        }
-        gen_expr(node->lhs);
-        gen_load(node->ty, R_X0, R_X0);
-        return;
-    case ND_CAST: {
-        gen_expr(node->lhs);
-        if (node->ty->kind == TY_BOOL) {
-            /* cast-to-bool: x0 = (x0 != 0), value-preserving for all scalars */
-            emit(0xF100001Fu); /* cmp x0, #0 */
-            /* cset x0, ne == csinc x0, xzr, xzr, eq */
-            emit(0x9A9F07E0u | ((uint32_t)((1 ^ 1) & 0xF) << 12));
-            return;
-        }
-        gen_canon(node->ty);
-        return;
-    }
-    case ND_ADDR:
-        gen_addr(node->lhs);
-        return;
-    case ND_ASSIGN: {
-        if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION) {
-            /* gen_struct_copy emits: x9 = src (x0), x10 = dst (x1) */
-            gen_expr(node->rhs);   /* src -> x0: a struct value is its address */
-            e_push_x0();
-            gen_addr(node->lhs);   /* dst -> x0 */
-            e_mov_reg(R_X1, R_X0); /* dst -> x1 */
-            e_pop(R_X0);           /* src -> x0 */
-            gen_struct_copy(node->ty->size);
-            return;
-        }
-        gen_addr(node->lhs);
-        e_push_x0();
-        gen_expr_top(node->rhs);
-        e_pop(R_X8); /* x8 = lhs address */
-        gen_store(node->ty, R_X8, R_X0);
-        return;
-    }
-    default:
-        gen_expr_top(node);
-        return;
-    }
+static bool is_commutative(int kind) {
+    return kind == ND_ADD || kind == ND_MUL || kind == ND_AND || kind == ND_OR ||
+           kind == ND_XOR || kind == ND_EQ || kind == ND_NE;
 }
 
-/* binary nodes, short-circuit, ternary, calls, inc/dec */
-
-/* cmp lhs(x0), rhs(x1) then cset x0 */
-static void gen_compare(Node *node) {
-    int cc = cond_code_for(node);
-    Type *ct = is_integer(node->lhs->ty) ? node->lhs->ty : ty_long;
-    if (is_integer(ct) && ct->size == 4) {
-        emit(0x6B000000u | ((uint32_t)R_X1 << 16) | (0u << 5) | (uint32_t)R_XZR);
-    } else {
-        emit(0xEB000000u | ((uint32_t)R_X1 << 16) | (0u << 5) | (uint32_t)R_XZR);
+/* cmp rn, c with c in the instruction; false when it does not fit */
+static bool e_cmp_imm(Type *ty, int rn, int64_t c) {
+    uint32_t sf = ty->size == 8 ? 1u << 31 : 0u;
+    if (ty->size == 4) {
+        c = (int32_t)c;
     }
-    /* cset x0, cond == csinc x0, xzr, xzr, invert(cond) */
-    emit(0x9A9F07E0u | ((uint32_t)((cc ^ 1) & 0xF) << 12) | 0u);
-}
-
-/* binary arithmetic with lhs in x0, rhs in x1 -> result x0 */
-static void gen_binop_word(Node *node) {
-    Type *ty = node->ty;
-    bool is_unsigned = ty->is_unsigned;
-    uint32_t narrow = (is_integer(ty) && ty->size == 4) ? 1u : 0u;
-    switch (node->kind) {
-    case ND_ADD:
-        emit((narrow ? 0x0B000000u : 0x8B000000u) | ((uint32_t)R_X1 << 16) |
-             (0u << 5) | 0u);
-        break;
-    case ND_SUB:
-        emit((narrow ? 0x4B000000u : 0xCB000000u) | ((uint32_t)R_X1 << 16) |
-             (0u << 5) | 0u);
-        break;
-    case ND_MUL:
-        emit((narrow ? 0x1B000000u : 0x9B000000u) | ((uint32_t)R_X1 << 16) |
-             ((uint32_t)R_XZR << 10) | (0u << 5) | 0u); /* madd x0,x0,x1,xzr */
-        break;
-    case ND_DIV:
-        if (is_unsigned) {
-            emit(0x9AC00800u | ((uint32_t)R_X1 << 16) | (0u << 5) | 0u);
-        } else {
-            emit(0x9AC00C00u | ((uint32_t)R_X1 << 16) | (0u << 5) | 0u);
-        }
-        break;
-    case ND_MOD: {
-        /* x2 = x0 / x1 (quotient); x0 = x0 - x2 * x1 (remainder) */
-        if (is_unsigned) {
-            emit(0x9AC00800u | ((uint32_t)R_X1 << 16) | ((uint32_t)R_X0 << 5) |
-                 (uint32_t)R_X2);
-        } else {
-            emit(0x9AC00C00u | ((uint32_t)R_X1 << 16) | ((uint32_t)R_X0 << 5) |
-                 (uint32_t)R_X2);
-        }
-        emit(0x9B008000u | ((uint32_t)R_X1 << 16) | ((uint32_t)R_X0 << 10) |
-             ((uint32_t)R_X2 << 5) | 0u);
-        break;
-    }
-    case ND_AND:
-        emit((narrow ? 0x0A000000u : 0x8A000000u) | ((uint32_t)R_X1 << 16) |
-             (0u << 5) | 0u);
-        break;
-    case ND_OR:
-        emit((narrow ? 0x2A000000u : 0xAA000000u) | ((uint32_t)R_X1 << 16) |
-             (0u << 5) | 0u);
-        break;
-    case ND_XOR:
-        emit((narrow ? 0x4A000000u : 0xCA000000u) | ((uint32_t)R_X1 << 16) |
-             (0u << 5) | 0u);
-        break;
-    case ND_SHL:
-        emit((narrow ? 0x1AC02000u : 0x9AC02000u) | ((uint32_t)R_X1 << 16) |
-             (0u << 5) | 0u); /* lslv x0, x0, x1 */
-        break;
-    case ND_SHR:
-        if (is_unsigned) {
-            emit((narrow ? 0x1AC02400u : 0x9AC02400u) | ((uint32_t)R_X1 << 16) |
-                 (0u << 5) | 0u); /* lsrv */
-        } else {
-            emit((narrow ? 0x1AC02800u : 0x9AC02800u) | ((uint32_t)R_X1 << 16) |
-                 (0u << 5) | 0u); /* asrv */
-        }
-        break;
-    default:
-        error_tok(node->tok, "internal error: bad binary op");
-    }
-    gen_canon(ty);
-}
-
-/* is a node cheap enough to evaluate straight into a register (no stack
- * traffic)? constants and simple variable loads qualify */
-static bool is_simple_operand(Node *n) {
-    if (n->kind == ND_NUM) {
+    if (c >= 0 && c <= 4095) {
+        emit(0x7100001Fu | sf | ((uint32_t)c << 10) | ((uint32_t)rn << 5));
         return true;
     }
-    if (n->kind == ND_VAR && n->var->is_local) {
-        return !is_integer(n->ty) || n->ty->size >= 4;
+    if (c < 0 && c >= -4095) {
+        /* cmn rn, #-c */
+        emit(0x3100001Fu | sf | ((uint32_t)(-c) << 10) | ((uint32_t)rn << 5));
+        return true;
     }
     return false;
 }
 
-static void gen_binary(Node *node) {
-    bool rs = is_simple_operand(node->rhs);
-    bool ls = is_simple_operand(node->lhs);
-    if (rs && ls) {
-        /* both operands evaluate in place: rhs->x1, lhs->x0 */
-        gen_expr_top(node->rhs);
-        e_mov_reg(R_X1, R_X0);
-        gen_expr_top(node->lhs);
-        if (node->kind == ND_EQ || node->kind == ND_NE || node->kind == ND_LT ||
-            node->kind == ND_LE) {
-            gen_compare(node);
-            return;
-        }
-        if (node->kind == ND_MOD) {
-            e_mov_reg(R_X2, R_X1);
-            gen_binop_word(node);
-            return;
-        }
-        gen_binop_word(node);
-        return;
-    }
-    gen_expr(node->rhs);
-    e_push_x0(); /* rhs deeper */
-    gen_expr(node->lhs);
-    e_push_x0(); /* lhs top */
-    e_pop(R_X1); /* x1 = lhs */
-    e_pop(R_X2); /* x2 = rhs */
-    e_mov_reg(R_X0, R_X1);
-    e_mov_reg(R_X1, R_X2);
-    if (node->kind == ND_EQ || node->kind == ND_NE || node->kind == ND_LT ||
-        node->kind == ND_LE) {
-        gen_compare(node);
-        return;
-    }
-    if (node->kind == ND_MOD) {
-        e_mov_reg(R_X1, R_X2);
-        gen_binop_word(node);
-        return;
-    }
-    gen_binop_word(node);
+/* cmp rn, rm, in the width of the type */
+static void gen_compare(Type *ty, int rn, int rm) {
+    emit((ty->size == 8 ? 1u << 31 : 0u) | 0x6B00001Fu | ((uint32_t)rm << 16) |
+         ((uint32_t)rn << 5));
 }
 
-static void gen_shortcircuit(Node *node) {
-    char *lone = uniq_label((char *)".L.sconly.");
-    char *lend = uniq_label((char *)".L.scend.");
-    bool is_and = node->kind == ND_ANDAND;
-    gen_expr(node->lhs);
-    emit(0xF100001Fu); /* cmp x0, #0 */
-    if (is_and) {
-        /* lhs == 0 -> result 0 */
-        char *lzero = uniq_label((char *)".L.sczero.");
-        branch_to(lzero, true, 0, false); /* b.eq */
-        gen_expr(node->rhs);
-        emit(0xF100001Fu);
-        branch_to(lzero, true, 0, false);
-        e_load_imm(R_X0, 1);
-        branch_to(lend, false, 0, false);
-        define_label(lzero);
-        e_load_imm(R_X0, 0);
-        define_label(lend);
+/* dst = dst OP rm, an operand of type ty; the operation is one of the binary
+ * nodes', an assignment's included.  The result is a value of the type. */
+static void e_binop_reg(int kind, Type *ty, int dst, int rm) {
+    bool x = ty->size == 8;
+    uint32_t sf = x ? 1u << 31 : 0u;
+    uint32_t m = (uint32_t)rm << 16, n = (uint32_t)dst << 5, d = (uint32_t)dst;
+    bool uns = ty->is_unsigned;
+    switch (kind) {
+    case ND_ADD:
+    case ND_A_ADD:
+        emit(sf | 0x0B000000u | m | n | d);
+        break;
+    case ND_SUB:
+    case ND_A_SUB:
+        emit(sf | 0x4B000000u | m | n | d);
+        break;
+    case ND_MUL:
+    case ND_A_MUL:
+        emit(sf | 0x1B007C00u | m | n | d); /* mul */
+        break;
+    case ND_DIV:
+    case ND_A_DIV:
+        emit(sf | (uns ? 0x1AC00800u : 0x1AC00C00u) | m | n | d);
+        break;
+    case ND_MOD:
+    case ND_A_MOD: {
+        /* q = dst / rm; dst = dst - q * rm, q a register of its own */
+        int q = take_scratch2(dst, rm);
+        emit(sf | (uns ? 0x1AC00800u : 0x1AC00C00u) | m | n | (uint32_t)q); /* sdiv or udiv */
+        emit(sf | 0x1B008000u | m | (d << 10) | ((uint32_t)q << 5) | d);    /* msub */
+        give_scratch();
+        break;
+    }
+    case ND_AND:
+    case ND_A_AND:
+        emit(sf | 0x0A000000u | m | n | d);
+        break;
+    case ND_OR:
+    case ND_A_OR:
+        emit(sf | 0x2A000000u | m | n | d);
+        break;
+    case ND_XOR:
+    case ND_A_XOR:
+        emit(sf | 0x4A000000u | m | n | d);
+        break;
+    case ND_SHL:
+    case ND_A_SHL:
+        emit(sf | 0x1AC02000u | m | n | d); /* lslv */
+        break;
+    case ND_SHR:
+    case ND_A_SHR:
+        emit(sf | (uns ? 0x1AC02400u : 0x1AC02800u) | m | n | d); /* lsrv or asrv */
+        break;
+    default:
+        error_nof("internal error: bad binary op");
+    }
+    if (!x) {
+        canon_narrow(ty, dst);
+    }
+}
+
+/* dst = dst OP c with c in the instruction itself; false when it does not
+ * fit one.  A count a shift is not defined for does not fit. */
+/* dst = dst * c where c is a power of two, or one more or one less than
+ * one, or any of those times a power of two: in shifts, an add or a sub and
+ * a neg.  False when c is of no such shape, and the caller multiplies in the
+ * ordinary way */
+static bool e_mul_imm(Type *ty, int dst, int64_t c) {
+    bool x = ty->size == 8;
+    uint32_t sf = x ? 1u << 31 : 0u;
+    uint32_t r = (uint32_t)dst << 5 | (uint32_t)dst;
+    int bits = x ? 64 : 32;
+    /* the constant as the type has it, as many bits as the type, and its
+     * size without the sign when it has one */
+    uint64_t m = x ? (uint64_t)c : (uint64_t)(uint32_t)c;
+    bool neg = !ty->is_unsigned && (x ? c < 0 : (int32_t)m < 0);
+    if (neg) {
+        m = x ? (uint64_t)0 - m : (uint64_t)(0u - (uint32_t)m);
+    }
+    if (m == 0) {
+        emit((x ? 0xAA1F03E0u : 0x2A1F03E0u) | (uint32_t)dst); /* mov dst, zr */
+    } else if (m != 1) {
+        int j = pow2_of(m);
+        if (j < 0) {
+            /* the odd part, and the power of two it is scaled by */
+            j = 0;
+            while (!(m & 1)) {
+                m >>= 1;
+                j++;
+            }
+        } else {
+            m = 1;
+        }
+        if (m != 1) {
+            int k = pow2_of(m - 1);
+            if (k >= 1) {
+                /* add dst, dst, dst, lsl #k: times 2^k + 1 */
+                emit(sf | 0x0B000000u | ((uint32_t)dst << 16) | ((uint32_t)k << 10) | r);
+            } else {
+                k = pow2_of(m + 1);
+                if (k < 1 || k >= bits) {
+                    /* not of the shape, or 2^k - 1 all the bits of the type:
+                     * the shift would not fit the instruction */
+                    return false;
+                }
+                /* sub dst, dst, dst, lsl #k: times 1 - 2^k, which is the
+                 * size of 2^k - 1 the other way round */
+                emit(sf | 0x4B000000u | ((uint32_t)dst << 16) | ((uint32_t)k << 10) | r);
+                neg = !neg;
+            }
+        }
+        if (j > 0) {
+            /* lsl dst, dst, #j: ubfm from bit bits - j */
+            emit(sf | (x ? 1u << 22 : 0u) | (1u << 30) | 0x13000000u |
+                 ((uint32_t)(bits - j) << 16) | ((uint32_t)(bits - 1 - j) << 10) | r);
+        }
+    }
+    if (neg) {
+        emit(sf | 0x4B0003E0u | ((uint32_t)dst << 16) | (uint32_t)dst); /* neg dst, dst */
+    }
+    if (!x) {
+        canon_narrow(ty, dst);
+    }
+    return true;
+}
+
+static bool e_binop_imm(int kind, Type *ty, int dst, int64_t c) {
+    bool x = ty->size == 8;
+    uint32_t sf = x ? 1u << 31 : 0u;
+    uint32_t r = (uint32_t)dst << 5 | (uint32_t)dst;
+    if (kind == ND_ADD || kind == ND_A_ADD || kind == ND_SUB || kind == ND_A_SUB) {
+        bool sub = kind == ND_SUB || kind == ND_A_SUB;
+        if (!sub && c < 0 && c >= -4095) {
+            sub = true;
+            c = -c;
+        } else if (sub && c < 0 && c >= -4095) {
+            sub = false;
+            c = -c;
+        }
+        if (c < 0 || c > 4095) {
+            return false;
+        }
+        emit((sub ? 0x51000000u : 0x11000000u) | sf | ((uint32_t)c << 10) | r);
+    } else if (kind == ND_AND || kind == ND_A_AND || kind == ND_OR || kind == ND_A_OR ||
+               kind == ND_XOR || kind == ND_A_XOR) {
+        int f = x ? enc_logical_imm((uint64_t)c, 64) : enc_logical_imm((uint32_t)(uint64_t)c, 32);
+        if (f < 0) {
+            return false;
+        }
+        uint32_t op = kind == ND_AND || kind == ND_A_AND ? 0x00000000u
+                    : kind == ND_OR || kind == ND_A_OR ? 0x20000000u : 0x40000000u;
+        emit(0x12000000u | op | sf | ((uint32_t)f << 10) | r);
+    } else if (kind == ND_SHL || kind == ND_A_SHL || kind == ND_SHR || kind == ND_A_SHR) {
+        int bits = x ? 64 : 32;
+        if (c < 0 || c >= bits) {
+            return false;
+        }
+        if (c == 0) {
+            return true;
+        }
+        bool left = kind == ND_SHL || kind == ND_A_SHL;
+        bool arith = !left && !ty->is_unsigned;
+        /* lsl, lsr and asr are the bitfield moves: ubfm, and sbfm for asr.
+         * A left shift by c takes the field from bit bits - c; the others
+         * from bit c; the field runs to the top of the register */
+        uint32_t from = left ? (uint32_t)(bits - c) : (uint32_t)c;
+        uint32_t upto = left ? (uint32_t)(bits - 1 - c) : (uint32_t)(bits - 1);
+        emit(sf | (x ? 1u << 22 : 0u) | (arith ? 0u : 1u << 30) | 0x13000000u | (from << 16) |
+             (upto << 10) | r);
+    } else if (kind == ND_MUL || kind == ND_A_MUL) {
+        return e_mul_imm(ty, dst, c);
+    } else if ((kind == ND_DIV || kind == ND_A_DIV || kind == ND_MOD || kind == ND_A_MOD) &&
+               ty->is_unsigned) {
+        /* unsigned, by a power of two: a shift, or the bits a mask keeps */
+        uint64_t m = x ? (uint64_t)c : (uint64_t)(uint32_t)c;
+        int k = pow2_of(m);
+        if (k < 0) {
+            return false;
+        }
+        if (k == 0) {
+            if (kind == ND_DIV || kind == ND_A_DIV) {
+                return true;
+            }
+            emit((x ? 0xAA1F03E0u : 0x2A1F03E0u) | (uint32_t)dst); /* mov dst, zr */
+        } else if (kind == ND_DIV || kind == ND_A_DIV) {
+            return e_binop_imm(ND_SHR, ty, dst, k);
+        } else {
+            return e_binop_imm(ND_AND, ty, dst, (int64_t)m - 1);
+        }
     } else {
-        /* lhs != 0 -> result 1 */
-        branch_to(lone, true, 1, false); /* b.ne */
-        gen_expr(node->rhs);
-        emit(0xF100001Fu);
-        branch_to(lone, true, 1, false);
-        e_load_imm(R_X0, 0);
-        branch_to(lend, false, 0, false);
-        define_label(lone);
-        e_load_imm(R_X0, 1);
-        define_label(lend);
+        return false;
+    }
+    if (!x) {
+        canon_narrow(ty, dst);
+    }
+    return true;
+}
+
+/* Whether an expression, made, is seen of no one and keeps no order with
+ * anything else: a constant, a local variable not declared volatile, what
+ * such a one names through its members, and operations on those.  C leaves
+ * the order of the two operands of an operation open, so one of these can be
+ * made after the other one, whatever that one does */
+static bool is_quiet(Node *n) {
+    switch (n->kind) {
+    case ND_NUM:
+        return true;
+    case ND_VAR:
+        return n->var->is_local && !n->var->is_volatile;
+    case ND_MEMBER:
+    case ND_DEREF:
+        return !n->ty->is_volatile && is_quiet(n->lhs);
+    case ND_CAST:
+    case ND_NOT:
+    case ND_NEG:
+    case ND_BNOT:
+        return is_quiet(n->lhs);
+    case ND_ADD: case ND_SUB: case ND_MUL: case ND_DIV: case ND_MOD:
+    case ND_AND: case ND_OR: case ND_XOR: case ND_SHL: case ND_SHR:
+    case ND_EQ: case ND_NE: case ND_LT: case ND_LE:
+        return is_quiet(n->lhs) && is_quiet(n->rhs);
+    default:
+        return false;
     }
 }
 
-static void gen_ternary(Node *node) {
-    char *lelse = uniq_label((char *)".L.telse.");
-    char *lend = uniq_label((char *)".L.tend.");
-    gen_expr(node->cond);
-    emit(0xF100001Fu);
-    branch_to(lelse, true, 0, false); /* b.eq */
-    gen_expr(node->then_s);
+/* A binary operation, a comparison among them, into dst: the left operand
+ * into dst first and the right one after it, in the instruction when it is
+ * a constant that fits one and in a scratch register otherwise.  The left
+ * first keeps the registers an expression needs to those its right side
+ * goes down.  The right one comes first when it calls and the left one is
+ * quiet: a value made before a call is pushed around the call, and made
+ * after it is not. */
+static void gen_binary(Node *node, int dst) {
+    Node *lhs = node->lhs, *rhs = node->rhs;
+    int64_t rc, lc;
+    bool rconst = fold_int(rhs, &rc);
+    if (!rconst && is_commutative(node->kind) && fold_int(lhs, &lc)) {
+        /* the constant on the right, where the instruction can take it */
+        Node *t = lhs;
+        lhs = rhs;
+        rhs = t;
+        rc = lc;
+        rconst = true;
+    }
+    if (node_has_call(rhs) && is_quiet(lhs)) {
+        /* the one that calls first; dst is kept for the other operand, and
+         * holds nothing until that one is made in it */
+        int t = take_scratch(dst);
+        scratch_empty(dst);
+        gen_expr_r(rhs, t, true);
+        gen_expr_r(lhs, dst, true);
+        if (is_cmp_kind(node->kind)) {
+            gen_compare(lhs->ty, dst, t);
+            /* cset dst, cond: csinc rd, xzr, xzr, invert(cond) */
+            emit(0x9A9F07E0u | ((uint32_t)((cond_code_for(node) ^ 1) & 0xF) << 12) |
+                 (uint32_t)dst);
+        } else {
+            e_binop_reg(node->kind, node->ty, dst, t);
+        }
+        give_scratch();
+        return;
+    }
+    gen_expr_r(lhs, dst, true);
+    /* the right operand: in the instruction, or in its own register when it
+     * is a variable that lives in one, or in a scratch register */
+    if (is_cmp_kind(node->kind)) {
+        if (!(rconst && e_cmp_imm(lhs->ty, dst, rc))) {
+            if (rhs->kind == ND_VAR && rhs->var->reg >= 0) {
+                gen_compare(lhs->ty, dst, rhs->var->reg);
+            } else {
+                int t = take_scratch(dst);
+                gen_expr_r(rhs, t, true);
+                gen_compare(lhs->ty, dst, t);
+                give_scratch();
+            }
+        }
+        /* cset dst, cond: csinc rd, xzr, xzr, invert(cond) */
+        emit(0x9A9F07E0u | ((uint32_t)((cond_code_for(node) ^ 1) & 0xF) << 12) | (uint32_t)dst);
+        return;
+    }
+    if (!(rconst && e_binop_imm(node->kind, node->ty, dst, rc))) {
+        if (rhs->kind == ND_VAR && rhs->var->reg >= 0) {
+            e_binop_reg(node->kind, node->ty, dst, rhs->var->reg);
+        } else {
+            int t = take_scratch(dst);
+            gen_expr_r(rhs, t, true);
+            e_binop_reg(node->kind, node->ty, dst, t);
+            give_scratch();
+        }
+    }
+}
+
+/* --- expressions: lvalues --- */
+
+/* the value of the scalar lvalue node in dst */
+static void gen_load_lvalue(Node *node, int dst) {
+    int64_t off;
+    if (node->kind == ND_VAR && node->var->reg >= 0) {
+        /* a variable that lives in a register */
+        e_mov_typed(node->ty, dst, node->var->reg);
+        return;
+    }
+    int rb = reg_deref_base(node, &off);
+    if (rb >= 0) {
+        /* a member, or what a pointer names, the pointer in a register */
+        gen_load_at(node->ty, rb, off, dst);
+        return;
+    }
+    Obj *base = local_member_base(node, &off);
+    if (base) {
+        gen_load_at(node->ty, R_X29, off, dst);
+        return;
+    }
+    if (node->kind == ND_VAR) {
+        load_var(node->var, node->ty, dst);
+        return;
+    }
+    if (node->kind == ND_DEREF) {
+        /* an element beside its pointer: found and read in one instruction */
+        Node *p = strip_const(node->lhs, &off);
+        Node *ptr, *idx;
+        int64_t scale;
+        if (off == 0 && index_parts(p, &ptr, &idx, &scale)) {
+            int b = ptr->kind == ND_VAR && ptr->var->reg >= 0 ? ptr->var->reg : dst;
+            if (b == dst) {
+                gen_expr_r(ptr, dst, true);
+            }
+            int t = take_scratch(b);
+            gen_expr_r(idx, t, true);
+            gen_ls_indexed(node->ty, true, b, t, scale != 1, dst);
+            give_scratch();
+            return;
+        }
+    }
+    off = 0;
+    gen_addr_off(node, dst, &off);
+    gen_load_at(node->ty, dst, off, dst);
+}
+
+/* store src, a value of the lvalue's type, into the scalar lvalue node */
+static void store_to(Node *node, int src) {
+    int64_t off;
+    if (node->kind == ND_VAR && node->var->reg >= 0) {
+        e_mov_typed(node->ty, node->var->reg, src);
+        return;
+    }
+    int rb = reg_deref_base(node, &off);
+    if (rb >= 0) {
+        gen_store_at(node->ty, rb, off, src);
+        return;
+    }
+    if (local_member_base(node, &off)) {
+        gen_store_at(node->ty, R_X29, off, src);
+        return;
+    }
+    if (node->kind == ND_VAR) {
+        store_var(node->var, node->ty, src);
+        return;
+    }
+    int a = take_scratch(src);
+    off = 0;
+    gen_addr_off(node, a, &off);
+    gen_store_at(node->ty, a, off, src);
+    give_scratch();
+}
+
+/* The return of a function made inline is the statement `ret = v`, with ret
+ * the local the inliner knows the call by;  its value goes where the value of
+ * the call went, inline_dst, and nothing is kept for it.  The place is free
+ * from the moment the call's expression begins until a return writes it, the
+ * statements of the body living in scratch registers of their own, and a
+ * return is followed by nothing but the way to the end.  A call made inline
+ * in the body has a place and a local of its own for the time it is made. */
+static Obj *inline_ret;
+static int inline_dst;
+
+/* x = v: the place in dst, as the value of the assignment when it is one */
+static void gen_assign(Node *node, int dst, bool used) {
+    Node *lhs = node->lhs;
+    Type *ty = node->ty;
+    if (inline_ret && !used && lhs->kind == ND_VAR && lhs->var == inline_ret) {
+        /* the return of a function made inline: where the value of the call
+         * goes */
+        gen_expr_r(node->rhs, inline_dst, true);
+        return;
+    }
+    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+        /* a struct value is its address */
+        int s = take_scratch(dst);
+        scratch_empty(dst);
+        gen_expr_r(node->rhs, s, true);
+        int d = take_scratch(s);
+        gen_addr_r(lhs, d);
+        gen_block_copy(d, s, ty->size, used);
+        if (used) {
+            e_mov_reg(dst, d);
+        }
+        give_scratch();
+        give_scratch();
+        return;
+    }
+    int64_t off;
+    if (lhs->kind == ND_VAR && lhs->var->reg >= 0) {
+        /* A variable that lives in a register.  The new value is made in the
+         * register itself when the expression does not read the variable;
+         * when it does, it is made apart and moved in. */
+        int r = lhs->var->reg;
+        if (uses_var(node->rhs, lhs->var)) {
+            gen_expr_r(node->rhs, dst, true);
+            e_mov_typed(ty, r, dst);
+        } else {
+            gen_expr_r(node->rhs, r, true);
+            if (used && dst != r) {
+                e_mov_typed(ty, dst, r);
+            }
+        }
+        return;
+    }
+    int rb = reg_deref_base(lhs, &off);
+    if (rb >= 0) {
+        gen_expr_r(node->rhs, dst, true);
+        gen_store_at(ty, rb, off, dst);
+        return;
+    }
+    if (local_member_base(lhs, &off)) {
+        gen_expr_r(node->rhs, dst, true);
+        gen_store_at(ty, R_X29, off, dst);
+        return;
+    }
+    /* The element of an array, with nothing calling on either side: the
+     * value first, then the place found and written in two instructions. */
+    Node *ptr, *idx;
+    int64_t scale;
+    if (lhs->kind == ND_DEREF && index_parts(lhs->lhs, &ptr, &idx, &scale) &&
+        !node_has_call(node->rhs) && !node_has_call(ptr) && !node_has_call(idx)) {
+        gen_expr_r(node->rhs, dst, true);
+        int a = -1;
+        int b = dst;
+        int held[3];
+        int nheld = 0;
+        held[nheld++] = dst;
+        if (ptr->kind == ND_VAR && ptr->var->reg >= 0) {
+            b = ptr->var->reg; /* the pointer where it lives */
+        } else {
+            a = take_scratch(dst);
+            b = a;
+            held[nheld++] = a;
+            gen_expr_r(ptr, a, true);
+        }
+        /* the value, the place and the index are all in use at the store */
+        int t = take_scratch_n(held, nheld);
+        gen_expr_r(idx, t, true);
+        gen_ls_indexed(ty, false, b, t, scale != 1, dst);
+        give_scratch();
+        if (a >= 0) {
+            give_scratch();
+        }
+        return;
+    }
+    if (lhs->kind == ND_VAR) {
+        gen_expr_r(node->rhs, dst, true);
+        store_var(lhs->var, ty, dst);
+        return;
+    }
+    int a = take_scratch(dst);
+    scratch_empty(dst);
+    off = 0;
+    gen_addr_off(lhs, a, &off);
+    gen_expr_r(node->rhs, dst, true);
+    gen_store_at(ty, a, off, dst);
+    give_scratch();
+}
+
+/* x OP= v, and so x++ and x--: the place once, the old value operated on
+ * and stored back; the value of the assignment in dst when it is one */
+/* The operation of a compound assignment on dst, which holds the old value
+ * of the variable: with the constant in the instruction where there is one
+ * the instruction takes, else with the operand made in a scratch register
+ * that leaves the registers named alone.  A division or a remainder by an
+ * operand of a type wider than the variable's runs in that type, as C has
+ * it, and what comes out is cut back to the variable's. */
+static void compound_op(Node *node, Type *ty, int dst, int keep, int keep2) {
+    Type *ot = ty;
+    bool cut = false;
+    if ((node->kind == ND_A_DIV || node->kind == ND_A_MOD) && ty->size < 8 &&
+        node->rhs->ty->size == 8) {
+        ot = node->rhs->ty;
+        cut = true;
+        /* the old value made a value of the wider type: a signed one widens,
+         * an unsigned one is whole already */
+        if (!ty->is_unsigned) {
+            emit(0x93407C00u | ((uint32_t)dst << 5) | (uint32_t)dst); /* sxtw dst, dst */
+        }
+    }
+    int64_t d;
+    if (!cut && fold_int(node->rhs, &d) && e_binop_imm(node->kind, ty, dst, d)) {
+        /* in the instruction */
+        return;
+    }
+    int t = take_scratch2(keep, keep2);
+    gen_expr_r(node->rhs, t, true);
+    e_binop_reg(node->kind, ot, dst, t);
+    give_scratch();
+    if (cut) {
+        emit(0x2A0003E0u | ((uint32_t)dst << 16) | (uint32_t)dst); /* mov wd, wm */
+        canon_narrow(ty, dst);
+    }
+}
+
+static void gen_compound_assign(Node *node, int dst, bool used) {
+    Node *lhs = node->lhs;
+    Type *ty = node->ty;
+    int64_t off;
+    if (lhs->kind == ND_VAR && lhs->var->reg >= 0) {
+        /* the old value is in the register, and the new one is made there:
+         * the operation reads the register before it writes it */
+        int r = lhs->var->reg;
+        compound_op(node, ty, r, r, -1);
+        if (used && dst != r) {
+            e_mov_typed(ty, dst, r);
+        }
+        return;
+    }
+    int rb = reg_deref_base(lhs, &off);
+    if (rb >= 0) {
+        gen_load_at(lhs->ty, rb, off, dst);
+        compound_op(node, ty, dst, dst, rb);
+        gen_store_at(ty, rb, off, dst);
+        return;
+    }
+    Obj *base = local_member_base(lhs, &off);
+    int a = -1;
+    if (base) {
+        gen_load_at(lhs->ty, R_X29, off, dst);
+    } else if (lhs->kind == ND_VAR) {
+        /* a variable elsewhere: its page once, for the load and the store */
+        a = take_scratch(dst);
+        emit_adrp(a, lhs->var);
+        emit_ls_lo12(lhs->ty, true, a, dst, lhs->var);
+        off = 0;
+    } else {
+        a = take_scratch(dst);
+        off = 0;
+        gen_addr_off(lhs, a, &off);
+        gen_load_at(lhs->ty, a, off, dst);
+    }
+    /* the place, when it is in a register, and the old value are both in
+     * use at the operation */
+    compound_op(node, ty, dst, dst, a);
+    if (base) {
+        gen_store_at(ty, R_X29, off, dst);
+    } else if (lhs->kind == ND_VAR) {
+        emit_ls_lo12(ty, false, a, dst, lhs->var);
+        give_scratch();
+    } else {
+        gen_store_at(ty, a, off, dst);
+        give_scratch();
+    }
+    (void)used;
+}
+
+/* x++ and x--: the old value in dst when it is one */
+static void gen_incdec(Node *node, int dst, bool used) {
+    Node *a = node->lhs; /* the assignment of the distance: x += d or x -= d */
+    if (!used) {
+        gen_compound_assign(a, dst, false);
+        return;
+    }
+    Node *lhs = a->lhs;
+    Type *ty = node->ty;
+    int64_t off;
+    int r = -1;
+    if (lhs->kind == ND_VAR && lhs->var->reg >= 0) {
+        /* the old value goes to dst, and the register gets the new one */
+        int vr = lhs->var->reg;
+        e_mov_typed(ty, dst, vr);
+        int64_t d;
+        if (fold_int(a->rhs, &d) && e_binop_imm(a->kind, ty, vr, d)) {
+            /* in the instruction */
+        } else {
+            int t = take_scratch(vr);
+            gen_expr_r(a->rhs, t, true);
+            e_binop_reg(a->kind, ty, vr, t);
+            give_scratch();
+        }
+        return;
+    }
+    int rb = reg_deref_base(lhs, &off);
+    Obj *base = local_member_base(lhs, &off);
+    if (rb >= 0) {
+        gen_load_at(lhs->ty, rb, off, dst);
+    } else if (base) {
+        gen_load_at(lhs->ty, R_X29, off, dst);
+    } else if (lhs->kind == ND_VAR) {
+        load_var(lhs->var, lhs->ty, dst);
+    } else {
+        r = take_scratch(dst);
+        scratch_empty(dst);
+        off = 0;
+        gen_addr_off(lhs, r, &off);
+        gen_load_at(lhs->ty, r, off, dst);
+    }
+    int64_t d;
+    int t = take_scratch(dst);
+    e_mov_reg(t, dst);
+    if (fold_int(a->rhs, &d)) {
+        if (a->kind == ND_A_ADD) {
+            e_add_imm(t, dst, d);
+        } else {
+            e_sub_imm(t, dst, d);
+        }
+    } else {
+        /* the new value and the place are in use at the operation */
+        int held[2];
+        int nheld = 0;
+        held[nheld++] = t;
+        if (r >= 0) {
+            held[nheld++] = r;
+        }
+        int u = take_scratch_n(held, nheld);
+        gen_expr_r(a->rhs, u, true);
+        e_binop_reg(a->kind, ty, t, u);
+        give_scratch();
+    }
+    if (rb >= 0) {
+        gen_store_at(ty, rb, off, t);
+    } else if (base) {
+        gen_store_at(ty, R_X29, off, t);
+    } else if (lhs->kind == ND_VAR) {
+        store_var(lhs->var, ty, t);
+    } else {
+        gen_store_at(ty, r, off, t);
+        give_scratch();
+    }
+    give_scratch();
+}
+
+/* --- expressions: the rest --- */
+
+/* Branch to label when cond is true, or when it is false if if_true is not
+ * set: the comparison and the branch, with no 0 or 1 made on the way */
+static void gen_cond_jump(Node *cond, char *label, bool if_true) {
+    switch (cond->kind) {
+    case ND_ANDAND:
+        if (if_true) {
+            char *lfalse = uniq_label((char *)".L.scfalse.");
+            gen_cond_jump(cond->lhs, lfalse, false);
+            gen_cond_jump(cond->rhs, label, true);
+            define_label(lfalse);
+        } else {
+            gen_cond_jump(cond->lhs, label, false);
+            gen_cond_jump(cond->rhs, label, false);
+        }
+        return;
+    case ND_OROR:
+        if (if_true) {
+            gen_cond_jump(cond->lhs, label, true);
+            gen_cond_jump(cond->rhs, label, true);
+        } else {
+            char *ltrue = uniq_label((char *)".L.sctrue.");
+            gen_cond_jump(cond->lhs, ltrue, true);
+            gen_cond_jump(cond->rhs, label, false);
+            define_label(ltrue);
+        }
+        return;
+    case ND_NOT:
+        gen_cond_jump(cond->lhs, label, !if_true);
+        return;
+    case ND_CAST:
+        if (cond->ty->kind == TY_BOOL) {
+            gen_cond_jump(cond->lhs, label, if_true);
+            return;
+        }
+        break;
+    case ND_NUM: {
+        int64_t v;
+        if (fold_int(cond, &v)) {
+            if ((v != 0) == if_true) {
+                branch_to(label, false, 0, false);
+            }
+            return;
+        }
+        break;
+    }
+    case ND_EQ:
+    case ND_NE:
+    case ND_LT:
+    case ND_LE: {
+        /* the left operand in its own register when it is a variable that
+         * lives in one, else in a scratch register */
+        int d;
+        bool borrowed = !(cond->lhs->kind == ND_VAR && cond->lhs->var->reg >= 0);
+        if (borrowed) {
+            d = take_scratch(-1);
+            scratch_empty(d);
+            gen_expr_r(cond->lhs, d, true);
+        } else {
+            d = cond->lhs->var->reg;
+        }
+        int64_t c;
+        bool zero = (cond->kind == ND_EQ || cond->kind == ND_NE) &&
+                    fold_int(cond->rhs, &c) && c == 0;
+        if (zero) {
+            /* the test of a register alone; the branch reads it, so the
+             * register is given back only after it */
+            branch_zero(d, label, (cond->kind == ND_NE) == if_true);
+        } else {
+            if (fold_int(cond->rhs, &c) && e_cmp_imm(cond->lhs->ty, d, c)) {
+                /* compared with the constant in the instruction */
+            } else if (cond->rhs->kind == ND_VAR && cond->rhs->var->reg >= 0) {
+                /* or with a variable where it lives */
+                gen_compare(cond->lhs->ty, d, cond->rhs->var->reg);
+            } else {
+                int t = take_scratch(d);
+                gen_expr_r(cond->rhs, t, true);
+                gen_compare(cond->lhs->ty, d, t);
+                give_scratch();
+            }
+            branch_to(label, true, cond_code_for(cond), !if_true);
+        }
+        if (borrowed) {
+            give_scratch();
+        }
+        return;
+    }
+    default:
+        break;
+    }
+    if (cond->kind == ND_VAR && cond->var->reg >= 0) {
+        /* a variable in a register is true or false where it is */
+        branch_zero(cond->var->reg, label, if_true);
+        return;
+    }
+    int d = take_scratch(-1);
+    scratch_empty(d);
+    gen_expr_r(cond, d, true);
+    branch_zero(d, label, if_true);
+    give_scratch();
+}
+
+/* a && b and a || b as a value: 0 or 1 in dst */
+static void gen_logic_value(Node *node, int dst) {
+    bool is_and = node->kind == ND_ANDAND;
+    char *lshort = uniq_label((char *)".L.scshort.");
+    char *lend = uniq_label((char *)".L.scend.");
+    if (is_and) {
+        gen_cond_jump(node->lhs, lshort, false);
+    } else {
+        gen_cond_jump(node->lhs, lshort, true);
+    }
+    gen_expr_r(node->rhs, dst, true);
+    emit((node->rhs->ty->size == 8 ? 0xF100001Fu : 0x7100001Fu) | ((uint32_t)dst << 5));
+    emit(0x9A9F07E0u | (uint32_t)dst); /* cset dst, ne */
     branch_to(lend, false, 0, false);
-    define_label(lelse);
-    gen_expr(node->els);
+    define_label(lshort);
+    load_const(ty_int, dst, is_and ? 0 : 1);
     define_label(lend);
 }
 
-static void gen_call(Node *node) {
+static bool is_struct_type(Type *ty) {
+    return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+/* str rt, [sp, #off] */
+static void store_at_sp(int rt, int64_t off) {
+    if (fits_uimm(off, 3)) {
+        emit(0xF9000000u | ((uint32_t)(off >> 3) << 10) | ((uint32_t)R_SP << 5) | (uint32_t)rt);
+        return;
+    }
+    int t = take_scratch2(rt, R_SP);
+    e_add_imm(t, R_SP, off);
+    emit(0xF9000000u | ((uint32_t)t << 5) | (uint32_t)rt);
+    give_scratch();
+}
+
+/* The stack arguments of a call or of a function's parameters, types[8] on:
+ * where each stands from the first one, 8 bytes apart and a struct as many
+ * as its size takes in whole 8-byte words.  What they take together is what
+ * comes back. */
+static int64_t stack_arg_layout(Type **types, int n, int64_t *offs) {
+    int64_t cur = 0;
+    for (int i = 8; i < n; i++) {
+        offs[i] = cur;
+        cur += is_struct_type(types[i]) ? align_to(types[i]->size, 8) : 8;
+    }
+    return cur;
+}
+
+/* a call: the arguments in x0..x7 and on the stack, the result in dst when
+ * it is used */
+static void gen_call(Node *node, int dst, bool used) {
     bool is_ptr = node->kind == ND_CALLPTR;
+    Node *args[64];
     int nargs = 0;
     for (Node *a = node->args; a; a = a->next) {
-        nargs++;
+        if (nargs >= 64) {
+            error_tok(node->tok, "too many call arguments");
+        }
+        args[nargs++] = a;
     }
-    int nstack = nargs > 8 ? nargs - 8 : 0;
-    int nreg = nargs - nstack;
-    int area = 0;
+    int nreg = nargs < 8 ? nargs : 8;
 
-    if (is_ptr) {
-        gen_expr(node->lhs);
-        e_push_x0();
+    /* What each argument passes: a struct goes as the address of a copy the
+     * caller made when it has a register to go in, and as its bytes on the
+     * stack when it has not. */
+    Type *types[64];
+    for (int i = 0; i < nargs; i++) {
+        types[i] = args[i]->ret_buf ? args[i]->ret_buf->ty : args[i]->ty;
     }
-    /* evaluate args right-to-left so a0 ends on top of the stack */
-    Node *argrev[64];
-    if (nargs > 64) {
-        error_tok(node->tok, "too many call arguments");
+    int64_t offs[64];
+    int64_t stack_size = align_to(stack_arg_layout(types, nargs, offs), 16);
+
+    /* An argument with a call in it cannot be evaluated into its register:
+     * the call would leave the arguments already there in pieces.  When one
+     * has a call in it, or the expression of a function called through a
+     * pointer does, the register arguments are put in an area of the stack,
+     * 8 bytes apart, and read into their registers from there.  That area
+     * is under the stack arguments, and gone by the time of the call. */
+    bool direct = !(is_ptr && node_has_call(node->lhs));
+    for (int i = 0; direct && i < nargs; i++) {
+        direct = !node_has_call(args[i]);
     }
-    int ai = 0;
-    for (Node *a = node->args; a; a = a->next) {
-        argrev[ai++] = a;
+    int64_t staging = direct ? 0 : align_to(8 * nreg, 16);
+
+    /* the address of a function called through a pointer: found before the
+     * arguments when they call, and kept over them */
+    int freg = -1;
+    if (is_ptr && !direct) {
+        freg = take_scratch(dst);
+        gen_expr_r(node->lhs, freg, true);
     }
-    for (int i = ai - 1; i >= 0; i--) {
-        gen_expr(argrev[i]);
-        e_push_x0();
+
+    /* The scratch registers in use now are in their registers until the
+     * call: pushed here, under everything the arguments take, which is
+     * where the callee's stack begins.  The list is this call's own: the
+     * arguments may make calls, with lists of their own. */
+    int saved[MAX_SLOTS];
+    int nsaved = live_for_call(dst, saved);
+    push_regs(saved, nsaved);
+    if (staging + stack_size > 0) {
+        e_sub_imm(R_SP, R_SP, staging + stack_size);
     }
-    for (int i = 0; i < nreg; i++) {
-        e_pop(i); /* x0..x7 = a0..a7 */
-    }
-    if (nstack > 0) {
-        area = align_to(nstack * 8, 16);
-        e_sub_imm(R_SP, R_SP, (int64_t)area);
-        /* stack arg k (a_{nreg+k}) now sits at [sp + area + 16*k]; move it
-         * to [sp + 8*k] */
-        for (int k = 0; k < nstack; k++) {
-            int64_t src_off = (int64_t)area + (int64_t)k * 16;
-            int64_t dst_off = (int64_t)k * 8;
-            if (src_off <= 32760) {
-                emit(0xF9400000u | ((uint32_t)(src_off / 8) << 10) |
-                     ((uint32_t)R_SP << 5) | (uint32_t)R_X9);
-            } else {
-                e_add_imm(R_X9, R_SP, src_off);
-                emit(0xF9400000u | ((uint32_t)R_SP << 5) | (uint32_t)R_X9);
-            }
-            if (dst_off <= 32760) {
-                emit(0xF9000000u | ((uint32_t)(dst_off / 8) << 10) |
-                     ((uint32_t)R_SP << 5) | (uint32_t)R_X9);
-            } else {
-                e_add_imm(R_X10, R_SP, dst_off);
-                emit(0xF9000000u | ((uint32_t)R_X10 << 5) | (uint32_t)R_X9);
-            }
+    /* the stack arguments, the last one first */
+    for (int i = nargs - 1; i >= 8; i--) {
+        int64_t at = staging + offs[i];
+        if (args[i]->ret_buf) {
+            /* the copy made, its address in a register, and its bytes onto
+             * the stack from it */
+            int s = take_scratch(dst);
+            gen_expr_r(args[i], s, true);
+            int d = take_scratch(s);
+            e_add_imm(d, R_SP, at);
+            gen_block_copy(d, s, types[i]->size, false);
+            give_scratch();
+            give_scratch();
+        } else {
+            int t = take_scratch(dst);
+            gen_expr_r(args[i], t, true);
+            store_at_sp(t, at);
+            give_scratch();
         }
     }
+    if (!direct) {
+        for (int i = nreg - 1; i >= 0; i--) {
+            gen_expr_r(args[i], R_X0, true);
+            store_at_sp(R_X0, 8 * i);
+        }
+        for (int i = 0; i < nreg; i += 2) {
+            if (i + 1 < nreg) {
+                e_pair(0, true, i, i + 1, R_SP, i);
+            } else {
+                emit(0xF9400000u | ((uint32_t)i << 10) | ((uint32_t)R_SP << 5) | (uint32_t)i);
+            }
+        }
+    } else {
+        for (int i = nreg - 1; i >= 0; i--) {
+            gen_expr_r(args[i], i, true);
+        }
+        if (is_ptr) {
+            /* after the arguments, which made no call */
+            freg = take_scratch(dst);
+            gen_expr_r(node->lhs, freg, true);
+        }
+    }
+    if (staging > 0) {
+        /* the stack begins where the callee reads its arguments */
+        e_add_imm(R_SP, R_SP, staging);
+    }
     if (node->ret_buf) {
+        /* x8: where the callee puts a returned struct */
         e_add_imm(R_X8, R_X29, (int64_t)node->ret_buf->offset);
     }
     if (is_ptr) {
-        int64_t fn_off = (int64_t)area + (int64_t)nstack * 16;
-        /* ldr x16, [sp, fn_off] */
-        if (fn_off <= 32760) {
-            emit(0xF9400000u | ((uint32_t)(fn_off / 8) << 10) |
-                 ((uint32_t)R_SP << 5) | (uint32_t)R_X16);
-        } else {
-            e_add_imm(R_X16, R_SP, fn_off);
-            emit(0xF9400000u | ((uint32_t)R_SP << 5) | (uint32_t)R_X16);
-        }
-        emit(0xD63F0000u | ((uint32_t)R_X16 << 5)); /* blr x16 */
+        emit(0xD63F0000u | ((uint32_t)freg << 5)); /* blr */
     } else {
         int i = emit(0x94000000u); /* bl sym */
         add_fixup(i, FX_CALL26, node->lhs->var, 0, R_AARCH64_CALL26);
     }
-    int extra = nstack + (is_ptr ? 1 : 0);
-    e_add_imm(R_SP, R_SP,
-              (int64_t)extra * 16 + (nstack > 0 ? (int64_t)area : 0));
+    if (stack_size > 0) {
+        e_add_imm(R_SP, R_SP, stack_size);
+    }
+    pop_regs(saved, nsaved);
+    if (freg >= 0) {
+        give_scratch();
+    }
+    if (used) {
+        if (dst != R_X0 && node->ty->kind != TY_VOID) {
+            e_mov_reg(dst, R_X0);
+        }
+        canon_result(node->ty, dst);
+    }
 }
 
-static void gen_incdec(Node *node, bool is_post) {
-    Node *a = node->lhs;
-    Type *ty = a->ty;
-    gen_addr(a->lhs);
-    e_push_x0();                  /* addr */
-    gen_load(ty, R_X0, R_X0);     /* old -> x0 */
-    e_push_x0();                  /* old on top, addr below */
-    gen_expr(a->rhs);             /* scaled delta -> x0 */
-    e_mov_reg(R_X2, R_X0);        /* x2 = delta */
-    e_pop(R_X1);                  /* x1 = old */
-    e_pop(R_X8);                  /* x8 = addr */
-    if (a->kind == ND_A_ADD) {
-        emit(0x8B000000u | ((uint32_t)R_X2 << 16) | ((uint32_t)R_X1 << 5) |
-             (uint32_t)R_X9);     /* x9 = old + delta */
-    } else {
-        emit(0xCB000000u | ((uint32_t)R_X2 << 16) | ((uint32_t)R_X1 << 5) |
-             (uint32_t)R_X9);
+/* the value of the expression node in dst.  When used is not set the value
+ * is thrown away by the caller, and need not be put there. */
+static void gen_expr_r(Node *node, int dst, bool used) {
+    uint32_t r = (uint32_t)dst << 5 | (uint32_t)dst;
+    int64_t v;
+    /* A call fills x0 and may leave any of x0..x7 in pieces: a value half
+     * made in one of them would not survive a call further in.  Such an
+     * expression is made in a scratch register, which calls do save, and
+     * moved; a call on its own needs nothing saved. */
+    if (dst < 8 && node->kind != ND_CALL && node->kind != ND_CALLPTR &&
+        node_has_call(node)) {
+        int t = take_scratch(-1);
+        scratch_empty(t);
+        gen_expr_r(node, t, used);
+        if (used) {
+            e_mov_reg(dst, t);
+        }
+        give_scratch();
+        return;
     }
-    gen_store(ty, R_X8, R_X9);
-    if (is_post) {
-        e_mov_reg(R_X0, R_X1);    /* result = old */
-    } else {
-        e_mov_reg(R_X0, R_X9);    /* result = new */
+    if (fold_int(node, &v)) {
+        load_const(node->ty, dst, v);
+        return;
+    }
+    switch (node->kind) {
+    case ND_NUM:
+        load_const(node->ty, dst, node->val);
+        return;
+    case ND_VAR:
+        /* an array, a struct or a function is its address; the variable's
+         * type says so, where the node's may have decayed to a pointer */
+        if (is_register_type(node->var->ty)) {
+            gen_load_lvalue(node, dst);
+        } else {
+            gen_addr_r(node, dst);
+        }
+        return;
+    case ND_MEMBER:
+    case ND_DEREF:
+        if (is_register_type(node->ty)) {
+            gen_load_lvalue(node, dst);
+            return;
+        }
+        /* a struct, an array or a function: the value is its address */
+        {
+            int64_t off = 0;
+            gen_addr_off(node, dst, &off);
+            if (off != 0) {
+                e_add_imm(dst, dst, off);
+            }
+        }
+        return;
+    case ND_CAST:
+        gen_expr_r(node->lhs, dst, true);
+        gen_cast(node, dst);
+        return;
+    case ND_ADDR:
+        gen_addr_r(node->lhs, dst);
+        return;
+    case ND_ASSIGN:
+        gen_assign(node, dst, used);
+        return;
+    case ND_A_ADD:
+    case ND_A_SUB:
+    case ND_A_MUL:
+    case ND_A_DIV:
+    case ND_A_MOD:
+    case ND_A_AND:
+    case ND_A_OR:
+    case ND_A_XOR:
+    case ND_A_SHL:
+    case ND_A_SHR:
+        gen_compound_assign(node, dst, used);
+        return;
+    case ND_POST_INCDEC:
+        gen_incdec(node, dst, used);
+        return;
+    case ND_ADD:
+    case ND_SUB:
+    case ND_MUL:
+    case ND_DIV:
+    case ND_MOD:
+    case ND_AND:
+    case ND_OR:
+    case ND_XOR:
+    case ND_SHL:
+    case ND_SHR:
+    case ND_EQ:
+    case ND_NE:
+    case ND_LT:
+    case ND_LE:
+        gen_binary(node, dst);
+        return;
+    case ND_ANDAND:
+    case ND_OROR:
+        gen_logic_value(node, dst);
+        return;
+    case ND_COND: {
+        char *lelse = uniq_label((char *)".L.telse.");
+        char *lend = uniq_label((char *)".L.tend.");
+        gen_cond_jump(node->cond, lelse, false);
+        gen_expr_r(node->then_s, dst, used);
+        branch_to(lend, false, 0, false);
+        define_label(lelse);
+        gen_expr_r(node->els, dst, used);
+        define_label(lend);
+        return;
+    }
+    case ND_COMMA: {
+        int t = take_scratch(dst);
+        scratch_empty(dst);
+        gen_expr_r(node->lhs, t, false);
+        give_scratch();
+        gen_expr_r(node->rhs, dst, used);
+        return;
+    }
+    case ND_NOT:
+        gen_expr_r(node->lhs, dst, true);
+        emit((node->lhs->ty->size == 8 ? 0xF100001Fu : 0x7100001Fu) | r); /* cmp, #0 */
+        emit(0x9A9F17E0u | (uint32_t)dst); /* cset dst, eq */
+        return;
+    case ND_NEG:
+        gen_expr_r(node->lhs, dst, true);
+        /* neg and mvn read their operand in the Rm field */
+        emit((node->ty->size == 8 ? 0xCB0003E0u : 0x4B0003E0u) | ((uint32_t)dst << 16) |
+             (uint32_t)dst); /* neg */
+        return;
+    case ND_BNOT:
+        gen_expr_r(node->lhs, dst, true);
+        emit((node->ty->size == 8 ? 0xAA2003E0u : 0x2A2003E0u) | ((uint32_t)dst << 16) |
+             (uint32_t)dst); /* mvn */
+        return;
+    case ND_CALL:
+    case ND_CALLPTR:
+        gen_call(node, dst, used);
+        return;
+    case ND_VA_START: {
+        /* x0 becomes the va_list element (x8).  Its register part starts at
+         * the slot of the first unnamed argument; its stack part starts
+         * where the caller's stack arguments begin, right above the frame. */
+        int ap = take_scratch(-1);
+        int t = take_scratch(ap);
+        gen_expr_r(node->lhs, ap, true);
+        e_add_imm(t, R_X29, (int64_t)cur_fn->va_area_off + 8 * (int64_t)cur_fn->npargs);
+        emit(0xF9000000u | ((uint32_t)ap << 5) | (uint32_t)t); /* next register slot */
+        e_add_imm(t, R_X29, (int64_t)cur_fn->frame_size);
+        emit(0xF9000000u | (1u << 10) | ((uint32_t)ap << 5) | (uint32_t)t); /* next stack slot */
+        e_load_imm32(t, 8 - cur_fn->npargs);
+        /* the register slots left, a byte */
+        emit(0xB9000000u | (4u << 10) | ((uint32_t)ap << 5) | (uint32_t)t);
+        give_scratch();
+        give_scratch();
+        return;
+    }
+    case ND_VA_ARG: {
+        /* registers first, then the stack: whichever slot is read, the
+         * list moves on to the next one before the value is returned */
+        char *lstack = uniq_label((char *)".L.va.stack.");
+        char *lend = uniq_label((char *)".L.va.end.");
+        int ap = take_scratch(-1);
+        int s = take_scratch(ap);
+        int held[2];
+        held[0] = s;
+        held[1] = ap;
+        int t = take_scratch_n(held, 2);
+        gen_expr_r(node->lhs, ap, true);
+        e_add_imm(s, ap, 16);
+        emit(0xB9400000u | ((uint32_t)s << 5) | (uint32_t)t); /* register slots left */
+        emit(0x7100001Fu | ((uint32_t)t << 5)); /* cmp wt, #0 */
+        branch_to(lstack, true, 13, false); /* b.le */
+        emit(0xF9400000u | ((uint32_t)ap << 5) | (uint32_t)s); /* the next register slot */
+        emit(0xF9400000u | ((uint32_t)s << 5) | (uint32_t)t); /* the value */
+        e_add_imm(s, s, 8);
+        emit(0xF9000000u | ((uint32_t)ap << 5) | (uint32_t)s);
+        e_add_imm(s, ap, 16);
+        emit(0xB9400000u | ((uint32_t)s << 5) | (uint32_t)s); /* register slots left */
+        e_add_imm(s, s, -1);
+        emit(0xB9000000u | (4u << 10) | ((uint32_t)ap << 5) | (uint32_t)s);
+        branch_to(lend, false, 0, false);
+        define_label(lstack);
+        e_add_imm(s, ap, 8);
+        emit(0xF9400000u | ((uint32_t)s << 5) | (uint32_t)s); /* the next stack slot */
+        emit(0xF9400000u | ((uint32_t)s << 5) | (uint32_t)t); /* the value */
+        e_add_imm(s, s, 8);
+        emit(0xF9000000u | (1u << 10) | ((uint32_t)ap << 5) | (uint32_t)s);
+        define_label(lend);
+        /* the value came from a slot of 8 bytes: of its type now */
+        if (node->ty->size == 8) {
+            e_mov_reg(dst, t);
+        } else {
+            emit(0x2A0003E0u | ((uint32_t)t << 16) | (uint32_t)dst); /* mov wd, wt */
+            canon_narrow(node->ty, dst);
+        }
+        give_scratch();
+        give_scratch();
+        give_scratch();
+        return;
+    }
+    case ND_VA_COPY: {
+        /* *dst = *src: the 24 bytes of the va_list element (stdarg.h) */
+        int d = take_scratch(-1);
+        int s = take_scratch(d);
+        gen_expr_r(node->lhs, d, true);
+        gen_expr_r(node->rhs, s, true);
+        gen_block_copy(d, s, 24, false);
+        give_scratch();
+        give_scratch();
+        return;
+    }
+    case ND_VA_END:
+        return;
+    case ND_COMPOUND:
+        if (!node->var) {
+            gen_stmt(node->lhs);
+            gen_expr_r(node->rhs, dst, true);
+            return;
+        }
+        {
+            Obj *sret = inline_ret;
+            int sdst = inline_dst;
+            inline_ret = node->var;
+            inline_dst = dst;
+            gen_stmt(node->lhs);
+            inline_ret = sret;
+            inline_dst = sdst;
+            return;
+        }
+    default:
+        error_tok(node->tok, "internal error: expr dispatch");
     }
 }
 
@@ -7114,14 +9225,14 @@ static char *cur_return_label;
 static void gen_if(Node *node) {
     char *lelse = uniq_label((char *)".L.else.");
     char *lend = uniq_label((char *)".L.endif.");
-    gen_expr_top(node->cond);
-    emit(0xF100001Fu); /* cmp x0, #0 */
-    branch_to(lelse, true, 0, false); /* b.eq */
+    gen_cond_jump(node->cond, lelse, false);
     gen_stmt(node->then_s);
-    branch_to(lend, false, 0, false);
-    define_label(lelse);
     if (node->els) {
+        branch_to(lend, false, 0, false);
+        define_label(lelse);
         gen_stmt(node->els);
+    } else {
+        define_label(lelse);
     }
     define_label(lend);
 }
@@ -7153,20 +9264,36 @@ static void gen_stmt(Node *node) {
         }
         return;
     case ND_EXPR_STMT:
-        gen_expr_top(node->lhs);
+        /* a call on its own has no value half made that a nested call would
+         * have to leave alone: no register is kept for it */
+        if (node->lhs->kind == ND_CALL || node->lhs->kind == ND_CALLPTR) {
+            gen_call(node->lhs, R_X0, false);
+            return;
+        }
+        {
+            /* nothing is in the register before the expression writes to it */
+            int d = take_scratch(-1);
+            scratch_empty(d);
+            gen_expr_r(node->lhs, d, false);
+            give_scratch();
+        }
         return;
     case ND_RETURN:
         if (node->lhs) {
             Type *rt = cur_fn->ty->ret;
-            gen_expr_top(node->lhs);
             if (rt->kind == TY_STRUCT || rt->kind == TY_UNION) {
-                /* x0 is the result's address: copy it to the caller's buffer
-                 * and return that address */
-                e_add_imm(R_X1, R_X29, (int64_t)cur_fn->ret_slot->offset);
-                gen_load(ty_long, R_X1, R_X1);
-                gen_struct_copy(rt->size);
-                e_add_imm(R_X0, R_X29, (int64_t)cur_fn->ret_slot->offset);
-                gen_load(ty_long, R_X0, R_X0);
+                /* the value's address is copied to the caller's buffer, and
+                 * that address is what comes back in x0 */
+                int s = take_scratch(-1);
+                gen_expr_r(node->lhs, s, true);
+                int d = take_scratch(s);
+                gen_load_at(ty_long, R_X29, cur_fn->ret_slot->offset, d);
+                gen_block_copy(d, s, rt->size, true);
+                e_mov_reg(R_X0, d);
+                give_scratch();
+                give_scratch();
+            } else {
+                gen_expr_r(node->lhs, R_X0, true);
             }
         }
         branch_to(cur_return_label, false, 0, false);
@@ -7182,15 +9309,21 @@ static void gen_stmt(Node *node) {
         if (node->init) {
             gen_stmt(node->init);
         }
-        define_label(loop_top);
         if (node->cond) {
-            gen_expr_top(node->cond);
-            emit(0xF100001Fu);
-            branch_to(loop_end, true, 0, false); /* b.eq -> exit */
+            /* the condition at the bottom: one branch a turn, not two */
+            char *lcond = uniq_label((char *)".L.lcond.");
+            branch_to(lcond, false, 0, false);
+            define_label(loop_top);
+            gen_stmt(node->body);
+            gen_loop_inc(node);
+            define_label(lcond);
+            gen_cond_jump(node->cond, loop_top, true);
+        } else {
+            define_label(loop_top);
+            gen_stmt(node->body);
+            gen_loop_inc(node);
+            branch_to(loop_top, false, 0, false);
         }
-        gen_stmt(node->body);
-        gen_loop_inc(node);
-        branch_to(loop_top, false, 0, false);
         define_label(loop_end);
         return;
     }
@@ -7206,9 +9339,7 @@ static void gen_stmt(Node *node) {
         if (node->inc && node->inc->kind == ND_NOP && node->inc->label) {
             define_label(node->inc->label);
         }
-        gen_expr_top(node->cond);
-        emit(0xF100001Fu);
-        branch_to(body_top, true, 1, false); /* b.ne -> loop */
+        gen_cond_jump(node->cond, body_top, true);
         if (node->els && node->els->label) {
             define_label(node->els->label);
         }
@@ -7218,16 +9349,19 @@ static void gen_stmt(Node *node) {
         char *lbrk = node->els && node->els->label
                          ? node->els->label
                          : uniq_label((char *)".L.brk.");
-        gen_expr_top(node->cond);
-        /* The value is only needed for the dispatch comparisons right here,
-         * with x0 still holding it: nothing is pushed, so a continue, goto
-         * or return that leaves the body cannot skip a pop. */
+        int d = take_scratch(-1);
+        scratch_empty(d);
+        gen_expr_r(node->cond, d, true);
         for (Node *c = node->case_next; c; c = c->case_next) {
-            e_load_imm(R_X1, c->case_val);
-            emit(0xEB000000u | ((uint32_t)R_X1 << 16) | (0u << 5) |
-                 (uint32_t)R_XZR); /* cmp x0, x1 */
+            if (!e_cmp_imm(node->cond->ty, d, c->case_val)) {
+                int t = take_scratch(d);
+                e_load_imm(t, c->case_val);
+                gen_compare(node->cond->ty, d, t);
+                give_scratch();
+            }
             branch_to(c->label, true, 0, false); /* b.eq -> case */
         }
+        give_scratch();
         /* no case matched: the default label, else the end of the switch */
         branch_to(node->default_case ? node->default_case->label : lbrk,
                   false, 0, false);
@@ -7254,98 +9388,334 @@ static void gen_stmt(Node *node) {
     case ND_NOP:
         return;
     default:
-        /* initializer assignments etc: evaluate as an expression statement */
-        gen_expr_top(node);
+        /* initializer assignments and the like: an expression statement */
+        {
+            int d = take_scratch(-1);
+            scratch_empty(d);
+            gen_expr_r(node, d, false);
+            give_scratch();
+        }
         return;
     }
 }
 
 /* ================= function frames ================= */
 
-static void gen_function(Obj *fn) {
-    codelen = 0;
-    fixup_len = 0;
-    jfix_len = 0;
-    nlabels = 0;
-    cur_push_depth = 0;
-    max_push_depth = 0;
-    uniq_counter = 0; /* deterministic per-function label numbering */
-    asm_stmt_id = 0;
-    nalabdefs = 0;
+/* --- what lives in a register from one statement to the next --- */
 
-    cur_fn = fn;
-    cur_return_label = strcat2((char *)".L.ret.", i2s((long)cur_fn_uid));
+/* x19..x28 are callee-saved: a value in one comes through a call, and a
+ * function that keeps a local in any of them saves that register in its
+ * frame and restores it on its way out. */
+#define FIRST_LOCAL_REG 19
+#define N_LOCAL_REGS    10
 
-    int frame = fn->frame_size;
-    if (frame < 16) {
-        frame = 16;
-    }
-    (void)frame;
+/* A function that calls nothing and has no __asm__ is a leaf.  Nothing it
+ * does touches x9..x17 but its own expressions, so its locals live in the
+ * top of those and the function saves none of them: x17 down, and as many
+ * left below as an expression is likely to need. */
+#define N_LEAF_REGS 4
 
-    /* prologue: sub sp, sp, #frame; stp x29, x30, [sp]; mov x29, sp */
-    e_sub_imm(R_SP, R_SP, (int64_t)frame);
-    /* stp x29, x30, [sp] */
-    emit(0xA9000000u | ((uint32_t)R_X30 << 10) | ((uint32_t)R_SP << 5) |
-         (uint32_t)R_X29);
-    e_mov_reg(R_X29, R_SP);
+static void count_uses(Node *n, int weight);
+static bool body_has_asm; /* set while the uses are counted */
 
-    if (fn->ret_slot) {
-        /* x8: where the caller wants a returned struct; everything below
-         * uses x8 as a scratch */
-        e_add_imm(R_X9, R_X29, (int64_t)fn->ret_slot->offset);
-        gen_store(ty_long, R_X9, R_X8);
+/* one node: its fields, and the arguments of a call, which are a list of
+ * their own and are each visited alone */
+static void count_uses_1(Node *n, int weight) {
+    if (n->kind == ND_VAR && n->var->is_local) {
+        n->var->nuses += weight;
     }
+    if (n->kind == ND_ASM) {
+        body_has_asm = true;
+    }
+    if (n->kind == ND_FOR || n->kind == ND_DO) {
+        weight++; /* what is in a loop is come to as often as the loop turns */
+    }
+    count_uses(n->lhs, weight);
+    count_uses(n->rhs, weight);
+    count_uses(n->cond, weight);
+    count_uses(n->then_s, weight);
+    count_uses(n->els, weight);
+    count_uses(n->init, weight);
+    count_uses(n->inc, weight);
+    count_uses(n->body, weight);
+    for (Node *a = n->args; a; a = a->next) {
+        count_uses_1(a, weight);
+    }
+}
 
-    /* spill register parameters into their local slots */
-    for (int i = 0; i < fn->npargs && i < 8; i++) {
-        Obj *p = fn->pargs[i];
-        e_add_imm(R_X8, R_X29, (int64_t)p->offset);
-        /* mov x9, x{i} */
-        e_mov_reg(R_X9, i);
-        gen_store(p->ty, R_X8, R_X9);
+/* a statement, and the ones after it */
+static void count_uses(Node *n, int weight) {
+    for (; n; n = n->next) {
+        count_uses_1(n, weight);
     }
-    if (fn->va_area_off) {
-        /* variadic: the unnamed arguments still in x0..x7 go to their slots,
-         * x(nparams) at va_area_off + 8*nparams up to x7 at va_area_off + 56 */
-        for (int i = fn->npargs; i < 8; i++) {
-            e_add_imm(R_X8, R_X29, (int64_t)fn->va_area_off + 8 * (int64_t)i);
-            e_mov_reg(R_X9, i);
-            gen_store(ty_long, R_X8, R_X9);
-        }
+}
+
+/* Which locals live in a register.  A scalar local that no address was ever
+ * taken of, and that is not volatile, is seen of no one but this function:
+ * in a register instead of in its slot.  A parameter is one from the moment
+ * it arrives.  A leaf with few enough of them has them in x17 downward, and
+ * any other function has the most come to of them in x19..x28, in loops
+ * above all, ten at the most.  What the compiler made for itself, whose name
+ * begins with ".L", is not among them.  A function whose __asm__ clobbers
+ * x19..x28 keeps none of its locals there.
+ *
+ * It runs when the function is read whole and before its frame is laid out:
+ * what goes to a register is why the layout skips. */
+static void plan_registers(Obj *fn) {
+    /* the count is made whatever comes of it: a parameter the function never
+     * comes to is not stored to its slot */
+    body_has_asm = false;
+    count_uses(fn->fn_body, 1);
+    if (fn->no_reg_vars) {
+        return;
     }
-    /* stack parameters (index >= 8) live at [x29 + frame + 8*(i-8)] */
-    for (int i = 8; i < fn->npargs; i++) {
-        Obj *p = fn->pargs[i];
-        int64_t src_off = (int64_t)frame + (int64_t)(i - 8) * 8;
-        e_add_imm(R_X8, R_X29, src_off);
-        gen_load(p->ty, R_X8, R_X9);
-        e_add_imm(R_X8, R_X29, (int64_t)p->offset);
-        gen_store(p->ty, R_X8, R_X9);
-    }
-    /* the slots of struct parameters hold the caller's copy address: make
-     * the local a real copy of its own */
-    for (int i = 0; i < fn->npargs && i < 32; i++) {
-        Obj *p = fn->pargs[i];
-        if (p->ty->kind != TY_STRUCT && p->ty->kind != TY_UNION) {
+    Obj **cand = NULL;
+    int n = 0, cap = 0;
+    for (Obj *v = fn->locals; v; v = v->next) {
+        if (!is_register_type(v->ty) || v->addr_taken || v->is_volatile || v->nuses == 0 ||
+            v->name[0] == '.') {
             continue;
         }
-        e_add_imm(R_X0, R_X29, (int64_t)p->offset);
-        gen_load(ty_long, R_X0, R_X0);
-        e_add_imm(R_X1, R_X29, (int64_t)p->offset);
-        gen_struct_copy(p->ty->size);
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            cand = (Obj **)xrealloc(cand, sizeof(Obj *) * (size_t)cap);
+        }
+        cand[n++] = v;
     }
+    /* the most come to first, and among equals the first declared */
+    for (int i = 1; i < n; i++) {
+        Obj *v = cand[i];
+        int j = i;
+        while (j > 0 && cand[j - 1]->nuses < v->nuses) {
+            cand[j] = cand[j - 1];
+            j--;
+        }
+        cand[j] = v;
+    }
+    if (!node_has_call(fn->fn_body) && !body_has_asm && n <= N_LEAF_REGS) {
+        /* a leaf, and small enough: nothing to save */
+        for (int i = 0; i < n; i++) {
+            cand[i]->reg = R_X17 - i;
+        }
+        free(cand);
+        return;
+    }
+    if (n > N_LOCAL_REGS) {
+        n = N_LOCAL_REGS;
+    }
+    for (int i = 0; i < n; i++) {
+        cand[i]->reg = FIRST_LOCAL_REG + i;
+    }
+    free(cand);
+}
 
-    gen_stmt(fn->fn_body);
+/* The start of a function.  The frame is frame bytes, a multiple of 16 and at
+ * least 16, with the fp/lr pair at its bottom: made with that pair stored in
+ * one instruction where frame is no more than that instruction can say, else
+ * with a sub and the store; the callee-saved registers in pairs above the
+ * pair, x19 first, nregs of them, an odd one stored beside a zero; x29 to
+ * the bottom of it all. */
+static void gen_prologue(int64_t frame, int nregs) {
+    if (frame <= 512) {
+        /* stp x29, x30, [sp, #-frame]! */
+        emit(0xA9800000u | ((uint32_t)((-(frame / 8)) & 0x7F) << 15) | ((uint32_t)R_X30 << 10) |
+             ((uint32_t)R_SP << 5) | (uint32_t)R_X29);
+    } else {
+        e_sub_imm(R_SP, R_SP, frame);
+        emit(0xA9000000u | ((uint32_t)R_X30 << 10) | ((uint32_t)R_SP << 5) |
+             (uint32_t)R_X29);
+    }
+    for (int i = 0; i < nregs; i += 2) {
+        int r2 = i + 1 < nregs ? FIRST_LOCAL_REG + i + 1 : R_XZR;
+        e_pair(0, false, FIRST_LOCAL_REG + i, r2, R_SP, 2 + i);
+    }
+    e_mov_reg(R_X29, R_SP);
+}
 
-    /* epilogue */
-    define_label(cur_return_label);
-    /* ldp x29, x30, [sp] */
-    emit(0xA9400000u | ((uint32_t)R_X30 << 10) | ((uint32_t)R_SP << 5) |
-         (uint32_t)R_X29);
-    e_add_imm(R_SP, R_SP, (int64_t)frame);
-    emit(0xD65F03C0u); /* ret */
+/* The end of a function, for the ret that follows it: what gen_prologue did,
+ * undone, with sp where the caller had it.  A frame of 512 bytes is made with
+ * the one instruction, whose count is signed and reaches 512 down; it does
+ * not reach 512 up, so such a frame is taken down with a load and an add. */
+static void gen_epilogue(int64_t frame, int64_t nregs) {
+    for (int i = 0; i < nregs; i += 2) {
+        int r2 = i + 1 < nregs ? FIRST_LOCAL_REG + i + 1 : R_XZR;
+        e_pair(0, true, FIRST_LOCAL_REG + i, r2, R_SP, 2 + i);
+    }
+    if (frame <= 504) {
+        /* ldp x29, x30, [sp], #frame */
+        emit(0xA8C00000u | ((uint32_t)((frame / 8) & 0x7F) << 15) | ((uint32_t)R_X30 << 10) |
+             ((uint32_t)R_SP << 5) | (uint32_t)R_X29);
+    } else {
+        emit(0xA9400000u | ((uint32_t)R_X30 << 10) | ((uint32_t)R_SP << 5) |
+             (uint32_t)R_X29);
+        e_add_imm(R_SP, R_SP, frame);
+    }
+}
 
-    /* resolve intra-function jumps */
+/* How much of the frame the callee-saved registers of the function's locals
+ * take, 16 bytes at a time: the frame has to be a multiple of 16 for the
+ * stack arguments to stay where the caller put them */
+static int64_t saved_locals_bytes(Obj *fn) {
+    int n = 0;
+    for (Obj *v = fn->locals; v; v = v->next) {
+        if (v->reg >= FIRST_LOCAL_REG) {
+            n++;
+        }
+    }
+    return align_to(n * 8, 16);
+}
+
+/* The frame, from the bottom: the saved fp/lr, the callee-saved registers the
+ * locals live in above them, and the slots of the other locals above those.
+ * Made when the function is read whole, and made again when a call in it is
+ * made inline after that. */
+static void lay_out_frame(Obj *fn) {
+    locals_total = 16 + saved_locals_bytes(fn);
+    for (Obj *v = fn->locals; v; v = v->next) {
+        if (v->reg < 0) {
+            place_in_frame(v);
+        }
+    }
+    if (fn->ty->is_varargs) {
+        /* the unnamed arguments arrive in x0..x7: their slots, 8 bytes each,
+         * sit at the top of the frame for va_arg */
+        fn->va_area_off = align_to(locals_total, 8);
+        locals_total = fn->va_area_off + 64;
+    }
+    fn->frame_size = align_to(locals_total, 16);
+    if (fn->frame_size < 16) {
+        fn->frame_size = 16;
+    }
+}
+
+/* ---- what one call is left to ---- */
+
+/* A function that one call is left to, once the small ones were made in
+ * their callers, is made there, whatever it costs up to INLINE_ONCE_COST: the
+ * body moves to the one place it came from, and the call, the way there and
+ * back, and the frame of its own are what is saved.  A function that anything
+ * else comes to (a second call, its address, a name in data) stays as it is,
+ * and one that comes to itself.  A body that took another in costs what the
+ * two make together, and past INLINE_ONCE_COST it is not moved. */
+#define INLINE_ONCE_COST 80
+
+/* how many calls of every function are left in the bodies of the file, and
+ * in how many places its name otherwise is */
+static void count_calls(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_VAR && n->var->is_function) {
+            n->var->nrefs++;
+        }
+        if (n->kind == ND_CALL && n->lhs->kind == ND_VAR && n->lhs->var->is_function) {
+            n->lhs->var->ncalls++;
+        }
+        count_calls(n->lhs);
+        count_calls(n->rhs);
+        count_calls(n->cond);
+        count_calls(n->then_s);
+        count_calls(n->els);
+        count_calls(n->init);
+        count_calls(n->inc);
+        count_calls(n->body);
+        count_calls(n->args);
+    }
+}
+
+/* The body of a function read whole, the calls in it made where the function
+ * called is made in its only caller; whether one was.  A function does not
+ * come to be made in itself.  What was made is not gone into in this walk:
+ * a call that came there is counted first, and made in the next one. */
+static bool inline_singles_in(Obj *owner, Node *n) {
+    bool made = false;
+    for (; n; n = n->next) {
+        if (n->kind == ND_CALL && n->lhs->kind == ND_VAR && n->lhs->var->make_once &&
+            n->lhs->var != owner) {
+            Obj *fn = n->lhs->var;
+            Node *next = n->next;
+            Node *inl = try_inline(fn, n);
+            /* what was made stands where the call was: one expression in the
+             * place of another, in whatever lists it is */
+            *n = *inl;
+            n->next = next;
+            made = true;
+            continue;
+        }
+        made = inline_singles_in(owner, n->lhs) || made;
+        made = inline_singles_in(owner, n->rhs) || made;
+        made = inline_singles_in(owner, n->cond) || made;
+        made = inline_singles_in(owner, n->then_s) || made;
+        made = inline_singles_in(owner, n->els) || made;
+        made = inline_singles_in(owner, n->init) || made;
+        made = inline_singles_in(owner, n->inc) || made;
+        made = inline_singles_in(owner, n->body) || made;
+        made = inline_singles_in(owner, n->args) || made;
+    }
+    return made;
+}
+
+/* a function read whole whose body took in another: which locals live in a
+ * register and where the others are, are found again, the new among the old */
+static void replan(Obj *fn) {
+    for (Obj *v = fn->locals; v; v = v->next) {
+        v->nuses = 0;
+        v->reg = -1;
+    }
+    plan_registers(fn);
+    lay_out_frame(fn);
+}
+
+/* In every function read whole, the calls of the functions one call is left
+ * to.  Again while one was made: a function made in another may have brought
+ * the one call left to a third, which is made where it is now. */
+static void inline_singles(void) {
+    for (;;) {
+        for (Obj *g = all_globals; g; g = g->next) {
+            g->ncalls = g->nrefs = 0;
+            g->make_once = false;
+        }
+        for (Obj *g = all_globals; g; g = g->next) {
+            if (g->is_function && g->is_definition) {
+                count_calls(g->fn_body);
+            }
+        }
+        for (Obj *g = all_globals; g; g = g->next) {
+            if (g->is_function && g->is_definition && g->is_static && g->inline_shape &&
+                !g->referenced && g->ncalls == 1 && g->nrefs == 1 &&
+                g->inline_cost <= INLINE_ONCE_COST) {
+                g->make_once = true;
+            }
+        }
+        bool made = false;
+        for (Obj *g = all_globals; g; g = g->next) {
+            if (!g->is_function || !g->is_definition) {
+                continue;
+            }
+            late_fn = g;
+            late_tail = NULL;
+            for (Obj *v = g->locals; v; v = v->next) {
+                late_tail = v;
+            }
+            if (inline_singles_in(g, g->fn_body)) {
+                replan(g);
+                /* The body costs what it is now, with what it took in, and is
+                 * not moved again in this pass: were every body to go on
+                 * growing and moving, a chain of such functions would be
+                 * walked whole for each of them. */
+                g->inline_cost = cost_of(g->fn_body);
+                g->make_once = false;
+                made = true;
+            }
+        }
+        late_fn = NULL;
+        if (!made) {
+            break;
+        }
+    }
+}
+
+/* The branches a function's code left open, now that its labels are all
+ * known: each one's offset, in instructions from the branch */
+static void resolve_jumps(void) {
     for (int i = 0; i < jfix_len; i++) {
         struct JumpFix *jf = &jfix_buf[i];
         int target = -1;
@@ -7360,6 +9730,11 @@ static void gen_function(Obj *fn) {
                               strcat2(jf->label, "")));
         }
         int64_t rel = (int64_t)target - (int64_t)jf->insn_idx;
+        if (jf->form == JF_CBZ || jf->form == JF_CBNZ) {
+            codebuf[jf->insn_idx] = 0xB4000000u | (jf->form == JF_CBNZ ? 0x01000000u : 0u) |
+                                    ((uint32_t)(rel & 0x7FFFF) << 5) | (uint32_t)jf->reg;
+            continue;
+        }
         if (jf->form) {
             /* a branch of inline assembly: the offset goes into the field
              * the form names */
@@ -7385,6 +9760,126 @@ static void gen_function(Obj *fn) {
             codebuf[jf->insn_idx] = 0x14000000u | ((uint32_t)(rel & 0x3FFFFFFu));
         }
     }
+}
+
+static void gen_function(Obj *fn) {
+    codelen = 0;
+    fixup_len = 0;
+    jfix_len = 0;
+    nlabels = 0;
+    scratch_top = 0;
+    memset(slot_on_stack, 0, sizeof(slot_on_stack));
+    memset(slot_holds, 0, sizeof(slot_holds));
+    uniq_counter = 0; /* deterministic per-function label numbering */
+    asm_stmt_id = 0;
+    nalabdefs = 0;
+
+    cur_fn = fn;
+    cur_return_label = strcat2((char *)".L.ret.", i2s((long)cur_fn_uid));
+
+    int nregs = 0;
+    int nleaf = 0;
+    for (Obj *v = fn->locals; v; v = v->next) {
+        if (v->reg >= FIRST_LOCAL_REG) {
+            nregs++;
+        } else if (v->reg >= 0) {
+            nleaf++; /* in a register that no expression of this function takes */
+        }
+    }
+    n_scratch = N_SCRATCH - nleaf;
+
+    /* The frame, from the bottom: the saved fp/lr at [x29], the callee-saved
+     * registers in pairs at [x29, #16], and the locals above them at
+     * [x29 + offset].  The stack arguments of the call are right above all
+     * of it, at [x29 + frame]. */
+    int64_t frame = fn->frame_size;
+    gen_prologue(frame, nregs);
+
+    if (fn->ret_slot) {
+        /* x8: where the caller wants a returned struct */
+        gen_store_at(ty_long, R_X29, fn->ret_slot->offset, R_X8);
+    }
+
+    /* the parameters in registers: into the register the parameter lives
+     * in, or into its slot in the frame; one the function never comes to is
+     * not stored at all */
+    for (int i = 0; i < fn->npargs && i < 8; i++) {
+        Obj *p = fn->pargs[i];
+        if (is_struct_type(p->ty)) {
+            /* the slot of a struct parameter holds the address of the caller's copy */
+            gen_store_at(ty_long, R_X29, p->offset, i);
+        } else if (p->reg >= 0) {
+            e_mov_typed(p->ty, p->reg, i);
+            canon_narrow(p->ty, p->reg);
+        } else if (p->nuses > 0) {
+            gen_store_at(p->ty, R_X29, p->offset, i);
+        }
+    }
+    if (fn->va_area_off) {
+        /* variadic: the unnamed arguments still in x0..x7 go to their slots,
+         * x(nparams) at va_area_off + 8*nparams up to x7 at va_area_off + 56 */
+        for (int i = fn->npargs; i < 8; i++) {
+            gen_store_at(ty_long, R_X29, fn->va_area_off + 8 * i, i);
+        }
+    }
+    /* The parameters past the eighth came on the stack, at [x29 + frame +
+     * what stack_arg_layout says].  A struct stays where the caller put its
+     * bytes, which are the caller's no longer: the parameter's place is that
+     * one.  The rest are copied into their slots. */
+    {
+        Type *types[32];
+        int64_t offs[32];
+        for (int i = 0; i < fn->npargs && i < 32; i++) {
+            types[i] = fn->pargs[i]->ty;
+        }
+        stack_arg_layout(types, fn->npargs < 32 ? fn->npargs : 32, offs);
+        for (int i = 8; i < fn->npargs && i < 32; i++) {
+            Obj *p = fn->pargs[i];
+            if (is_struct_type(p->ty)) {
+                p->offset = frame + offs[i];
+            }
+        }
+        for (int i = 8; i < fn->npargs && i < 32; i++) {
+            Obj *p = fn->pargs[i];
+            if (is_struct_type(p->ty)) {
+                continue;
+            }
+            if (p->reg >= 0) {
+                gen_load_at(p->ty, R_X29, (int64_t)frame + offs[i], p->reg);
+            } else if (p->nuses > 0) {
+                int t = take_scratch(-1);
+                gen_load_at(p->ty, R_X29, (int64_t)frame + offs[i], t);
+                gen_store_at(p->ty, R_X29, p->offset, t);
+                give_scratch();
+            }
+        }
+    }
+    /* the slots of struct parameters in registers hold the caller's copy
+     * address: make the local a real copy of its own */
+    for (int i = 0; i < fn->npargs && i < 8; i++) {
+        Obj *p = fn->pargs[i];
+        if (!is_struct_type(p->ty)) {
+            continue;
+        }
+        int s = take_scratch(-1);
+        int d = take_scratch(s);
+        gen_load_at(ty_long, R_X29, p->offset, s);
+        e_add_imm(d, R_X29, p->offset);
+        gen_block_copy(d, s, p->ty->size, false);
+        give_scratch();
+        give_scratch();
+    }
+
+    gen_stmt(fn->fn_body);
+
+    /* epilogue, and the return through it */
+    define_label(cur_return_label);
+    gen_epilogue(frame, nregs);
+    emit(0xD65F03C0u); /* ret */
+    n_scratch = N_SCRATCH;
+
+    resolve_jumps();
+
     /* snapshot the emitted code + fixups into the function object */
     uint32_t *code_copy = (uint32_t *)xmalloc(sizeof(uint32_t) * (size_t)(codelen ? codelen : 1));
     for (int i = 0; i < codelen; i++) {
@@ -7398,174 +9893,6 @@ static void gen_function(Obj *fn) {
     fn->emit_code_len = codelen;
     fn->emit_fixups = fx_copy;
     fn->emit_fixups_len = fixup_len;
-}
-
-/* rvalue dispatch (part08b's gen_expr handles the address-like kinds) */
-
-static void gen_expr_top(Node *node) {
-    switch (node->kind) {
-    case ND_NUM:
-    case ND_VAR:
-    case ND_MEMBER:
-    case ND_DEREF:
-    case ND_CAST:
-    case ND_ADDR:
-    case ND_ASSIGN:
-        gen_expr(node);
-        return;
-    case ND_POST_INCDEC:
-        gen_incdec(node, true);
-        return;
-    case ND_A_ADD:
-    case ND_A_SUB:
-    case ND_A_MUL:
-    case ND_A_DIV:
-    case ND_A_MOD:
-    case ND_A_AND:
-    case ND_A_OR:
-    case ND_A_XOR:
-    case ND_A_SHL:
-    case ND_A_SHR: {
-        /* compound assignment used as a value: result is the stored value */
-        Type *ty = node->ty;
-        gen_addr(node->lhs);
-        e_push_x0();               /* addr */
-        gen_expr_top(node->rhs);
-        e_push_x0();               /* rhs on top */
-        e_pop(R_X2);               /* x2 = rhs */
-        e_pop(R_X8);               /* x8 = addr */
-        gen_load(ty, R_X8, R_X0);  /* x0 = lhs value */
-        e_mov_reg(R_X1, R_X2);
-        Node tmp;
-        tmp = *node;
-        tmp.kind = (enum NodeKind)(
-            node->kind == ND_A_ADD ? ND_ADD :
-            node->kind == ND_A_SUB ? ND_SUB :
-            node->kind == ND_A_MUL ? ND_MUL :
-            node->kind == ND_A_DIV ? ND_DIV :
-            node->kind == ND_A_MOD ? ND_MOD :
-            node->kind == ND_A_AND ? ND_AND :
-            node->kind == ND_A_OR ? ND_OR :
-            node->kind == ND_A_XOR ? ND_XOR :
-            node->kind == ND_A_SHL ? ND_SHL : ND_SHR);
-        gen_binop_word(&tmp);
-        gen_store(ty, R_X8, R_X0);
-        return;
-    }
-    case ND_ADD:
-    case ND_SUB:
-    case ND_MUL:
-    case ND_DIV:
-    case ND_MOD:
-    case ND_AND:
-    case ND_OR:
-    case ND_XOR:
-    case ND_SHL:
-    case ND_SHR:
-    case ND_EQ:
-    case ND_NE:
-    case ND_LT:
-    case ND_LE:
-        gen_binary(node);
-        return;
-    case ND_ANDAND:
-    case ND_OROR:
-        gen_shortcircuit(node);
-        return;
-    case ND_COND:
-        gen_ternary(node);
-        return;
-    case ND_COMMA:
-        gen_expr_top(node->lhs);
-        gen_expr_top(node->rhs);
-        return;
-    case ND_NOT:
-        gen_expr_top(node->lhs);
-        emit(0xF100001Fu); /* cmp x0, #0 */
-        emit(0x9A9F17E0u); /* cset x0, eq (csinc cond = ne) */
-        return;
-    case ND_NEG:
-        gen_expr_top(node->lhs);
-        emit(0xCB0003E0u); /* neg x0, x0 */
-        gen_canon(node->ty);
-        return;
-    case ND_BNOT:
-        gen_expr_top(node->lhs);
-        emit(0xAA2003E0u); /* mvn x0, x0 */
-        gen_canon(node->ty);
-        return;
-    case ND_CALL:
-    case ND_CALLPTR:
-        gen_call(node);
-        /* a callee may leave the upper half of x0 undefined for a narrow type */
-        gen_canon(node->ty);
-        return;
-    case ND_VA_START: {
-        /* x0 becomes the va_list element (x8).  Its register part starts at
-         * the slot of the first unnamed argument; its stack part starts
-         * where the caller's stack arguments begin, right above the frame. */
-        gen_expr_top(node->lhs);
-        e_mov_reg(R_X8, R_X0);
-        e_add_imm(R_X0, R_X29, (int64_t)cur_fn->va_area_off +
-                               8 * (int64_t)cur_fn->npargs);
-        gen_store(ty_long, R_X8, R_X0);            /* next register slot */
-        e_add_imm(R_X0, R_X29, (int64_t)cur_fn->frame_size);
-        e_add_imm(R_X9, R_X8, 8);
-        gen_store(ty_long, R_X9, R_X0);            /* next stack slot */
-        e_load_imm(R_X0, 8 - cur_fn->npargs);
-        e_add_imm(R_X9, R_X8, 16);
-        gen_store(ty_int, R_X9, R_X0);             /* register slots left */
-        return;
-    }
-    case ND_VA_ARG: {
-        /* registers first, then the stack: whichever slot is read, the
-         * list moves on to the next one before the value is returned */
-        char *lstack = uniq_label((char *)".L.va.stack.");
-        char *lend = uniq_label((char *)".L.va.end.");
-        gen_expr_top(node->lhs);
-        e_mov_reg(R_X8, R_X0);
-        e_add_imm(R_X0, R_X8, 16);
-        gen_load(ty_int, R_X0, R_X0);              /* register slots left */
-        emit(0xF100001Fu);                         /* cmp x0, #0 */
-        branch_to(lstack, true, 13, false);        /* b.le */
-        gen_load(ty_long, R_X8, R_X9);             /* x9 = next register slot */
-        gen_load(ty_long, R_X9, R_X1);             /* x1 = the value */
-        e_add_imm(R_X0, R_X9, 8);
-        gen_store(ty_long, R_X8, R_X0);
-        e_add_imm(R_X0, R_X8, 16);
-        gen_load(ty_int, R_X0, R_X9);
-        e_sub_imm(R_X9, R_X9, 1);
-        gen_store(ty_int, R_X0, R_X9);
-        branch_to(lend, false, 0, false);
-        define_label(lstack);
-        e_add_imm(R_X0, R_X8, 8);
-        gen_load(ty_long, R_X0, R_X9);             /* x9 = next stack slot */
-        gen_load(ty_long, R_X9, R_X1);             /* x1 = the value */
-        e_add_imm(R_X0, R_X9, 8);
-        e_add_imm(R_X9, R_X8, 8);
-        gen_store(ty_long, R_X9, R_X0);
-        define_label(lend);
-        e_mov_reg(R_X0, R_X1);
-        gen_canon(node->ty);
-        return;
-    }
-    case ND_VA_COPY:
-        /* *dst = *src: the 24 bytes of the va_list element (stdarg.h) */
-        gen_expr_top(node->lhs);
-        e_push_x0();
-        gen_expr_top(node->rhs);
-        e_pop(R_X1);
-        gen_struct_copy(24);
-        return;
-    case ND_VA_END:
-        return;
-    case ND_COMPOUND:
-        gen_stmt(node->lhs);
-        gen_expr(node->rhs);
-        return;
-    default:
-        error_tok(node->tok, "internal error: expr dispatch");
-    }
 }
 
 /* ================= ELF relocatable object writer ================= */
@@ -7697,9 +10024,39 @@ static void compile_unit(char *src_path, char *obj_path) {
     root = preprocess(root);
     parse_program(root);
 
-    /* codegen for every defined function */
+    /* What functions the initial values of data name: one of them stays,
+     * whatever its calls came to. */
+    for (Obj *g = all_globals; g; g = g->next) {
+        for (Reloc *r = g->init_relocs; r; r = r->next) {
+            if (r->target->is_function) {
+                r->target->referenced = true;
+            }
+        }
+    }
+
+    /* the calls left, of the functions one call is left to */
+    inline_singles();
+
+    /* What functions are still come to: called, by their address, or named
+     * in the initial values of data (an __asm__ cannot name one: a symbol
+     * goes through an operand, which is an address taken).  A static function
+     * whose every call was made in its callers is not made at all, main
+     * excepted, for the start of the program comes to it. */
     for (Obj *g = all_globals; g; g = g->next) {
         if (g->is_function && g->is_definition) {
+            mark_fn_refs(g->fn_body);
+        }
+    }
+    for (Obj *g = all_globals; g; g = g->next) {
+        if (g->is_function && g->is_definition && g->is_static && g->was_inlined &&
+            !g->referenced && strcmp(g->name, "main") != 0) {
+            g->inlined_away = true;
+        }
+    }
+
+    /* codegen for every defined function */
+    for (Obj *g = all_globals; g; g = g->next) {
+        if (g->is_function && g->is_definition && !g->inlined_away) {
             gen_function(g);
         }
     }
@@ -7774,7 +10131,7 @@ static void compile_unit(char *src_path, char *obj_path) {
         if (!g->is_static && !g->is_string_lit) {
             continue;
         }
-        if (g->is_function && !g->is_definition) {
+        if (g->is_function && (!g->is_definition || g->inlined_away)) {
             continue;
         }
         int shndx;
@@ -13809,12 +16166,15 @@ static void gen_asm(Node *node) {
         ops[nops++] = op;
     }
 
-    /* what the assembly reads: onto the stack, then into the registers,
-     * the last operand first */
+    /* what the assembly reads: each value onto the stack as it is made, so
+     * that making the next cannot touch a register already dealt, then into
+     * the registers of the operands, the last operand first */
     for (int i = 0; i < nops; i++) {
         if (ops[i]->val & ASMOP_IN) {
-            gen_expr(ops[i]->lhs);
-            e_push_x0();
+            int t = take_scratch(-1);
+            gen_expr_r(ops[i]->lhs, t, true);
+            e_push_xreg(t);
+            give_scratch();
         }
     }
     for (int i = nops - 1; i >= 0; i--) {
@@ -13882,8 +16242,8 @@ static void gen_asm(Node *node) {
     asm_inline = false;
     asm_forward_labels_ok(node);
 
-    /* what the assembly wrote goes back to its operands: onto the stack
-     * first, since an address is made in x0 */
+    /* what the assembly wrote goes back to its operands: the registers
+     * onto the stack first, since the places are made in registers too */
     for (int i = 0; i < nops; i++) {
         if (ops[i]->val & ASMOP_OUT) {
             e_push_xreg(asm_op_regs[i]);
@@ -13891,9 +16251,10 @@ static void gen_asm(Node *node) {
     }
     for (int i = nops - 1; i >= 0; i--) {
         if (ops[i]->val & ASMOP_OUT) {
-            e_pop(R_X1);
-            gen_addr(ops[i]->lhs);
-            gen_store(ops[i]->lhs->ty, R_X0, R_X1);
+            int t = take_scratch(-1);
+            e_pop(t);
+            store_to(ops[i]->lhs, t);
+            give_scratch();
         }
     }
 }

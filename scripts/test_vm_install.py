@@ -235,7 +235,7 @@ def main() -> int:
     host_out = os.path.join(repo_root, "build-selfhost-applevz", "src", "out")
     for path in [launcher, image] + [os.path.join(host_out, n) for n in NAMES]:
         if not os.path.exists(path):
-            print(f"error: not found: {path} (make BOARD=applevz build BOARD=applevz selfhost, make -C tools/malix-vm)",
+            print(f"error: not found: {path} (make BOARD=applevz build vm-build)",
                   file=sys.stderr)
             return 2
     # what the host's tools make of the same tree
@@ -252,12 +252,14 @@ def main() -> int:
         new_disk(disk)
         new_disk(empty)
         # a disk as an install leaves it that was cut short after the image:
-        # the image whole, the sum beside it the one of the kernel before it
+        # the image whole, the sum beside it that of another kernel.  (It was
+        # the self-hosted image's sum beside the default image, when that was
+        # gcc's; the two are one file now, and a sum that agreed would boot.)
         stage = os.path.join(workdir, "stage")
         os.makedirs(stage)
         shutil.copyfile(image, os.path.join(stage, "malix.img"))
         with open(os.path.join(stage, "malix.img.sha256"), "w") as f:
-            f.write("%s  malix.img\n" % digest(os.path.join(host_out, "malix.img")))
+            f.write("%s  malix.img\n" % digest(os.path.join(host_out, "malix.elf")))
         new_disk(torn, stage)
 
         # --- what the window says when there is no kernel to boot, before any

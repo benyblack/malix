@@ -13,9 +13,11 @@ nothing to do, under -n, -q and -B, and after a source, a header, the
 library or the makefile is touched, and with a recipe that fails.  Last the
 initrd is made again by Malix's tar, and must be GNU tar's archive.
 
-The default image carries this tree in /src and links the runtime objects
-of /lib/mcc: the first must be the tree staged for the host's build, file
-for file, and the second the objects this build links, to the byte.
+Where the reference image gcc builds is at hand (make build-gcc), what it
+carries for a build on Malix is held against this build: the tree in /src
+must be the tree staged for the host's, file for file, and the runtime
+objects of /lib/mcc the objects this build links, to the byte.  The default
+image's are this build's own.
 
 Runs inside the build container, after make selfhost-stage mcc-host:
   make test-selfhost-build
@@ -221,8 +223,9 @@ def main():
         report("      %d files in out/, made in %.1f s by each of the three" % (
             len([1 for v in out_state(trees["gnu"]).values() if v[0] == "f"]),
             (time.monotonic() - started) / 3), [])
-        # what the default image carries: the same tree, and the objects built
-        image = os.path.join(ROOT, "build", "rootfs")
+        # what the reference image carries, where it is built: the same tree,
+        # and the objects built
+        image = os.path.join(ROOT, "build-gcc", "rootfs")
         payload = os.path.join(image, "src")
         runtime = os.path.join(image, "lib", "mcc")
         if os.path.isdir(payload) and os.path.isdir(runtime):
@@ -230,18 +233,18 @@ def main():
             staged_files = tree_files(os.path.join(staged, "src"), names)
             payload_files = tree_files(payload, names)
             bad = [] if staged_files == payload_files else [
-                "the tree the default image carries in /src is not the tree staged for the host's build:"]
+                "the tree the reference image carries in /src is not the tree staged for the host's build:"]
             for rel in sorted(set(staged_files) | set(payload_files)):
                 if staged_files.get(rel) != payload_files.get(rel):
                     bad.append("  %s" % rel)
-            report("the default image carries in /src the tree staged for the host's build, "
+            report("the reference image carries in /src the tree staged for the host's build, "
                    "%d files" % len(staged_files), bad[:12])
             built = os.path.join(trees["gnu"], "out", "rootfs", "lib", "mcc")
             bad = []
             for obj in ("crt0.o", "syscall.o", "ulibc.o"):
                 if open(os.path.join(built, obj), "rb").read() != open(os.path.join(runtime, obj), "rb").read():
                     bad.append("the image's /lib/mcc/%s is not the object the self-hosted build links" % obj)
-            report("the runtime objects the default image carries are the self-hosted build's, to the byte", bad)
+            report("the runtime objects the reference image carries are the self-hosted build's, to the byte", bad)
         both("made again: nothing to do")
         both("-n with nothing to do", options=["-n"])
         both("objects, nothing to do", options=["objects"])

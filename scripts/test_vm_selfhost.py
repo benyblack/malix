@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """Malix builds all of Malix on Malix, natively on Apple Silicon.
 
-The default image of the Apple Silicon board carries the tree
-selfhost/Makefile builds in /src, the build tools in /bin and the runtime
-objects in /lib/mcc.  It is booted on the native VM with an empty disk,
-and
+The default image of the Apple Silicon board, which Malix's own compiler
+built, carries the tree selfhost/Makefile builds in /src, the build tools in
+/bin and the runtime objects in /lib/mcc.  It is booted on the native VM
+with an empty disk, and
 
     make -C /src BOARD_FLAGS=-DBOARD_APPLEVZ=1 KERNEL_BASE=0x70000000
 
 builds the kernel, the library and every program with /bin/mcc.  What
 sha256sum tells of malix.img, malix.elf, initrd.tar and malix.map on Malix
 must be what the host's tools tell of the tree the host built with GNU
-make and mcc-host (make BOARD=applevz selfhost).
+make and mcc-host (make BOARD=applevz build).
 
-Then the image Malix built is copied to the disk and booted in its turn.
-It is a Malix whose kernel, programs and tools are all Malix's own, and
-on it the same make builds the same bytes again: the fixed point, an
-image that builds itself.  Nothing is emulated here, so it is quick; the
+Then the image built on Malix is copied to the disk and booted in its
+turn, and on it the same make builds the same bytes again: the fixed
+point, an image that builds itself.  Nothing is emulated here, so it is quick; the
 same build under QEMU is make test-selfhost.
 
 Requires macOS on Apple Silicon, and Docker for mke2fs and debugfs.
@@ -186,7 +185,7 @@ def main() -> int:
     host_out = os.path.join(repo_root, "build-selfhost-applevz", "src", "out")
     for path in [launcher, image] + [os.path.join(host_out, n) for n in NAMES]:
         if not os.path.exists(path):
-            print(f"error: not found: {path} (make vm-build BOARD=applevz build BOARD=applevz selfhost)",
+            print(f"error: not found: {path} (make BOARD=applevz build vm-build)",
                   file=sys.stderr)
             return 2
     # what the host's tools make of the same tree

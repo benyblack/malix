@@ -203,6 +203,15 @@ def run_2cpu_suite(launcher: str, kernel_img: str) -> None:
         uname_line = next((ln.strip() for ln in uname_out.splitlines() if "Malix" in ln), "")
         print(f"[pass] uname -a: {uname_line}")
 
+        # The window gives the kernel the time of the host on the command
+        # line: an image has no time of its own in it
+        clock = next((ln.strip() for ln in boot.splitlines() if ln.startswith("[time]")), "")
+        given = re.search(r"epoch=(\d+)", clock)
+        assert given and "from the command line" in clock, f"The window gave the kernel no epoch:\n{clock}"
+        assert abs(int(given.group(1)) - time.time()) < 600, f"The epoch is not the time of the host:\n{clock}"
+        sess.run_cmd("cat /proc/cmdline", ["epoch=" + given.group(1)])
+        print(f"[pass] the window gives the kernel the time of the host: {clock}")
+
         sess.run_cmd("ls /bin", ["init", "sh", "ls", "cat", "ps", "poweroff", "t1test", "smptest"])
         sess.run_cmd("cat /etc/hostname", ["malix"])
         sess.run_cmd("ps", ["PID", "PPID", "CPU", "STATE", "TICKS", "NAME", "init", "sh", "ps"])

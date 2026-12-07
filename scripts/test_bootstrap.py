@@ -12,10 +12,11 @@ back to the host, then:
   3. mcc2 is a working compiler: its object and executable for cat.c are
      byte-identical to /bin/mcc's
   4. every userland program is compiled by mcc on Malix.  Those with
-     comparable output run with the same arguments as the gcc-built
-     /bin/<prog>; stdout and whether the exit status was 0 (plus the result
-     of a follow-up /bin/ls for the file-system programs) are captured on
-     the disk, and the host compares the captures after poweroff.
+     comparable output run with the same arguments as the /bin/<prog> of the
+     image, which the host built from the same source; stdout and whether
+     the exit status was 0 (plus the result of a follow-up /bin/ls for the
+     file-system programs) are captured on the disk, and the host compares
+     the captures after poweroff.
   5. no pages leaked by the workload, clean poweroff (exit 0)
   6. host side: readelf structure of an mcc-built executable, and the
      cross-check that the native build (mcc-host) produces byte-identical
@@ -24,7 +25,7 @@ back to the host, then:
 
 stderr is not compared: the Malix shell cannot redirect it.
 
-Usage: test_bootstrap.py <build/malix.elf> <build/mcc-host>
+Usage: test_bootstrap.py <build/malix.elf> <build/mcc-host> <staged tree's include>
 """
 
 import os
@@ -218,12 +219,12 @@ def normalize(text, mode):
 
 
 def main():
-    if len(sys.argv) != 3:
-        print("usage: test_bootstrap.py <build/malix.elf> <build/mcc-host>",
-              file=sys.stderr)
+    if len(sys.argv) != 4:
+        print("usage: test_bootstrap.py <build/malix.elf> <build/mcc-host> "
+              "<staged tree's include>", file=sys.stderr)
         return 2
-    kernel, mcc_host = sys.argv[1], sys.argv[2]
-    for p in (kernel, mcc_host):
+    kernel, mcc_host, src_include = sys.argv[1], sys.argv[2], sys.argv[3]
+    for p in (kernel, mcc_host, src_include):
         if not os.path.exists(p):
             print("error: %s not found" % p, file=sys.stderr)
             return 2
@@ -356,10 +357,10 @@ def main():
             mismatches.append((prog, args, ref, got))
     if mismatches:
         for prog, args, ref, got in mismatches:
-            print("[FAIL] %s %s: gcc-built %r vs mcc-built %r" % (prog, args, ref, got))
+            print("[FAIL] %s %s: as the image has it %r vs as built on Malix %r" % (prog, args, ref, got))
         raise AssertionError("%d program behaviour mismatches" % len(mismatches))
-    print("[pass] %d runs of %d programs: mcc-built and gcc-built output is "
-          "identical" % (len(RUNS), len(set(r[0] for r in RUNS))), flush=True)
+    print("[pass] %d runs of %d programs: built on Malix and as the image has them, "
+          "the output is identical" % (len(RUNS), len(set(r[0] for r in RUNS))), flush=True)
 
     cat_mcc = os.path.join(workdir, "cat_mcc")
     mcc2_path = os.path.join(workdir, "mcc2")
@@ -373,7 +374,7 @@ def main():
 
     # --- 6. native cross-check: the same compiler algorithm on the host ---
     def host_build(args, out):
-        r = subprocess.run([mcc_host, "-I", "build/rootfs/src/include"]
+        r = subprocess.run([mcc_host, "-I", src_include]
                            + args + ["-o", os.path.join(workdir, out)],
                            cwd=os.getcwd(), capture_output=True, text=True, timeout=600)
         assert r.returncode == 0, "mcc-host failed: %s" % (r.stdout + r.stderr)[-600:]
