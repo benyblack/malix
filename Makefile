@@ -521,8 +521,11 @@ test-python: $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF)
 	python3 scripts/test_python.py $(KERNEL_ELF) --smp4
 
-# Self-hosting: boot the system and rebuild the compiler on it
-test-bootstrap: $(KERNEL_ELF) $(MCC_HOST)
+# Self-hosting: boot the system and rebuild the compiler on it.  On the host
+# mcc-host links what Malix built against the runtime objects of /lib/mcc,
+# which the default build keeps in its own tree and not under build/: they
+# are made for this suite.
+test-bootstrap: $(KERNEL_ELF) $(MCC_HOST) $(MCC_RUNTIME)
 	python3 scripts/test_bootstrap.py $(KERNEL_ELF) $(MCC_HOST) $(SELFHOST_SRC)/include
 
 # mcc-host: the same compiler as a native Linux binary, a cross-compiler for
