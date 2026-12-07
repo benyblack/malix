@@ -120,10 +120,11 @@ RUNTIME_OBJS := $(addprefix $(OUT)/rootfs/lib/mcc/,crt0.o syscall.o ulibc.o)
 
 # What every object is built against: every header, this file, which may
 # carry other flags since it changed, and the compiler where it is a file,
-# as it is on the host and in the image.  A change to one rebuilds all:
-# a compiler changed and a tree not rebuilt is how a build of the old one
-# comes to be compared with a build of the new.
-COMMON := $(wildcard include/*.h include/malix/*.h kernel/include/*.h) Makefile $(wildcard $(CC))
+# as it is on the host and in the image (on the host of another kind the
+# word before it is qemu's).  A change to one rebuilds all: a compiler
+# changed and a tree not rebuilt is how a build of the old one comes to be
+# compared with a build of the new.
+COMMON := $(wildcard include/*.h include/malix/*.h kernel/include/*.h) Makefile $(wildcard $(lastword $(CC)))
 
 # The directories the files are made in, each recipe run after they are
 DIRS := $(OUT)/obj/bin $(OUT)/obj/lib $(OUT)/obj/kernel/arch/aarch64 $(OUT)/obj/kernel/drivers \

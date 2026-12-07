@@ -235,7 +235,7 @@ def main() -> int:
     host_out = os.path.join(repo_root, "build-selfhost-applevz", "src", "out")
     for path in [launcher, image] + [os.path.join(host_out, n) for n in NAMES]:
         if not os.path.exists(path):
-            print(f"error: not found: {path} (make BOARD=applevz build BOARD=applevz selfhost, make -C tools/malix-vm)",
+            print(f"error: not found: {path} (make BOARD=applevz build vm-build)",
                   file=sys.stderr)
             return 2
     # what the host's tools make of the same tree

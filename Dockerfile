@@ -1,3 +1,6 @@
+# Malix's image is for AArch64.  On a machine of another kind the build is a
+# cross build, and the compiler of the host (build/mcc-host) is an AArch64
+# binary there, which qemu-user runs: the Makefile runs it through qemu-aarch64
 FROM debian:trixie-slim
 
 RUN apt-get update && \
@@ -15,7 +18,7 @@ RUN apt-get update && \
     if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
         apt-get install -y --no-install-recommends gcc binutils libc6-dev; \
     else \
-        apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu; \
+        apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user; \
     fi && \
     rm -rf /var/lib/apt/lists/*
 

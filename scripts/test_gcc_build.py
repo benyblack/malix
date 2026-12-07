@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Malix's own build on Malix: GNU make and Debian's gcc build the kernel and
-every program there, to the bytes the host builds, and the image boots.
+"""The reference build on Malix: GNU make and Debian's gcc build the kernel
+and every program there, to the bytes the host builds, and the image boots.
 
 The toolchain of the build container goes onto an ext2 disk with the files
 Malix's Makefile reads, in the repository's own layout under /disk/malix,
 every file dated at the epoch.  On a booted Malix,
 
-    make -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh BUILD_EPOCH=0 CC="gcc -B..." build
+    make -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh BUILD_EPOCH=0 CC="gcc -B..." build-gcc
 
-runs the Makefile the host builds with.  gcc compiles the kernel and the 36
+runs the Makefile the host builds the reference image with (the default one
+is Malix's own compiler's).  gcc compiles the kernel and the 36
 programs and links them; it builds mcc-host, which compiles the runtime
 objects the image carries; the tree is staged for /src, GNU tar packs the
 initrd, and the kernel is linked.  What sha256sum says of malix.img,
@@ -85,11 +86,11 @@ def main() -> int:
             dst = os.path.join(ref, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(src, dst)
-        code, out, err = dt.run(["make", "BUILD_EPOCH=0", "build"], cwd=ref)
+        code, out, err = dt.run(["make", "BUILD_EPOCH=0", "build-gcc"], cwd=ref)
         assert code == 0, "the host's build failed:\n" + "\n".join((out + err).splitlines()[-25:])
-        code, want, err = dt.run(["sha256sum"] + ["build/" + n for n in OUTPUTS], cwd=ref)
+        code, want, err = dt.run(["sha256sum"] + ["build-gcc/" + n for n in OUTPUTS], cwd=ref)
         assert code == 0, err
-        want = [line.replace("build/", "") for line in want.splitlines()]
+        want = [line.replace("build-gcc/", "") for line in want.splitlines()]
         host_compiles = len(re.findall(r" -std=gnu11 .* -c ", out))
 
         print("[test-gcc-build] Staging the disk: the toolchain and %d files of the tree..."
@@ -103,43 +104,44 @@ def main() -> int:
         assert "[ext2]" in boot, f"The disk was not mounted:\n{boot}"
         sess.check_kernel_log("the boot")
 
-        print("[test-gcc-build] make build: GNU make and Debian's gcc build Malix (eleven minutes "
-              "under emulation)...", flush=True)
+        print("[test-gcc-build] make build-gcc: GNU make and Debian's gcc build the reference "
+              "image (eleven minutes under emulation)...", flush=True)
         started = time.monotonic()
         cmd = ('/disk/usr/bin/make -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh BUILD_EPOCH=0 '
-               'CC="%s" build' % dt.cc_freestanding(parts))
+               'CC="%s" build-gcc' % dt.cc_freestanding(parts))
         out = sess.run(cmd, timeout=BUILD_TIMEOUT)
         took = time.monotonic() - started
         for needle in ("make: Entering directory '/disk/malix'",
-                       "printf '\\377' | dd of=build/rootfs/bin/sh ",
+                       "printf '\\377' | dd of=build-gcc/rootfs/bin/sh ",
                        "initrd: /lib/ld-linux-aarch64.so.1 included",
-                       "-o build/malix.elf", "-O binary build/malix.elf build/malix.img",
+                       "-o build-gcc/malix.elf",
+                       "-O binary build-gcc/malix.elf build-gcc/malix.img",
                        "make: Leaving directory '/disk/malix'"):
             assert needle in out, f"{needle!r} is missing from what the build said:\n{out[-4000:]}"
         assert "make: ***" not in out, f"The build failed:\n{out[-4000:]}"
         sess.check_kernel_log("the build")
         compiles = len(re.findall(r" -std=gnu11 .* -c ", out))
         assert compiles == host_compiles, (compiles, host_compiles)
-        print(f"[pass] make build on Malix: {compiles} compiles by Debian's gcc, the programs "
+        print(f"[pass] make build-gcc on Malix: {compiles} compiles by Debian's gcc, the programs "
               f"linked, mcc-host built, /src staged, the initrd packed and malix.img linked "
               f"in {took:.0f} s")
 
         out = sess.run("/disk/usr/bin/make -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh "
-                       "BUILD_EPOCH=0 CC=\"%s\"" % dt.cc_freestanding(parts))
-        assert "make: Nothing to be done for 'all'." in out, f"make again:\n{out[-3000:]}"
+                       "BUILD_EPOCH=0 CC=\"%s\" build-gcc" % dt.cc_freestanding(parts))
+        assert "make: Nothing to be done for 'build-gcc'." in out, f"make again:\n{out[-3000:]}"
         print("[pass] make again: nothing to be done")
 
-        got = dt.hash_lines(sess.run("sha256sum " + " ".join("/disk/malix/build/" + n
+        got = dt.hash_lines(sess.run("sha256sum " + " ".join("/disk/malix/build-gcc/" + n
                                                              for n in OUTPUTS)),
-                            "/disk/malix/build/")
+                            "/disk/malix/build-gcc/")
         assert got == want, ("what Malix built of itself with Debian's gcc is not what the host "
                              "builds:\n" + "\n".join(got) + "\n--- the host's ---\n" + "\n".join(want))
         print("[pass] sha256sum on Malix tells the lines the host's tools tell of its own build: "
               "malix.img, malix.elf and initrd.tar are the same bytes "
-              f"({os.path.getsize(os.path.join(ref, 'build', 'malix.img'))} bytes of image)")
+              f"({os.path.getsize(os.path.join(ref, 'build-gcc', 'malix.img'))} bytes of image)")
 
-        sess.run("cp /disk/malix/build/malix.img /disk/built.img", timeout=COPY_TIMEOUT)
-        sess.run("cp /disk/malix/build/malix.elf /disk/built.elf", timeout=COPY_TIMEOUT)
+        sess.run("cp /disk/malix/build-gcc/malix.img /disk/built.img", timeout=COPY_TIMEOUT)
+        sess.run("cp /disk/malix/build-gcc/malix.elf /disk/built.elf", timeout=COPY_TIMEOUT)
         sess.poweroff()
         sess.check_kernel_log("the build")
         print("[pass] clean PSCI poweroff; the kernel answered every syscall the build asked for")
@@ -148,7 +150,7 @@ def main() -> int:
         for name, on_disk in (("malix.img", "built.img"), ("malix.elf", "built.elf")):
             back = os.path.join(workdir, on_disk)
             dump(disk_img, on_disk, back)
-            assert open(back, "rb").read() == open(os.path.join(ref, "build", name), "rb").read(), \
+            assert open(back, "rb").read() == open(os.path.join(ref, "build-gcc", name), "rb").read(), \
                 f"the {name} on the disk is not the host's, to the byte"
         print("[pass] the image and the ELF on the disk are the host's build, to the byte")
 
@@ -161,7 +163,7 @@ def main() -> int:
         print(f"[pass] the image Malix built with Debian's gcc boots and passes the smoke suite "
               f"({passes} checks)")
 
-        print("\nMalix builds Malix with Debian's gcc, on Malix: all tests passed!")
+        print("\nMalix builds its reference image with Debian's gcc, on Malix: all tests passed!")
         return 0
     finally:
         if sess:
