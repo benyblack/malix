@@ -1431,8 +1431,11 @@ void sock_notify_poll(void) {
     poll_wake();
 }
 
-/* Readiness for poll/epoll/select */
-uint32_t sock_poll_events(struct socket *s) {
+/* Readiness for poll/epoll/select, read under net_lock: the receive path
+ * and the threads change a socket under it, and this reads several of its
+ * fields for one answer.  It is reached from poll with no lock held and
+ * from epoll with that one held, which nothing on the receive path takes. */
+static uint32_t sock_poll_events_locked(struct socket *s) {
     if (!s || !s->used) {
         return POLLHUP | POLLERR;
     }
@@ -1499,6 +1502,13 @@ uint32_t sock_poll_events(struct socket *s) {
     if (s->reset) {
         ev |= POLLERR;
     }
+    return ev;
+}
+
+uint32_t sock_poll_events(struct socket *s) {
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    uint32_t ev = sock_poll_events_locked(s);
+    spin_unlock_irqrestore(&net_lock, daif);
     return ev;
 }
 
