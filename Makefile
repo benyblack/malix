@@ -179,7 +179,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         selfhost selfhost-stage test-gcc-kernel \
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
-        test test-ext2 test-net test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-net-unbound test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
         test-make test-tools test-selfhost-build test-selfhost-tools \
@@ -300,6 +300,9 @@ test-vmjob: build
 
 test-net: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net
+
+test-net-unbound: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net-unbound
 
 test-gpu: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-gpu
@@ -466,6 +469,12 @@ test-vmjob: $(KERNEL_ELF)
 test-net: $(KERNEL_ELF)
 	python3 scripts/test_net.py $(KERNEL_ELF)
 
+# A datagram to a port nothing is bound to, from a host on another network:
+# the answer needs the gateway's address, and the receive path must not wait
+# for it.  The other end of the guest's network is the script's own socket.
+test-net-unbound: $(KERNEL_ELF)
+	python3 scripts/test_net_unbound.py $(KERNEL_ELF)
+
 test-gpu: $(KERNEL_ELF)
 	python3 scripts/test_gpu.py $(KERNEL_ELF)
 
@@ -597,7 +606,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-mcc-emit test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-mcc-emit test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-reboot-host test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -757,7 +766,7 @@ $(KERNEL_IMG): selfhost $(SELFHOST_IMG)
 # tree: what tells a fault of the kernel's from one of the compiler's code.
 # test-mcc and test-bootstrap read the payload of the default image and are
 # not among them.
-KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-gpu test-desktop test-desktop-smp \
+KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-busybox test-dyn test-python test-image
 
 test-gcc-kernel:
