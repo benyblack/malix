@@ -977,14 +977,25 @@ int main(int argc, char **argv) {
     }
 
     /* --- the start and the end of a function: every number of locals kept in
-     * registers, a frame of either size, the caller's stack arguments read
-     * back at [x29 + frame], and a local written above the saved registers ---
+     * registers, a frame of either size and of the three sizes round the most
+     * the one instruction can say (496 and 512 bytes it makes with a store and
+     * a load that carry the frame, 528 with a subtract and an add; 512 is
+     * signed and fits the store, not the load), the caller's stack arguments
+     * read back at [x29 + frame], a local written above the saved registers,
+     * and sp where it was when the end was reached ---
      */
     static const long args[8] = {100, 101, 102, 103, 104, 105, 106, 107};
+    static const int64_t frames[] = {0, 496, 512, 528, -1};
+    static const char *const frame_names[] = {"a small frame", "a frame of 496 bytes",
+                                             "a frame of 512 bytes", "a frame of 528 bytes",
+                                             "a large frame"};
     for (int nregs = 0; nregs <= N_LOCAL_REGS; nregs++) {
-        for (int big = 0; big < 2; big++) {
+        for (int sz = 0; sz < 5; sz++) {
             int64_t save = align_to(nregs * 8, 16);
-            int64_t frame = big ? align_to(16 + save + 600, 16) : align_to(16 + save + 16, 16);
+            const char *fname = frame_names[sz];
+            int64_t frame = frames[sz] > 0   ? frames[sz]
+                            : frames[sz] < 0 ? align_to(16 + save + 600, 16)
+                                             : align_to(16 + save + 16, 16);
             for (int i = 0; i < 8; i++) {
                 in[i] = args[i];
             }
@@ -1018,22 +1029,30 @@ int main(int argc, char **argv) {
             store_out(nregs + 1, 10);
             gen_load_at(ty_long, R_X29, frame + 8, 11);
             store_out(nregs + 2, 11);
+            /* where sp is to be once the end is come past: the frame and the
+             * two stack arguments below it; x8 and x9 live through the end */
+            e_mov_reg(9, R_SP);
+            e_add_imm(9, 9, frame + 32);
             gen_epilogue(frame, nregs);
             e_add_imm(R_SP, R_SP, 32);
+            e_mov_reg(8, R_SP);
+            e_binop_reg(ND_SUB, ty_long, 9, 8);
+            /* sp put right were it not, so that what is wrong is told, not
+             * suffered: register 31 is sp where an add reads it, and zr where
+             * a subtract would */
+            e_binop_reg(ND_ADD, ty_long, R_SP, 9);
+            store_out(nregs + 3, 9);
             emit(0xD65F03C0u); /* ret */
             call_case();
             for (int i = 0; i < nregs; i++) {
                 /* the eighth argument of the function that runs a case is out[] */
                 expect(out[i], (i < 7 ? args[i] : i == 7 ? (long)out : 1000 + i) + 1,
-                       "%d registers, %s, x%d", nregs,
-                       big ? "a large frame" : "a small frame", FIRST_LOCAL_REG + i);
+                       "%d registers, %s, x%d", nregs, fname, FIRST_LOCAL_REG + i);
             }
-            expect(out[nregs], 4242, "%d registers, %s, the local", nregs,
-                   big ? "a large frame" : "a small frame");
-            expect(out[nregs + 1], 777, "%d registers, %s, stack argument 9", nregs,
-                   big ? "a large frame" : "a small frame");
-            expect(out[nregs + 2], 888, "%d registers, %s, stack argument 10", nregs,
-                   big ? "a large frame" : "a small frame");
+            expect(out[nregs], 4242, "%d registers, %s, the local", nregs, fname);
+            expect(out[nregs + 1], 777, "%d registers, %s, stack argument 9", nregs, fname);
+            expect(out[nregs + 2], 888, "%d registers, %s, stack argument 10", nregs, fname);
+            expect(out[nregs + 3], 0, "%d registers, %s, sp after the end", nregs, fname);
         }
     }
     in[2] = (long)mem;

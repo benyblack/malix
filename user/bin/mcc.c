@@ -9049,13 +9049,15 @@ static void gen_prologue(int64_t frame, int nregs) {
 }
 
 /* The end of a function, for the ret that follows it: what gen_prologue did,
- * undone, with sp where the caller had it */
-static void gen_epilogue(int64_t frame, int nregs) {
+ * undone, with sp where the caller had it.  A frame of 512 bytes is made with
+ * the one instruction, whose count is signed and reaches 512 down; it does
+ * not reach 512 up, so such a frame is taken down with a load and an add. */
+static void gen_epilogue(int64_t frame, int64_t nregs) {
     for (int i = 0; i < nregs; i += 2) {
         int r2 = i + 1 < nregs ? FIRST_LOCAL_REG + i + 1 : R_XZR;
         e_pair(0, true, FIRST_LOCAL_REG + i, r2, R_SP, 2 + i);
     }
-    if (frame <= 512) {
+    if (frame <= 504) {
         /* ldp x29, x30, [sp], #frame */
         emit(0xA8C00000u | ((uint32_t)((frame / 8) & 0x7F) << 15) | ((uint32_t)R_X30 << 10) |
              ((uint32_t)R_SP << 5) | (uint32_t)R_X29);
