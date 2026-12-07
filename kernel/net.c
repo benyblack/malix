@@ -212,7 +212,11 @@ static uint16_t         ephemeral_port = 49152;
 static uint32_t         tcp_isn = 0x10203040U;
 
 /* Pending DHCP replies (filled from RX path, consumed by the DHCP client) */
-static uint8_t  dhcp_rx_buf[384];
+/* A reply comes no smaller than a BOOTP packet, 548 bytes: servers pad it
+ * to that.  The buffer held 384, and every reply of QEMU's server was
+ * dropped over it, so each boot there waited out two timeouts and took the
+ * address of the fallback. */
+static uint8_t  dhcp_rx_buf[548];
 static uint32_t dhcp_rx_len;
 static int      dhcp_chan;
 static bool     dhcp_active;
