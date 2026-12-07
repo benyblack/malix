@@ -7428,6 +7428,15 @@ static void gen_addr_off(Node *node, int dst, int64_t *off) {
         gen_addr_off(node->lhs, dst, off);
         *off += node->member->offset;
         return;
+    case ND_CALL:
+    case ND_CALLPTR:
+        /* the member of a struct a call returns: the value of the call is
+         * where the struct is, in the frame of this function */
+        if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION) {
+            gen_expr_r(node, dst, true);
+            return;
+        }
+        break;
     case ND_COMMA: {
         int t = take_scratch(dst);
         scratch_empty(dst);
