@@ -393,7 +393,7 @@ clean:
 	rm -rf $(BUILD_DIR) $(GCC_DIR) $(SELFHOST_DIR)
 
 clean-all:
-	rm -rf build build-gcc build-raspi4b build-gcc-raspi4b build-applevz build-gcc-applevz \
+	rm -rf build build-gcc build-raspi4b build-raspi4b-gcc build-applevz build-applevz-gcc \
 	       build-selfhost build-selfhost-raspi4b build-selfhost-applevz
 
 else
@@ -617,7 +617,7 @@ clean:
 	rm -rf $(BUILD_DIR) $(GCC_DIR)
 
 clean-all:
-	rm -rf build build-gcc build-raspi4b build-gcc-raspi4b build-applevz build-gcc-applevz
+	rm -rf build build-gcc build-raspi4b build-raspi4b-gcc build-applevz build-applevz-gcc
 
 # --- The reference build, by gcc ---
 
