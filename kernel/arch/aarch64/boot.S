@@ -351,11 +351,17 @@ __reloc_code_end:
     dsb ish
     isb
 
-    /* Turn on MMU (M), D-cache (C), I-cache (I); leave alignment check (A) off */
+    /* Turn on MMU (M), D-cache (C), I-cache (I); leave alignment check (A) off.
+     * And let EL0 read CTR_EL0 and DCZID_EL0 (UCT) and run dc cvau and ic ivau
+     * (UCI), which the register traps to EL1 until it is told otherwise: a
+     * program that writes code and runs it, as tcc -run does, reads the cache
+     * line sizes and clears the caches through them.  Linux sets both. */
     mrs x2, sctlr_el1
     orr x2, x2, #(1 << 0)
     orr x2, x2, #(1 << 2)
     orr x2, x2, #(1 << 12)
+    orr x2, x2, #(1 << 15)
+    orr x2, x2, #(1 << 26)
     bic x2, x2, #(1 << 1)
     msr sctlr_el1, x2
     isb
@@ -459,10 +465,14 @@ _secondary_entry:
     dsb ish
     isb
 
+    /* The same SCTLR_EL1 as CPU 0: MMU, caches, no alignment check, and
+     * CTR_EL0, DCZID_EL0 and the cache maintenance open to EL0 */
     mrs x2, sctlr_el1
     orr x2, x2, #(1 << 0)
     orr x2, x2, #(1 << 2)
     orr x2, x2, #(1 << 12)
+    orr x2, x2, #(1 << 15)
+    orr x2, x2, #(1 << 26)
     bic x2, x2, #(1 << 1)
     msr sctlr_el1, x2
     isb
