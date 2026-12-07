@@ -37,6 +37,7 @@ import tty
 NAMES = ["malix.img", "malix.elf", "initrd.tar", "malix.map"]
 HASH_LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 BUILD_TIMEOUT = 3600     # a quarter of a minute under emulation; the rest is room for a slow host
+COPY_TIMEOUT = 600       # four MB and more to ext2 under emulation: a dozen seconds, more on a busy host
 
 
 class QemuDiskSession:
@@ -231,8 +232,8 @@ def main() -> int:
               "malix.img, malix.elf, initrd.tar and malix.map are the same bytes "
               f"({os.path.getsize(os.path.join(host_out, 'malix.img'))} bytes of image)")
 
-        sess.run("cp /src/out/malix.img /disk/malix.img")
-        sess.run("cp /src/out/malix.elf /disk/malix.elf")
+        sess.run("cp /src/out/malix.img /disk/malix.img", timeout=COPY_TIMEOUT)
+        sess.run("cp /src/out/malix.elf /disk/malix.elf", timeout=COPY_TIMEOUT)
 
         sess.send("poweroff")
         rc = sess.wait_exit(timeout=10.0)
