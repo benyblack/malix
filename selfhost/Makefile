@@ -118,9 +118,12 @@ BIN_OBJS     := $(addprefix $(OUT)/obj/bin/,$(addsuffix .o,$(PROGS)))
 BINS         := $(addprefix $(OUT)/rootfs/bin/,$(PROGS))
 RUNTIME_OBJS := $(addprefix $(OUT)/rootfs/lib/mcc/,crt0.o syscall.o ulibc.o)
 
-# What every object is built against: every header, and this file, which
-# may carry other flags since it changed.  A change to one rebuilds all.
-COMMON := $(wildcard include/*.h include/malix/*.h kernel/include/*.h) Makefile
+# What every object is built against: every header, this file, which may
+# carry other flags since it changed, and the compiler where it is a file,
+# as it is on the host and in the image.  A change to one rebuilds all:
+# a compiler changed and a tree not rebuilt is how a build of the old one
+# comes to be compared with a build of the new.
+COMMON := $(wildcard include/*.h include/malix/*.h kernel/include/*.h) Makefile $(wildcard $(CC))
 
 # The directories the files are made in, each recipe run after they are
 DIRS := $(OUT)/obj/bin $(OUT)/obj/lib $(OUT)/obj/kernel/arch/aarch64 $(OUT)/obj/kernel/drivers \
