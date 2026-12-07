@@ -1904,21 +1904,31 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
         return rc;
     }
 
+    /* Waiting for the answer, on the socket: whoever brings the SYN|ACK in
+     * wakes the caller.  The lock is held over the look and taken again
+     * over the sleep, so the answer cannot land between the two. */
     uint64_t deadline = timer_ticks() + 300; /* 3 s */
-    while (s->state == TCP_SYN_SENT && timer_ticks() < deadline) {
+    for (;;) {
         virtio_net_poll();
-        if (s->state != TCP_SYN_SENT) {
+        daif = spin_lock_irqsave(&net_lock);
+        uint64_t now = timer_ticks();
+        if (!s->used || s->state != TCP_SYN_SENT || now >= deadline) {
             break;
         }
         struct proc *p = proc_current();
         if (p && sig_actionable_mask(p) != 0) {
+            spin_unlock_irqrestore(&net_lock, daif);
             return -EINTR;
         }
-        proc_sleep_ticks(1);
+        proc_sleep_timeout(s, &net_lock, deadline - now);
+        spin_unlock_irqrestore(&net_lock, daif);
     }
 
-    daif = spin_lock_irqsave(&net_lock);
-    bool established = (s->used && s->state == TCP_ESTABLISHED);
+    /* The peer may have sent its last and closed in the time the call took
+     * to come round: that is a connection made, and read says where it
+     * ended. */
+    bool established = (s->used &&
+                        (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT));
     if (!established) {
         s->state = TCP_CLOSED;
     }
