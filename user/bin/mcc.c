@@ -2476,6 +2476,11 @@ struct Obj {
                              were declared, the parameters first */
     bool no_reg_vars;     /* an __asm__ of the function clobbers a register
                              that a local could live in */
+    bool can_inline;     /* a call of this function is made in the caller */
+    long inline_cost;    /* what the body costs where it is made */
+    bool was_inlined;    /* a call of this function was made in a caller */
+    bool inlined_away;   /* a static function no call is left to, nor any
+                            address: nothing of it is written */
 };
 
 struct Reloc {
@@ -4463,6 +4468,428 @@ static Node *compound_literal(Token **rest, Token *t, Type *ty, Token *start) {
 static void plan_registers(Obj *fn);
 static int64_t saved_locals_bytes(Obj *fn);
 
+/* ================= inlining ================= */
+
+static bool is_register_type(Type *ty);
+static char *uniq_label(char *prefix);
+
+/* A call of a small static function is made where it is: the body of the
+ * function, read whole before this one came to the call, with variables of
+ * its own among the caller's, each parameter bound to its argument, and
+ * every return going to the end of the whole, where the value waited for
+ * is.  What the body costs is estimated in instructions of the code the
+ * generator makes of it, after the calls in it were made; a function that
+ * costs more than INLINE_MAX_COST keeps its calls. */
+
+#define INLINE_MAX_COST 24
+
+static bool tu_has_asm; /* an __asm__ anywhere in the file: a name in one
+                           is not seen here */
+
+typedef struct InlineVar {
+    Obj *from, *to;
+    struct InlineVar *next;
+} InlineVar;
+
+typedef struct InlineLbl {
+    char *from, *to;
+    struct InlineLbl *next;
+} InlineLbl;
+
+typedef struct InlineNode {
+    Node *from, *to;
+    struct InlineNode *next;
+} InlineNode;
+
+/* One parameter of the function made inline and what its argument became:
+ * the argument itself, read where the parameter was, when it is a constant
+ * or a local nothing else can change; else a local of the caller the
+ * argument is put in first.  A parameter nothing reads has its argument
+ * made for what it does alone, and only when it does something. */
+typedef struct InlineParam {
+    Obj *param;
+    Node *arg;
+    Obj *temp;
+    bool kept;
+} InlineParam;
+
+typedef struct Inl {
+    InlineParam *params;
+    int nparams;
+    InlineVar *vars;
+    InlineLbl *labels;
+    InlineNode *nodes;
+    Obj *ret;        /* where what is returned goes; NULL for void */
+    char *end_label; /* the end of the whole, where the returns go */
+} Inl;
+
+/* what one node costs, its children apart */
+static long cost_1(Node *n) {
+    switch (n->kind) {
+    case ND_NUM: case ND_NOP: case ND_LABEL: case ND_ADDR: case ND_MEMBER:
+        return 0;
+    case ND_A_ADD: case ND_A_SUB: case ND_A_MUL: case ND_A_DIV: case ND_A_MOD:
+    case ND_A_AND: case ND_A_OR: case ND_A_XOR: case ND_A_SHR:
+        return 3;
+    case ND_POST_INCDEC: case ND_COND: case ND_SWITCH:
+        return 3;
+    case ND_FOR: case ND_DO:
+        return 4;
+    case ND_CALL: case ND_CALLPTR:
+        return 6 + 2 * n->val;
+    case ND_ASM: case ND_ASMOP: case ND_VA_START: case ND_VA_ARG: case ND_VA_COPY:
+        return 10000;
+    case ND_ASSIGN: case ND_IF:
+        return 2;
+    default:
+        /* an operation, a comparison, a variable, a branch, a statement */
+        return 1;
+    }
+}
+
+/* what a list of nodes costs, each with all there is in it; the cases of a
+ * switch are in the body too and are counted there once */
+static long cost_of(Node *n) {
+    long c = 0;
+    for (; n; n = n->next) {
+        c += cost_1(n) + cost_of(n->lhs) + cost_of(n->rhs) + cost_of(n->cond) +
+             cost_of(n->then_s) + cost_of(n->els) + cost_of(n->init) + cost_of(n->inc) +
+             cost_of(n->body) + cost_of(n->args);
+    }
+    return c;
+}
+
+/* whether nothing in the body is of what is not made inline */
+static bool body_inlineable(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_ASM || n->kind == ND_ASMOP || n->kind == ND_VA_START ||
+            n->kind == ND_VA_ARG || n->kind == ND_VA_COPY) {
+            return false;
+        }
+        if (!body_inlineable(n->lhs) || !body_inlineable(n->rhs) ||
+            !body_inlineable(n->cond) || !body_inlineable(n->then_s) ||
+            !body_inlineable(n->els) || !body_inlineable(n->init) ||
+            !body_inlineable(n->inc) || !body_inlineable(n->body) ||
+            !body_inlineable(n->args)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Whether the calls of a function are made in their callers, and what its
+ * body costs where it is made: said when the function is read whole, so
+ * that a function never comes to be made in itself.  A static function of
+ * scalar parameters, eight at the most, that returns a scalar or nothing,
+ * has no __asm__ and no va_list, and costs at most INLINE_MAX_COST. */
+static void plan_inline(Obj *fn) {
+    Type *ft = fn->ty;
+    fn->can_inline = false;
+    if (!fn->is_static || ft->is_varargs || fn->npargs > 8 || fn->npargs < 0 ||
+        !(ft->ret->kind == TY_VOID || is_register_type(ft->ret)) ||
+        !body_inlineable(fn->fn_body)) {
+        return;
+    }
+    for (int i = 0; i < fn->npargs; i++) {
+        if (!is_register_type(fn->pargs[i]->ty)) {
+            return;
+        }
+    }
+    fn->inline_cost = cost_of(fn->fn_body);
+    fn->can_inline = fn->inline_cost <= INLINE_MAX_COST;
+}
+
+/* a local of the function made inline as one of the caller's: of the same
+ * type, come to in the same ways, and in no scope, so that it is nobody's
+ * name where the caller is */
+static Obj *inline_local(char *name, Type *ty, bool addr_taken) {
+    Obj *v = new_var(name, ty, true);
+    v->is_volatile = ty->is_volatile;
+    v->addr_taken = addr_taken;
+    place_in_frame(v);
+    v->next = locals;
+    locals = v;
+    return v;
+}
+
+/* the parameter a local is, or -1 */
+static int param_of(Inl *in, Obj *o) {
+    for (int i = 0; i < in->nparams; i++) {
+        if (in->params[i].param == o) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* a local of the function made inline, as the caller's own it is from now
+ * on: the local the parameter's argument was put in, or a copy of its own
+ * made once */
+static Obj *map_var(Inl *in, Obj *o) {
+    if (!o->is_local) {
+        return o;
+    }
+    int i = param_of(in, o);
+    if (i >= 0) {
+        return in->params[i].temp ? in->params[i].temp
+                                  : inline_local(o->name, o->ty, o->addr_taken);
+    }
+    for (InlineVar *m = in->vars; m; m = m->next) {
+        if (m->from == o) {
+            return m->to;
+        }
+    }
+    Obj *v = inline_local(o->name, o->ty, o->addr_taken);
+    InlineVar *m = (InlineVar *)xcalloc(1, sizeof(InlineVar));
+    m->from = o;
+    m->to = v;
+    m->next = in->vars;
+    in->vars = m;
+    return v;
+}
+
+/* a label of the function made inline, as one of the caller's own: the
+ * same new name for every node that had the old one */
+static char *map_label(Inl *in, char *l) {
+    for (InlineLbl *m = in->labels; m; m = m->next) {
+        if (strcmp(m->from, l) == 0) {
+            return m->to;
+        }
+    }
+    char *nl = uniq_label((char *)".L.inl.");
+    InlineLbl *m = (InlineLbl *)xcalloc(1, sizeof(InlineLbl));
+    m->from = l;
+    m->to = nl;
+    m->next = in->labels;
+    in->labels = m;
+    return nl;
+}
+
+/* The body of the function made inline as the caller's own: every node a
+ * new one, a node come to twice one new node still, and a return the
+ * storing of what it returns, in a block with the way to the end of the
+ * whole after it;  the way is not made where the end is what comes next,
+ * a return last at the top of the body.  top says whether the node is a
+ * statement of the body itself. */
+static Node *clone_in(Inl *in, Node *n, bool top) {
+    if (!n) {
+        return NULL;
+    }
+    for (InlineNode *m = in->nodes; m; m = m->next) {
+        if (m->from == n) {
+            return m->to;
+        }
+    }
+    Node *c;
+    if (n->kind == ND_RETURN) {
+        bool go_on = !(top && !n->next);
+        if (go_on && !in->end_label) {
+            in->end_label = uniq_label((char *)".L.inl.end.");
+        }
+        Node *st = NULL;
+        if (in->ret && n->lhs) {
+            Node *dst = new_var_node(in->ret, n->tok);
+            Node *asg = new_binary(ND_ASSIGN, dst, clone_in(in, n->lhs, false), n->tok);
+            asg->ty = dst->ty;
+            st = new_unary(ND_EXPR_STMT, asg, n->tok);
+        }
+        if (!go_on) {
+            /* the end of the whole is what comes: nothing is gone to */
+            c = st;
+            if (!c) {
+                c = new_node(ND_NOP, n->tok);
+            }
+            c->next = clone_in(in, n->next, top);
+        } else {
+            Node *go = new_node(ND_GOTO, n->tok);
+            go->label = in->end_label;
+            go->next = clone_in(in, n->next, top);
+            if (!st) {
+                c = go;
+            } else {
+                /* one statement where the return was one: the generator
+                 * makes what it is given of a branch, a loop or a case, and
+                 * that is one statement */
+                st->next = go;
+                c = new_node(ND_BLOCK, n->tok);
+                c->ty = ty_void;
+                c->body = st;
+            }
+        }
+    } else {
+        c = new_node(n->kind, n->tok);
+        c->ty = n->ty;
+        c->member = n->member;
+        c->val = n->val;
+        c->case_val = n->case_val;
+        c->asm_text = n->asm_text;
+        if (n->kind == ND_VAR && n->var->is_local && param_of(in, n->var) >= 0) {
+            /* a parameter read where the argument was put in its place */
+            InlineParam *p = &in->params[param_of(in, n->var)];
+            if (!p->temp) {
+                Node *a = p->arg;
+                if (a->kind == ND_NUM) {
+                    c->kind = ND_NUM;
+                    c->val = a->val;
+                } else {
+                    c->var = a->var;
+                }
+                c->ty = n->ty;
+                c->next = clone_in(in, n->next, top);
+                return c;
+            }
+            c->var = p->temp;
+        } else {
+            if (n->var) {
+                c->var = map_var(in, n->var);
+            }
+            if (n->ret_buf) {
+                c->ret_buf = map_var(in, n->ret_buf);
+            }
+        }
+        if (n->label) {
+            c->label = map_label(in, n->label);
+        }
+        c->lhs = clone_in(in, n->lhs, false);
+        c->rhs = clone_in(in, n->rhs, false);
+        c->cond = clone_in(in, n->cond, false);
+        c->then_s = clone_in(in, n->then_s, false);
+        c->els = clone_in(in, n->els, false);
+        c->init = clone_in(in, n->init, false);
+        c->inc = clone_in(in, n->inc, false);
+        c->body = clone_in(in, n->body, n->kind == ND_BLOCK ? top : false);
+        c->args = clone_in(in, n->args, false);
+        c->case_next = clone_in(in, n->case_next, false);
+        c->default_case = clone_in(in, n->default_case, false);
+        c->next = clone_in(in, n->next, top);
+    }
+    InlineNode *m = (InlineNode *)xcalloc(1, sizeof(InlineNode));
+    m->from = n;
+    m->to = c;
+    m->next = in->nodes;
+    in->nodes = m;
+    return c;
+}
+
+/* an expression that can be read where a parameter was, after the call was
+ * made, as the parameter would have been: a constant, or a local that no
+ * address is taken of and that is not volatile, which nothing else changes */
+static bool plain_arg(Node *a) {
+    return a->kind == ND_NUM ||
+           (a->kind == ND_VAR && a->var->is_local && !a->var->is_volatile &&
+            !a->var->addr_taken);
+}
+
+/* how often a body reads a variable, and whether it writes it */
+static void var_uses(Node *n, Obj *v, long *uses, bool *modified) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_VAR && n->var == v) {
+            (*uses)++;
+        }
+        if ((n->kind == ND_ASSIGN || (n->kind >= ND_A_ADD && n->kind <= ND_A_SHR)) &&
+            n->lhs && n->lhs->kind == ND_VAR && n->lhs->var == v) {
+            *modified = true;
+        }
+        var_uses(n->lhs, v, uses, modified);
+        var_uses(n->rhs, v, uses, modified);
+        var_uses(n->cond, v, uses, modified);
+        var_uses(n->then_s, v, uses, modified);
+        var_uses(n->els, v, uses, modified);
+        var_uses(n->init, v, uses, modified);
+        var_uses(n->inc, v, uses, modified);
+        var_uses(n->body, v, uses, modified);
+        var_uses(n->args, v, uses, modified);
+    }
+}
+
+/* The call of a function that is made inline, as an expression: a block of
+ * statements, the arguments put where the parameters were and then the body,
+ * whose value is the local what was returned went into. */
+static Node *try_inline(Obj *fn, Node *call) {
+    Token *tok = call->tok;
+    Type *rt = fn->ty->ret;
+    Inl *in = (Inl *)xcalloc(1, sizeof(Inl));
+    in->nparams = fn->npargs;
+    in->params = (InlineParam *)xcalloc((size_t)(in->nparams ? in->nparams : 1),
+                                        sizeof(InlineParam));
+    Node *first = NULL;
+    Node **tail = &first;
+    Node *arg = call->args;
+    for (int i = 0; i < in->nparams; i++) {
+        InlineParam *p = &in->params[i];
+        p->param = fn->pargs[i];
+        p->arg = arg;
+        arg = arg ? arg->next : NULL;
+        long uses = 0;
+        bool modified = false;
+        var_uses(fn->fn_body, p->param, &uses, &modified);
+        modified = modified || p->param->addr_taken;
+        Node *value = NULL;
+        if (uses == 0) {
+            /* read by nobody: made for what it does, if anything */
+            p->kept = true;
+            if (p->arg && !plain_arg(p->arg)) {
+                value = p->arg;
+            }
+        } else if (modified || !p->arg || !plain_arg(p->arg)) {
+            p->temp = inline_local(p->param->name, p->param->ty, p->param->addr_taken);
+            Node *dst = new_var_node(p->temp, tok);
+            Node *asg = new_binary(ND_ASSIGN, dst, p->arg ? new_cast(p->arg, p->param->ty)
+                                                         : new_num(0, tok), tok);
+            asg->ty = dst->ty;
+            value = asg;
+        }
+        if (value) {
+            Node *st = new_unary(ND_EXPR_STMT, value, tok);
+            *tail = st;
+            tail = &st->next;
+        }
+    }
+    if (rt->kind != TY_VOID) {
+        /* What the returns are known by: a local of no frame and no register,
+         * for nothing is kept in it; the returns write where the value of the
+         * call goes (gen_expr_r, ND_COMPOUND). */
+        in->ret = new_var((char *)".L.inl.ret", rt, true);
+    }
+    Node *body = clone_in(in, fn->fn_body->body, true);
+    fn->was_inlined = true;
+    *tail = body;
+    while (*tail) {
+        tail = &(*tail)->next;
+    }
+    if (in->end_label) {
+        Node *l = new_node(ND_LABEL, tok);
+        l->label = in->end_label;
+        *tail = l;
+    }
+    Node *blk = new_node(ND_BLOCK, tok);
+    blk->ty = ty_void;
+    blk->body = first;
+    Node *res = in->ret ? new_var_node(in->ret, tok) : new_num(0, tok);
+    Node *n = new_binary(ND_COMPOUND, blk, res, tok);
+    n->ty = rt;
+    n->var = in->ret; /* what the returns write; NULL for void */
+    return n;
+}
+
+/* the functions a body comes to by name: in a call or by its address */
+static void mark_fn_refs(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == ND_VAR && n->var->is_function) {
+            n->var->referenced = true;
+        }
+        mark_fn_refs(n->lhs);
+        mark_fn_refs(n->rhs);
+        mark_fn_refs(n->cond);
+        mark_fn_refs(n->then_s);
+        mark_fn_refs(n->els);
+        mark_fn_refs(n->init);
+        mark_fn_refs(n->inc);
+        mark_fn_refs(n->body);
+        mark_fn_refs(n->args);
+    }
+}
+
 /* declaration or function definition */
 static void declaration(Token **rest, Token *t,
                         Node **out_head, Node **out_tail) {
@@ -4647,6 +5074,7 @@ static void declaration(Token **rest, Token *t,
             gotos = NULL;
             labels = NULL;
             fn->fn_body = body;
+            plan_inline(fn);
             fn->is_extern_proto = false;
             *rest = t2;
             return;
@@ -5449,6 +5877,11 @@ static Node *funcall(Token **rest, Token *t, Node *fn) {
     if (ftype->ret->kind == TY_STRUCT || ftype->ret->kind == TY_UNION) {
         /* the callee receives its address in x8 and returns it in x0 */
         n->ret_buf = create_lvar(new_unique_name((char *)".L.ret"), ftype->ret);
+    }
+    if (n->kind == ND_CALL && fn->var->can_inline) {
+        Node *inl = try_inline(fn->var, n);
+        *rest = t;
+        return inl;
     }
     *rest = t;
     return n;
@@ -6489,6 +6922,19 @@ static void add_fixup(int insn_idx, int kind, Obj *sym, int64_t addend, int rtyp
 }
 
 static int define_label(char *name) {
+    /* A branch to what comes next goes nowhere: it is not made, where no
+     * label was already set to what comes next, for that one would come to
+     * point past it. */
+    bool followed = false;
+    for (int i = 0; i < nlabels; i++) {
+        followed = followed || label_pos[i] == codelen;
+    }
+    if (!followed && jfix_len > 0 && codelen > 0 &&
+        jfix_buf[jfix_len - 1].insn_idx == codelen - 1 &&
+        !jfix_buf[jfix_len - 1].conditional && jfix_buf[jfix_len - 1].label == name) {
+        codelen--;
+        jfix_len--;
+    }
     for (int i = 0; i < nlabels; i++) {
         if (strcmp(label_names[i], name) == 0) {
             label_pos[i] = codelen;
@@ -7983,10 +8429,26 @@ static void store_to(Node *node, int src) {
     give_scratch();
 }
 
+/* The return of a function made inline is the statement `ret = v`, with ret
+ * the local the inliner knows the call by;  its value goes where the value of
+ * the call went, inline_dst, and nothing is kept for it.  The place is free
+ * from the moment the call's expression begins until a return writes it, the
+ * statements of the body living in scratch registers of their own, and a
+ * return is followed by nothing but the way to the end.  A call made inline
+ * in the body has a place and a local of its own for the time it is made. */
+static Obj *inline_ret;
+static int inline_dst;
+
 /* x = v: the place in dst, as the value of the assignment when it is one */
 static void gen_assign(Node *node, int dst, bool used) {
     Node *lhs = node->lhs;
     Type *ty = node->ty;
+    if (inline_ret && !used && lhs->kind == ND_VAR && lhs->var == inline_ret) {
+        /* the return of a function made inline: where the value of the call
+         * goes */
+        gen_expr_r(node->rhs, inline_dst, true);
+        return;
+    }
     if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
         /* a struct value is its address */
         int s = take_scratch(dst);
@@ -8726,9 +9188,21 @@ static void gen_expr_r(Node *node, int dst, bool used) {
     case ND_VA_END:
         return;
     case ND_COMPOUND:
-        gen_stmt(node->lhs);
-        gen_expr_r(node->rhs, dst, true);
-        return;
+        if (!node->var) {
+            gen_stmt(node->lhs);
+            gen_expr_r(node->rhs, dst, true);
+            return;
+        }
+        {
+            Obj *sret = inline_ret;
+            int sdst = inline_dst;
+            inline_ret = node->var;
+            inline_dst = dst;
+            gen_stmt(node->lhs);
+            inline_ret = sret;
+            inline_dst = sdst;
+            return;
+        }
     default:
         error_tok(node->tok, "internal error: expr dispatch");
     }
@@ -8942,6 +9416,7 @@ static void count_uses_1(Node *n, int weight) {
     }
     if (n->kind == ND_ASM) {
         body_has_asm = true;
+        tu_has_asm = true;
     }
     if (n->kind == ND_FOR || n->kind == ND_DO) {
         weight++; /* what is in a loop is come to as often as the loop turns */
@@ -9392,9 +9867,32 @@ static void compile_unit(char *src_path, char *obj_path) {
     root = preprocess(root);
     parse_program(root);
 
-    /* codegen for every defined function */
+    /* What functions are still come to: called, by their address, or named
+     * in the initial values of data.  A static function whose every call
+     * was made in its callers, and that no __asm__ in the file may name, is
+     * not made at all. */
     for (Obj *g = all_globals; g; g = g->next) {
         if (g->is_function && g->is_definition) {
+            mark_fn_refs(g->fn_body);
+        }
+    }
+    for (Obj *g = all_globals; g; g = g->next) {
+        for (Reloc *r = g->init_relocs; r; r = r->next) {
+            if (r->target->is_function) {
+                r->target->referenced = true;
+            }
+        }
+    }
+    for (Obj *g = all_globals; g; g = g->next) {
+        if (g->is_function && g->is_definition && g->is_static && g->was_inlined &&
+            !g->referenced && !tu_has_asm) {
+            g->inlined_away = true;
+        }
+    }
+
+    /* codegen for every defined function */
+    for (Obj *g = all_globals; g; g = g->next) {
+        if (g->is_function && g->is_definition && !g->inlined_away) {
             gen_function(g);
         }
     }
@@ -9469,7 +9967,7 @@ static void compile_unit(char *src_path, char *obj_path) {
         if (!g->is_static && !g->is_string_lit) {
             continue;
         }
-        if (g->is_function && !g->is_definition) {
+        if (g->is_function && (!g->is_definition || g->inlined_away)) {
             continue;
         }
         int shndx;
