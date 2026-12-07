@@ -6564,10 +6564,17 @@ static int scratch_top;
 static int  slot_regno[MAX_SLOTS];    /* the register of each slot in use */
 static int  slot_gave[MAX_SLOTS];     /* the slot whose register this one took */
 static bool slot_on_stack[MAX_SLOTS];
+static bool slot_holds[MAX_SLOTS];    /* whether the expression that took the slot waits for a value in its register: so unless it said the register was empty to begin with, and again from the moment a deeper one names the register to leave alone */
+static bool slot_gave_empty[MAX_SLOTS]; /* the register this slot took had nothing in it: nothing was pushed for it */
 
-/* a scratch register; the registers named in keep, as many as there are,
+/* A scratch register; the registers named in keep, as many as there are,
  * are not handed out.  The caller gives the register back with give_scratch
- * once its value is used */
+ * once its value is used.  A slot holds a value, and keeps it around a call,
+ * unless the one that took it said the register was empty to begin with
+ * (scratch_empty): the register a statement or a condition is made in holds
+ * nothing while its first operand is made, and is not saved around a call in
+ * that operand, nor is anything pushed when a deeper slot takes it.  From
+ * the moment a deeper one names the register it holds a value again. */
 static int take_scratch_n(const int *keep, int nkeep) {
     if (scratch_top >= MAX_SLOTS) {
         error_nof("internal error: an expression nested too deeply");
@@ -6575,36 +6582,49 @@ static int take_scratch_n(const int *keep, int nkeep) {
     int slot = scratch_top;
     int r;
     bool free_one = slot < n_scratch;
-    for (int k = 0; free_one && k < nkeep; k++) {
-        free_one = scratch_regs[slot] != keep[k];
+    for (int k = 0; k < nkeep; k++) {
+        free_one = free_one && scratch_regs[slot] != keep[k];
+        for (int i = 0; i < slot; i++) {
+            if (slot_regno[i] == keep[k]) {
+                slot_holds[i] = true;
+            }
+        }
     }
     if (free_one) {
         r = scratch_regs[slot];
         slot_gave[slot] = -1;
     } else {
+        /* a slot that holds nothing gives its register before any other does,
+         * and for nothing */
         int giver = -1;
-        for (int i = 0; i < slot; i++) {
-            if (slot_on_stack[i]) {
-                continue;
-            }
-            bool kept = false;
-            for (int k = 0; k < nkeep; k++) {
-                kept = kept || slot_regno[i] == keep[k];
-            }
-            if (!kept) {
-                giver = i;
-                break;
+        for (int pass = 0; pass < 2 && giver < 0; pass++) {
+            for (int i = 0; i < slot; i++) {
+                if (slot_on_stack[i] || (pass == 0 && slot_holds[i])) {
+                    continue;
+                }
+                bool kept = false;
+                for (int k = 0; k < nkeep; k++) {
+                    kept = kept || slot_regno[i] == keep[k];
+                }
+                if (!kept) {
+                    giver = i;
+                    break;
+                }
             }
         }
         if (giver < 0) {
             error_nof("internal error: no register for an expression");
         }
         r = slot_regno[giver];
-        e_push_xreg(r);
+        slot_gave_empty[slot] = !slot_holds[giver];
+        if (!slot_gave_empty[slot]) {
+            e_push_xreg(r);
+        }
         slot_on_stack[giver] = true;
         slot_gave[slot] = giver;
     }
     slot_regno[slot] = r;
+    slot_holds[slot] = true;
     scratch_top++;
     return r;
 }
@@ -6614,6 +6634,18 @@ static int take_scratch2(int keep, int keep2) {
     return take_scratch_n(keep_both, 2);
 }
 
+/* that nothing is in the register yet: an expression is about to be made
+ * in it, and until a deeper one names it nothing waits for it.  A slot
+ * whose value is on the stack, because a deeper one took its register,
+ * keeps its mark: the value comes back into the register with the slot */
+static void scratch_empty(int reg) {
+    for (int i = 0; i < scratch_top; i++) {
+        if (slot_regno[i] == reg && !slot_on_stack[i]) {
+            slot_holds[i] = false;
+        }
+    }
+}
+
 static int take_scratch(int keep) {
     return take_scratch2(keep, -1);
 }
@@ -6621,18 +6653,21 @@ static int take_scratch(int keep) {
 static void give_scratch(void) {
     scratch_top--;
     if (slot_gave[scratch_top] >= 0) {
-        e_pop(slot_regno[scratch_top]);
+        if (!slot_gave_empty[scratch_top]) {
+            e_pop(slot_regno[scratch_top]);
+        }
         slot_on_stack[slot_gave[scratch_top]] = false;
     }
 }
 
-/* The scratch registers in use that have to come through a call: those in
- * their registers, with dst, which the call is about to fill, left out.  The
- * list goes to saved, and how many there are is what comes back. */
+/* The scratch registers in use that have to come through a call: those with
+ * a value in them waited for, and in their registers, with dst, which the
+ * call is about to fill, left out.  The list goes to saved, and how many
+ * there are is what comes back. */
 static int live_for_call(int dst, int *saved) {
     int n = 0;
     for (int i = 0; i < scratch_top; i++) {
-        if (!slot_on_stack[i] && slot_regno[i] != dst) {
+        if (slot_holds[i] && !slot_on_stack[i] && slot_regno[i] != dst) {
             saved[n++] = slot_regno[i];
         }
     }
@@ -7395,6 +7430,7 @@ static void gen_addr_off(Node *node, int dst, int64_t *off) {
         return;
     case ND_COMMA: {
         int t = take_scratch(dst);
+        scratch_empty(dst);
         gen_expr_r(node->lhs, t, false);
         give_scratch();
         gen_addr_off(node->rhs, dst, off);
@@ -7817,8 +7853,10 @@ static void gen_binary(Node *node, int dst) {
         rconst = true;
     }
     if (node_has_call(rhs) && is_quiet(lhs)) {
-        /* the one that calls first */
+        /* the one that calls first; dst is kept for the other operand, and
+         * holds nothing until that one is made in it */
         int t = take_scratch(dst);
+        scratch_empty(dst);
         gen_expr_r(rhs, t, true);
         gen_expr_r(lhs, dst, true);
         if (is_cmp_kind(node->kind)) {
@@ -7943,6 +7981,7 @@ static void gen_assign(Node *node, int dst, bool used) {
     if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
         /* a struct value is its address */
         int s = take_scratch(dst);
+        scratch_empty(dst);
         gen_expr_r(node->rhs, s, true);
         int d = take_scratch(s);
         gen_addr_r(lhs, d);
@@ -8018,6 +8057,7 @@ static void gen_assign(Node *node, int dst, bool used) {
         return;
     }
     int a = take_scratch(dst);
+    scratch_empty(dst);
     off = 0;
     gen_addr_off(lhs, a, &off);
     gen_expr_r(node->rhs, dst, true);
@@ -8149,6 +8189,7 @@ static void gen_incdec(Node *node, int dst, bool used) {
         load_var(lhs->var, lhs->ty, dst);
     } else {
         r = take_scratch(dst);
+        scratch_empty(dst);
         off = 0;
         gen_addr_off(lhs, r, &off);
         gen_load_at(lhs->ty, r, off, dst);
@@ -8245,6 +8286,7 @@ static void gen_cond_jump(Node *cond, char *label, bool if_true) {
         bool borrowed = !(cond->lhs->kind == ND_VAR && cond->lhs->var->reg >= 0);
         if (borrowed) {
             d = take_scratch(-1);
+            scratch_empty(d);
             gen_expr_r(cond->lhs, d, true);
         } else {
             d = cond->lhs->var->reg;
@@ -8284,6 +8326,7 @@ static void gen_cond_jump(Node *cond, char *label, bool if_true) {
         return;
     }
     int d = take_scratch(-1);
+    scratch_empty(d);
     gen_expr_r(cond, d, true);
     branch_zero(d, label, if_true);
     give_scratch();
@@ -8474,6 +8517,7 @@ static void gen_expr_r(Node *node, int dst, bool used) {
     if (dst < 8 && node->kind != ND_CALL && node->kind != ND_CALLPTR &&
         node_has_call(node)) {
         int t = take_scratch(-1);
+        scratch_empty(t);
         gen_expr_r(node, t, used);
         if (used) {
             e_mov_reg(dst, t);
@@ -8571,6 +8615,7 @@ static void gen_expr_r(Node *node, int dst, bool used) {
     }
     case ND_COMMA: {
         int t = take_scratch(dst);
+        scratch_empty(dst);
         gen_expr_r(node->lhs, t, false);
         give_scratch();
         gen_expr_r(node->rhs, dst, used);
@@ -8733,7 +8778,9 @@ static void gen_stmt(Node *node) {
             return;
         }
         {
+            /* nothing is in the register before the expression writes to it */
             int d = take_scratch(-1);
+            scratch_empty(d);
             gen_expr_r(node->lhs, d, false);
             give_scratch();
         }
@@ -8810,6 +8857,7 @@ static void gen_stmt(Node *node) {
                          ? node->els->label
                          : uniq_label((char *)".L.brk.");
         int d = take_scratch(-1);
+        scratch_empty(d);
         gen_expr_r(node->cond, d, true);
         for (Node *c = node->case_next; c; c = c->case_next) {
             if (!e_cmp_imm(node->cond->ty, d, c->case_val)) {
@@ -8850,6 +8898,7 @@ static void gen_stmt(Node *node) {
         /* initializer assignments and the like: an expression statement */
         {
             int d = take_scratch(-1);
+            scratch_empty(d);
             gen_expr_r(node, d, false);
             give_scratch();
         }
@@ -9077,6 +9126,7 @@ static void gen_function(Obj *fn) {
     nlabels = 0;
     scratch_top = 0;
     memset(slot_on_stack, 0, sizeof(slot_on_stack));
+    memset(slot_holds, 0, sizeof(slot_holds));
     uniq_counter = 0; /* deterministic per-function label numbering */
     asm_stmt_id = 0;
     nalabdefs = 0;

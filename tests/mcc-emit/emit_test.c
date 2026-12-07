@@ -82,6 +82,7 @@ static void begin(const char *name) {
     nlabels = 0;
     scratch_top = 0;
     memset(slot_on_stack, 0, sizeof(slot_on_stack));
+    memset(slot_holds, 0, sizeof(slot_holds));
     case_name = name;
     case_start = all_len;
 }
@@ -803,7 +804,7 @@ int main(int argc, char **argv) {
              * deeper slot is left there, as no deeper slot is given back */
             int pushes = 0;
             for (int d = 0; d < n; d++) {
-                if (slot_gave[d] >= 0) {
+                if (slot_gave[d] >= 0 && !slot_gave_empty[d]) {
                     pushes++;
                 }
             }
@@ -814,6 +815,52 @@ int main(int argc, char **argv) {
             for (int i = 0; i < n; i++) {
                 expect(out[i], want[i], "%d in use, dst %d, slot %d", n, dst, i);
             }
+        }
+    }
+
+    /* --- a slot that holds nothing: not saved around a call, the first to
+     * give its register, and pushed for nothing when it does --- */
+    for (int n = 1; n <= N_SCRATCH + 3; n++) {
+        begin("nothing held");
+        int regs[16];
+        /* the first is as a statement's register is: empty from before its
+         * expression is made in it */
+        regs[0] = take_scratch(-1);
+        scratch_empty(regs[0]);
+        for (int i = 1; i < n; i++) {
+            regs[i] = take_scratch(-1);
+        }
+        int saved[MAX_SLOTS];
+        int nsaved = live_for_call(regs[n - 1], saved);
+        /* those in their registers with a value waited for, but not the last, which is the call's own */
+        int want = 0;
+        for (int i = 1; i < n - 1; i++) {
+            bool in_register = true;
+            for (int j = i + 1; j < n; j++) {
+                in_register = in_register && regs[j] != regs[i];
+            }
+            want += in_register;
+        }
+        expect(nsaved, want, "%d slots, the first holding nothing", n);
+        scratch_top = 0;
+        for (int held = 0; held < 2; held++) {
+            /* every register in use, then one more: a register is pushed for
+             * it, or nothing is when the slot that gives it held nothing */
+            begin(held ? "all held, giving" : "nothing held, giving");
+            for (int i = 0; i < n_scratch; i++) {
+                take_scratch(-1);
+            }
+            if (!held) {
+                scratch_empty(scratch_regs[0]);
+            }
+            int t = take_scratch(scratch_regs[1]);
+            int pushed = codelen;
+            give_scratch();
+            int popped = codelen - pushed;
+            expect(pushed + popped, held ? 2 : 0, "%d registers in use, %s", n_scratch,
+                   held ? "all holding" : "the first holding nothing");
+            expect(t, scratch_regs[0], "... and it is the first register");
+            scratch_top = 0;
         }
     }
 
