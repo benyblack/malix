@@ -181,7 +181,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software \
         test test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vmjob test-bootstrap \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
@@ -263,6 +263,13 @@ test-vm-selfhost: docker-ensure
 # Malix installs itself, natively: make install puts the image Malix built
 # on the disk, a reboot starts the machine again from the disk, and what
 # comes back is that image
+# The network under the stress suite on the window's own machine: two CPUs
+# and the NAT network, without the window
+test-vm-net-stress: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_net_stress.py
+
 test-vm-install: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build
 	$(MAKE) -C tools/malix-vm
@@ -396,7 +403,7 @@ test-sdcard: docker-ensure
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
-		$(MAKE) test-vm test-vm-full test-vm-selfhost test-vm-install; \
+		$(MAKE) test-vm test-vm-full test-vm-net-stress test-vm-selfhost test-vm-install; \
 	fi
 
 clean:
@@ -456,6 +463,11 @@ test-vm-install:
 
 test-vm-full:
 	python3 scripts/test_vm_full.py
+
+test-vm-net-stress:
+	$(MAKE) BOARD=applevz build
+	$(MAKE) -C tools/malix-vm
+	python3 scripts/test_vm_net_stress.py
 
 # The kernel's side of a restart asked of the host (reboot=host), under QEMU
 # with -no-reboot, where the firmware's reset ends the machine: the words
