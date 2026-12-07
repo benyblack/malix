@@ -9,7 +9,8 @@
  * compared with the value C makes of the same operation.  The cases are the
  * operations on every integer type, constants, comparisons, casts, loads and
  * stores at every kind of offset, the stack, the registers kept around a
- * call, and the branches.
+ * call, the branches, the start and the end of a function with its locals in
+ * registers, and the block copy.
  *
  * It runs on the build host, linked with the host's C library, which has
  * what the compiler's own library has not (mmap of a page that can be
@@ -51,7 +52,7 @@ static uint32_t *page;
 static uint32_t *all; /* every case's words, for the disassembler */
 static int all_len, all_cap;
 static long in[8];
-static long out[8];
+static long out[16];
 static unsigned char mem[262144] __attribute__((aligned(16)));
 static int ncase, nfail;
 static int case_start;
@@ -85,14 +86,14 @@ static void begin(const char *name) {
     case_start = all_len;
 }
 
-/* the words so far become a function that stores the registers named and
- * returns; it is called with in[] as its arguments */
-static void run(const int *regs, int n) {
-    for (int i = 0; i < n; i++) {
-        /* str xreg, [x7, #8*i] */
-        emit(0xF9000000u | ((uint32_t)i << 10) | (7u << 5) | (uint32_t)regs[i]);
-    }
-    emit(0xD65F03C0u); /* ret */
+/* str xreg, [x7, #8*i]: where the case leaves what it is asked about */
+static void store_out(int i, int reg) {
+    emit(0xF9000000u | ((uint32_t)i << 10) | (7u << 5) | (uint32_t)reg);
+}
+
+/* the words so far are the whole of a function: made executable and called
+ * with in[] as its arguments and out[] as its eighth */
+static void call_case(void) {
     if (all_len + codelen > all_cap) {
         all_cap = (all_len + codelen) * 2;
         all = (uint32_t *)xrealloc(all, sizeof(uint32_t) * (size_t)all_cap);
@@ -104,6 +105,32 @@ static void run(const int *regs, int n) {
     __builtin___clear_cache((char *)page, (char *)(page + codelen));
     ((fn8)page)(in[0], in[1], in[2], in[3], in[4], in[5], in[6], (long)out);
 }
+
+/* the words so far become a function that stores the registers named and
+ * returns; it is called with in[] as its arguments */
+static void run(const int *regs, int n) {
+    for (int i = 0; i < n; i++) {
+        store_out(i, regs[i]);
+    }
+    emit(0xD65F03C0u); /* ret */
+    call_case();
+}
+
+/* the same with x19 and x20, which a case kept values in, put back first */
+static void run_saved(const int *regs, int n) {
+    for (int i = 0; i < n; i++) {
+        store_out(i, regs[i]);
+    }
+    e_ldp_post(19, 20);
+    emit(0xD65F03C0u); /* ret */
+    call_case();
+}
+
+#define RUNSAVED2(a, b)                   \
+    do {                                  \
+        int rr_[2] = {a, b};              \
+        run_saved(rr_, 2);                \
+    } while (0)
 
 /* what a case got and what it should have; the rest says which one it was,
  * printed when the two differ */
@@ -341,6 +368,32 @@ int main(int argc, char **argv) {
     expect(out[1], twice, "add lsl 0");
     expect(out[2], (long)((uint64_t)0x1122334455667788L + ((uint64_t)0x1122334455667788L << 4)),
            "add lsl 4");
+
+    /* --- a move of a type: the low 32 bits alone for a narrow one, and then
+     * what a parameter comes to in its register, made a value of its type ---
+     */
+    in[0] = 0xdeadbeeffedcba98L;
+    in[1] = 0x0123456789abcdefL;
+    for (int t = 0; t < (int)(sizeof(types) / sizeof(types[0])); t++) {
+        for (int k = 0; k < 2; k++) {
+            begin("typed move");
+            e_stp_pre(19, 20);
+            e_mov_typed(types[t], 19, k);
+            int rr_[1] = {19};
+            run_saved(rr_, 1);
+            expect(out[0], types[t]->size == 8 ? in[k] : (long)(uint32_t)in[k], "%s from x%d",
+                   tyname[t], k);
+            begin("parameter");
+            e_stp_pre(19, 20);
+            e_mov_typed(types[t], 19, k);
+            canon_narrow(types[t], 19);
+            run_saved(rr_, 1);
+            long want = types[t]->size == 8        ? in[k]
+                        : types[t]->kind == TY_BOOL ? ((uint32_t)in[k] != 0)
+                                                    : canon(types[t], (long)(uint32_t)in[k]);
+            expect(out[0], want, "%s parameter from x%d", tyname[t], k);
+        }
+    }
 
     /* --- the operations, in the instruction when the constant fits --- */
     static const int64_t imms[] = {1,   3,   0xff, 0x100, 0xffff, 0x10000, 0x8000, -1,  -3,
@@ -799,6 +852,149 @@ int main(int argc, char **argv) {
             resolve_jumps();
             RUN1(9);
             expect(out[0], r ? 0 : 1, "cond %d inverted on %ld", c, v);
+        }
+    }
+
+    /* --- a variable in a register where a branch reads it, and one compared
+     * with another --- */
+    for (int k = 0; k < 3; k++) {
+        long v = k == 0 ? 0 : (k == 1 ? 1 : -1);
+        in[0] = v;
+        in[1] = -1;
+        for (int nz = 0; nz < 2; nz++) {
+            begin("cbz x19");
+            e_stp_pre(19, 20);
+            e_mov_typed(ty_long, 19, 0);
+            branch_zero(19, (char *)"L", nz != 0);
+            e_load_imm(9, 1);
+            branch_to((char *)"M", false, 0, false);
+            label_here((char *)"L");
+            e_load_imm(9, 2);
+            label_here((char *)"M");
+            resolve_jumps();
+            int rr_[1] = {9};
+            run_saved(rr_, 1);
+            expect(out[0], ((v != 0) == (nz != 0)) ? 2 : 1, "cbz x19 %d on %ld", nz, v);
+        }
+        begin("cmp x19, x20");
+        e_stp_pre(19, 20);
+        e_mov_typed(ty_long, 19, 0);
+        e_mov_typed(ty_long, 20, 1);
+        gen_compare(ty_long, 19, 20);
+        emit(0x9A9F07E0u | (11u << 12) | 9u); /* cset x9, ge */
+        resolve_jumps();
+        int rr_[1] = {9};
+        run_saved(rr_, 1);
+        expect(out[0], v >= -1, "x19 >= x20 on %ld", v);
+    }
+
+    /* --- the start and the end of a function: every number of locals kept in
+     * registers, a frame of either size, the caller's stack arguments read
+     * back at [x29 + frame], and a local written above the saved registers ---
+     */
+    static const long args[8] = {100, 101, 102, 103, 104, 105, 106, 107};
+    for (int nregs = 0; nregs <= N_LOCAL_REGS; nregs++) {
+        for (int big = 0; big < 2; big++) {
+            int64_t save = align_to(nregs * 8, 16);
+            int64_t frame = big ? align_to(16 + save + 600, 16) : align_to(16 + save + 16, 16);
+            for (int i = 0; i < 8; i++) {
+                in[i] = args[i];
+            }
+            begin("function");
+            /* two stack arguments of the caller's */
+            e_sub_imm(R_SP, R_SP, 32);
+            e_load_imm(9, 777);
+            gen_store_at(ty_long, R_SP, 0, 9);
+            e_load_imm(9, 888);
+            gen_store_at(ty_long, R_SP, 8, 9);
+            gen_prologue(frame, nregs);
+            for (int i = 0; i < nregs; i++) {
+                if (i < 8) {
+                    e_mov_typed(ty_long, FIRST_LOCAL_REG + i, i);
+                } else {
+                    e_load_imm(FIRST_LOCAL_REG + i, 1000 + i);
+                }
+            }
+            /* a local in the first slot above the saved registers */
+            e_load_imm(9, 4242);
+            gen_store_at(ty_long, R_X29, 16 + save, 9);
+            for (int i = 0; i < nregs; i++) {
+                e_add_imm(FIRST_LOCAL_REG + i, FIRST_LOCAL_REG + i, 1);
+            }
+            for (int i = 0; i < nregs; i++) {
+                store_out(i, FIRST_LOCAL_REG + i);
+            }
+            gen_load_at(ty_long, R_X29, 16 + save, 9);
+            store_out(nregs, 9);
+            gen_load_at(ty_long, R_X29, frame, 10);
+            store_out(nregs + 1, 10);
+            gen_load_at(ty_long, R_X29, frame + 8, 11);
+            store_out(nregs + 2, 11);
+            gen_epilogue(frame, nregs);
+            e_add_imm(R_SP, R_SP, 32);
+            emit(0xD65F03C0u); /* ret */
+            call_case();
+            for (int i = 0; i < nregs; i++) {
+                /* the eighth argument of the function that runs a case is out[] */
+                expect(out[i], (i < 7 ? args[i] : i == 7 ? (long)out : 1000 + i) + 1,
+                       "%d registers, %s, x%d", nregs,
+                       big ? "a large frame" : "a small frame", FIRST_LOCAL_REG + i);
+            }
+            expect(out[nregs], 4242, "%d registers, %s, the local", nregs,
+                   big ? "a large frame" : "a small frame");
+            expect(out[nregs + 1], 777, "%d registers, %s, stack argument 9", nregs,
+                   big ? "a large frame" : "a small frame");
+            expect(out[nregs + 2], 888, "%d registers, %s, stack argument 10", nregs,
+                   big ? "a large frame" : "a small frame");
+        }
+    }
+    in[2] = (long)mem;
+
+    /* --- the block copy: every size round the boundaries of its ways, the
+     * two addresses kept or walked, and with the four registers a function
+     * that calls nothing keeps for its locals gone --- */
+    static const int64_t sizes[] = {1,   2,   3,   4,   5,   7,   8,    9,    15,   16,   17,
+                                    23,  24,  31,  32,  33,  47,  48,   63,   64,   65,   72,
+                                    80,  95,  96,  97,  100, 127, 128,  129,  200,  256,  1000};
+    in[0] = (long)(mem + 1000);
+    in[1] = (long)(mem + 8000);
+    for (int q = 0; q < (int)(sizeof(sizes) / sizeof(sizes[0])); q++) {
+        int64_t size = sizes[q];
+        for (int live = 0; live < 2; live++) {
+            for (int few = 0; few < 2; few++) {
+                memset(mem, 0xee, sizeof(mem));
+                for (int64_t i = 0; i < size; i++) {
+                    mem[1000 + i] = (unsigned char)(i * 7 + 1);
+                }
+                begin("block copy");
+                /* the two addresses as the generator has them: taken from the
+                 * registers an expression uses, the source the deeper one */
+                n_scratch = few ? N_SCRATCH - N_LEAF_REGS : N_SCRATCH;
+                int src = take_scratch(-1);
+                int dst = take_scratch(src);
+                e_mov_reg(src, 0);
+                e_mov_reg(dst, 1);
+                gen_block_copy(dst, src, size, live != 0);
+                n_scratch = N_SCRATCH;
+                resolve_jumps();
+                int left = scratch_top; /* the two of the addresses, and nothing of the copy */
+                RUN2(src, dst);
+                give_scratch();
+                give_scratch();
+                expect(memcmp(mem + 8000, mem + 1000, (size_t)size) == 0, 1,
+                       "size %ld, %s, %d registers for expressions", (long)size,
+                       live ? "the addresses kept" : "the addresses walked",
+                       few ? N_SCRATCH - N_LEAF_REGS : N_SCRATCH);
+                expect(mem[8000 + size], 0xee, "size %ld: the byte after it", (long)size);
+                expect(mem[8000 + size + 1], 0xee, "size %ld: the second byte after it",
+                       (long)size);
+                expect(mem[1000 + size], 0xee, "size %ld: the source past its end", (long)size);
+                expect(left, 2, "size %ld: the copy gave back what it took", (long)size);
+                if (live) {
+                    expect(out[0], in[0], "size %ld: the source address kept", (long)size);
+                    expect(out[1], in[1], "size %ld: the destination address kept", (long)size);
+                }
+            }
         }
     }
 
