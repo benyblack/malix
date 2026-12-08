@@ -29,6 +29,9 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 MON_SOCK = "/tmp/malix_desktop_mon.sock"
 QMP_SOCK = "/tmp/malix_desktop_qmp.sock"
 PPM = "/tmp/malix_desktop_screen.ppm"
@@ -113,6 +116,7 @@ def main() -> int:
 
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
@@ -124,6 +128,7 @@ def main() -> int:
         "-serial", "stdio",
         "-monitor", f"unix:{MON_SOCK},server,nowait",
         "-qmp", f"unix:{QMP_SOCK},server,nowait",
+        *qemu_hang.gdb_args(gdb_port),
         "-device", "virtio-gpu-device,xres=1024,yres=768",
         "-kernel", kernel_elf,
     ]
@@ -161,7 +166,10 @@ def main() -> int:
                     return buf
             elif proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf[-3000:]}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}. Output:\n{buf[-3000:]}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def expect(pattern: str, timeout: float = 45.0, lookback: int = 1024,
                since: "int | None" = None):
@@ -188,7 +196,10 @@ def main() -> int:
                 buf += chunk.decode("utf-8", errors="replace")
             elif proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {pattern!r}. Output:\n{buf[-3000:]}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {pattern!r}. Output:\n{buf[-3000:]}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -786,7 +797,13 @@ def main() -> int:
               f"after={free_after})")
 
         send("poweroff")
-        proc.wait(timeout=90.0)
+        try:
+            proc.wait(timeout=90.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0
         print("[pass] clean PSCI poweroff")
 

@@ -24,6 +24,9 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 MON_SOCK = "/tmp/d_mon.sock"
 QMP_SOCK = "/tmp/d_qmp.sock"
 PPM = "/tmp/d_screen.ppm"
@@ -106,12 +109,14 @@ def main():
 
     master, slave = pty.openpty()
     tty.setraw(slave)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53",
         "-m", "256M", "-smp", "1", "-nic", "none", "-display", "none",
         "-serial", "stdio",
         "-monitor", "unix:%s,server,nowait" % MON_SOCK,
         "-qmp", "unix:%s,server,nowait" % QMP_SOCK,
+        *qemu_hang.gdb_args(gdb_port),
         "-device", "virtio-gpu-device,xres=1024,yres=768",
         "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
         "-kernel", kernel,
@@ -159,7 +164,10 @@ def main():
                 buf += chunk.decode("utf-8", errors="replace")
             elif proc.poll() is not None:
                 break
-        raise RuntimeError("timeout waiting for %r; tail:\n%s" % (marker, buf[-3000:]))
+        raise RuntimeError(qemu_hang.format_timeout(
+            "timeout waiting for %r; tail:\n%s" % (marker, buf[-3000:]),
+            gdb_port, kernel_path=kernel, proc=proc,
+        ))
 
     def send(line):
         nonlocal cmd_at
@@ -467,9 +475,12 @@ def main():
 
         send("poweroff")
         try:
-            proc.wait(timeout=30.0)
+            rc = proc.wait(timeout=30.0)
+            check("clean poweroff", rc == 0, "rc=%d" % rc)
         except subprocess.TimeoutExpired:
+            diag = qemu_hang.diagnose(gdb_port, kernel_path=kernel, proc=proc)
             proc.kill()
+            check("clean poweroff", False, "timed out after 30s\n" + diag)
         print("[test-apps] %s" % ("ALL PASS" if not fails else "FAILS=%s" % fails),
               flush=True)
         return 0 if not fails else 1

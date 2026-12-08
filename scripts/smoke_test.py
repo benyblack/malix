@@ -10,9 +10,14 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 class QemuSession:
     def __init__(self, kernel_elf: str) -> None:
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -24,6 +29,7 @@ class QemuSession:
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-kernel", kernel_elf,
         ]
         self.proc = subprocess.Popen(
@@ -56,10 +62,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured chunk ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}"
-        )
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def send(self, line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -96,8 +103,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def close(self) -> None:
         if self.proc.poll() is None:

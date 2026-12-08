@@ -34,6 +34,7 @@ import time
 import tty
 
 import debian_toolchain as dt
+import qemu_hang
 
 
 SIGTEST_C = r"""
@@ -434,6 +435,8 @@ def build_disk(disk_path: str, sigtest_bin: str) -> None:
 
 class QemuSession:
     def __init__(self, kernel_elf: str, disk_path: str, ncpus: int = 1) -> None:
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -445,6 +448,7 @@ class QemuSession:
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
             "-kernel", kernel_elf,
@@ -475,7 +479,10 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}.\n--- Output ---\n{buf[-3000:]}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}.\n--- Output ---\n{buf[-3000:]}",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def run(self, cmd: str, timeout: float = 30.0) -> str:
         os.write(self.master_fd, (cmd + "\n").encode())
@@ -495,8 +502,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     time.sleep(0.05)
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def said(self) -> str:
         return "".join(self.transcript)

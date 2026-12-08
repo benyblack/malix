@@ -24,6 +24,9 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 # the kernel's words, in kernel/arch/aarch64/psci.c, and how long it waits
 MARKER = "[reboot] malix-vm: start the machine again"
 WAIT_SECONDS = 3.0
@@ -31,15 +34,23 @@ WAIT_SECONDS = 3.0
 
 class Session:
     def __init__(self, kernel_elf: str, append: str) -> None:
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         self.proc = subprocess.Popen(
             ["qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53",
              "-m", "128M", "-smp", "1", "-nic", "none", "-nographic", "-monitor", "none",
+             *qemu_hang.gdb_args(self.gdb_port),
              "-no-reboot", "-kernel", kernel_elf, "-append", append],
             stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True)
         os.close(slave_fd)
         self.said = ""
+
+    def hang_diag(self) -> str:
+        return "\n" + qemu_hang.diagnose(
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc
+        )
 
     def read_until(self, marker: str, timeout: float) -> bool:
         """whether the serial line said MARKER within the time; it keeps all it said"""
@@ -66,7 +77,9 @@ class Session:
 
 def boot(kernel_elf: str, append: str) -> Session:
     sess = Session(kernel_elf, append)
-    assert sess.read_until("malix:/# ", 15.0), f"Malix did not come up with {append!r}:\n{sess.said[-2000:]}"
+    assert sess.read_until("malix:/# ", 15.0), (
+        f"Malix did not come up with {append!r}:\n{sess.said[-2000:]}{sess.hang_diag()}"
+    )
     assert "[KERNEL PANIC]" not in sess.said, f"Kernel panic during boot:\n{sess.said[-2000:]}"
     return sess
 
@@ -97,9 +110,13 @@ def main() -> int:
         print("[test-reboot-host] Booting with reboot=host on the command line...")
         sess = boot(kernel_elf, "console=ttyAMA0 reboot=host")
         said, ended = reboot_and_time(sess)
-        assert said is not None, f"The kernel did not ask for the machine to be started again:\n{sess.said[-1500:]}"
+        assert said is not None, (
+            f"The kernel did not ask for the machine to be started again:\n"
+            f"{sess.said[-1500:]}{sess.hang_diag()}"
+        )
         assert 2.0 <= ended <= 10.0, (
-            f"The machine ended {ended:.2f} s after the reboot: the kernel did not wait {WAIT_SECONDS:.0f} s for a host")
+            f"The machine ended {ended:.2f} s after the reboot: the kernel did not wait "
+            f"{WAIT_SECONDS:.0f} s for a host{sess.hang_diag()}")
         assert sess.proc.returncode == 0, f"QEMU exited with {sess.proc.returncode}"
         sess.close()
         sess = None

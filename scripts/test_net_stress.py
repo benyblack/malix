@@ -57,6 +57,9 @@ import time
 import tty
 import zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 # The record netstress parses (user/bin/netstress.c): the magic, the number,
 # the length of the payload, two bytes of nothing, and the payload's sum
 REC_MAGIC = 0x53545231
@@ -422,7 +425,9 @@ class Console:
     own keeps reading the console, so that nothing is lost while the host is
     busy with its end of the exchange."""
 
-    def __init__(self, cmd):
+    def __init__(self, cmd, gdb_port=None, kernel_elf=None):
+        self.gdb_port = gdb_port
+        self.kernel_elf = kernel_elf
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         self.proc = subprocess.Popen(
@@ -433,6 +438,13 @@ class Console:
         self.lock = threading.Lock()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+
+    def hang_diag(self):
+        if not self.gdb_port:
+            return ""
+        return "\n" + qemu_hang.diagnose(
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc
+        )
 
     def _read(self):
         while True:
@@ -475,15 +487,16 @@ class Console:
                 raise Failure(f"the machine went away (exit {self.proc.returncode}):\n{text[-2000:]}")
             if time.monotonic() > deadline:
                 names = " and ".join(p.pattern for p in patterns)
-                raise Failure(f"{timeout:.0f} s, and not {names}:\n{text[-2000:]}")
+                raise Failure(f"{timeout:.0f} s, and not {names}:\n{text[-2000:]}{self.hang_diag()}")
             time.sleep(0.05)
 
     def wait_exit(self, timeout=15.0):
         try:
             return self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            diag = self.hang_diag()
             self.proc.kill()
-            raise Failure(f"the machine did not power off in {timeout:.0f} s")
+            raise Failure(f"the machine did not power off in {timeout:.0f} s{diag}")
 
     def close(self):
         if self.proc.poll() is None:
@@ -569,7 +582,7 @@ def while_watching(sess, start, work, timeout):
             raise Failure(wrong)
         if time.monotonic() > deadline:
             raise Failure(f"the phase did not end in {timeout:.0f} s: "
-                          f"{console_state(sess, start)}")
+                          f"{console_state(sess, start)}{sess.hang_diag()}")
     if "error" in outcome:
         raise outcome["error"]
     return outcome["result"]
@@ -594,7 +607,7 @@ def read_counts(sess, mode, how_many, timeout, start):
             raise Failure("the kernel panicked:\n" + sess.text(start)[-1500:])
         if time.monotonic() > deadline:
             raise Failure(f"{how_many} counts from netstress {mode} in {timeout:.0f} s, "
-                          f"and {len(found)} came:\n{sess.text(start)[-1500:]}")
+                          f"and {len(found)} came:\n{sess.text(start)[-1500:]}{sess.hang_diag()}")
         time.sleep(0.05)
 
 
@@ -606,6 +619,7 @@ def read_count(sess, mode, timeout, start):
 def qemu(kernel_elf, ncpus, dump=None):
     """QEMU with the kernel, `ncpus` CPUs and a user network, whose gateway
     is the host."""
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
@@ -614,6 +628,7 @@ def qemu(kernel_elf, ncpus, dump=None):
         "-smp", str(ncpus),
         "-nographic",
         "-monitor", "none",
+        *qemu_hang.gdb_args(gdb_port),
         "-netdev", "user,id=net0",
         "-device", "virtio-net-device,netdev=net0",
         "-kernel", kernel_elf,
@@ -621,7 +636,7 @@ def qemu(kernel_elf, ncpus, dump=None):
     if dump:
         # everything that crossed, in the format of tcpdump
         cmd += ["-object", f"filter-dump,id=dump0,netdev=net0,file={dump}"]
-    return Console(cmd)
+    return Console(cmd, gdb_port=gdb_port, kernel_elf=kernel_elf)
 
 
 def phase_tcp(sess, partner, seconds, timeout):

@@ -26,6 +26,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPT = "malix:/# "
+sys.path.insert(0, HERE)
+import qemu_hang  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     "make_sdcard", os.path.join(HERE, "make_sdcard.py"))
@@ -37,6 +39,8 @@ class QemuSession:
     def __init__(self, kernel_img: str, sd_img: str) -> None:
         import pty
         import tty
+        self.kernel_img = kernel_img
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -46,6 +50,7 @@ class QemuSession:
             "-sd", sd_img,
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
         ]
         import subprocess
         import time
@@ -78,9 +83,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}")
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_img, proc=self.proc,
+        ))
 
     def send(self, line: str) -> None:
         import time

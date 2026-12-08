@@ -11,6 +11,9 @@ import tempfile
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 def build_busybox_disk(disk_path: str) -> None:
     busybox_src = "/bin/busybox"
@@ -38,6 +41,7 @@ def main() -> int:
 
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
@@ -47,6 +51,7 @@ def main() -> int:
         "-nic", "none",
         "-nographic",
         "-monitor", "none",
+        *qemu_hang.gdb_args(gdb_port),
         "-drive", f"file={disk_img},if=none,format=raw,id=hd0",
         "-device", "virtio-blk-device,drive=hd0",
         "-kernel", kernel_elf,
@@ -70,7 +75,10 @@ def main() -> int:
                     return buf
             elif proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}. Output:\n{buf}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -114,7 +122,13 @@ def main() -> int:
         print("[pass] stock busybox ls /etc (getdents64) + cat /etc/hostname")
 
         send("poweroff")
-        proc.wait(timeout=10.0)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0
         print("[pass] clean PSCI poweroff")
         print("\nAll Linux AArch64 ABI (unmodified Debian busybox-static) tests passed!")

@@ -7,6 +7,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         make \
         qemu-system-arm \
+        gdb-multiarch \
         python3 \
         tar \
         e2fsprogs \

@@ -55,6 +55,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import netwire  # noqa: E402
+import qemu_hang  # noqa: E402
 import test_net_stress as stress  # noqa: E402
 
 PORT = int(os.environ.get("MALIX_NETWIRE_PORT", "18197"))
@@ -75,13 +76,15 @@ def check(cond, message):
 
 
 def machine(kernel, cpus, port):
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53",
         "-m", "128M", "-smp", str(cpus), "-nographic", "-monitor", "none",
+        *qemu_hang.gdb_args(gdb_port),
         "-netdev", f"socket,id=net0,listen=127.0.0.1:{port}",
         "-device", "virtio-net-device,netdev=net0", "-kernel", kernel,
     ]
-    sess = stress.Console(cmd)
+    sess = stress.Console(cmd, gdb_port=gdb_port, kernel_elf=kernel)
     wire = netwire.Wire(port)
     return sess, wire, netwire.Host(wire)
 
@@ -99,7 +102,7 @@ def pushed(sess, port, nbytes, piece=None, timeout=60.0):
             return lines[0], time.monotonic() - t0
         time.sleep(0.02)
     raise stress.Failure(f"{timeout:.0f} s, and netstress said nothing of its push:\n"
-                         f"{sess.text(start)[-1500:]}")
+                         f"{sess.text(start)[-1500:]}{sess.hang_diag()}")
 
 
 def drained(sess, port, extra="", timeout=60.0):
@@ -114,7 +117,7 @@ def drained(sess, port, extra="", timeout=60.0):
             return lines[0], time.monotonic() - t0
         time.sleep(0.02)
     raise stress.Failure(f"{timeout:.0f} s, and netstress said nothing of its drain:\n"
-                         f"{sess.text(start)[-1500:]}")
+                         f"{sess.text(start)[-1500:]}{sess.hang_diag()}")
 
 
 def the_connection(host, port, timeout=10.0):
@@ -450,16 +453,17 @@ def main() -> int:
                     why += "; the host could not answer: " + "; ".join(host.unanswered)[:600]
                 check(False, why)
             tidy(sess, host, start, name)
+        try:
+            sess.send("poweroff")
+            rc = sess.wait_exit(timeout=10)
+            check(rc == 0, f"clean poweroff (exit {rc})")
+        except Exception as e:
+            check(False, f"poweroff failed: {e}")
         if failures:
             print(f"[test-net-tcp] {failures} check(s) failed")
         else:
             print("[test-net-tcp] all checks passed")
     finally:
-        try:
-            sess.send("poweroff")
-            sess.wait_exit(timeout=10)
-        except Exception:
-            pass
         host.close()
         wire.close()
         sess.close()

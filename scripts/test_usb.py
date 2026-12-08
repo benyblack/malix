@@ -19,6 +19,9 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 def monitor_cmd(sock_path: str, cmd: str) -> str:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -102,6 +105,7 @@ def main() -> int:
 
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
@@ -113,6 +117,7 @@ def main() -> int:
         "-serial", "stdio",
         "-monitor", f"unix:{mon_sock},server,nowait",
         "-qmp", f"unix:{qmp_sock},server,nowait",
+        *qemu_hang.gdb_args(gdb_port),
         "-device", "qemu-xhci",
         "-device", "usb-kbd",
         "-device", "usb-tablet",
@@ -138,7 +143,10 @@ def main() -> int:
                     return buf
             elif proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}. Output:\n{buf}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -279,7 +287,13 @@ def main() -> int:
         print(f"[pass] Zero leaked physical pages ({free_after} free pages)")
 
         send("poweroff")
-        proc.wait(timeout=10.0)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0
         print("[pass] clean PSCI poweroff")
         print("\nAll xHCI + USB-HID input tests passed!")

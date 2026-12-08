@@ -27,6 +27,9 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 MON_SOCK = "/tmp/malix_desktop_smp_mon.sock"
 QMP_SOCK = "/tmp/malix_desktop_smp_qmp.sock"
 INPUT_SECONDS = 25.0
@@ -89,6 +92,7 @@ def main() -> int:
 
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
@@ -100,6 +104,7 @@ def main() -> int:
         "-serial", "stdio",
         "-monitor", f"unix:{MON_SOCK},server,nowait",
         "-qmp", f"unix:{QMP_SOCK},server,nowait",
+        *qemu_hang.gdb_args(gdb_port),
         "-device", "virtio-gpu-device,xres=1024,yres=768",
         "-device", "qemu-xhci",
         "-device", "usb-kbd",
@@ -136,9 +141,11 @@ def main() -> int:
                     return buf[start:]
             elif proc.poll() is not None:
                 break
-        raise AssertionError(
+        raise AssertionError(qemu_hang.format_timeout(
             f"the guest stopped answering: no {marker!r} within {timeout:.0f}s. "
-            f"Last serial output:\n{buf[-1500:]}")
+            f"Last serial output:\n{buf[-1500:]}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -198,7 +205,13 @@ def main() -> int:
               f"and {clicks} clicks")
 
         send("poweroff")
-        proc.wait(timeout=15.0)
+        try:
+            proc.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0, f"poweroff exit code {proc.returncode}"
         print("[pass] clean PSCI poweroff")
         print("\nAll desktop-on-2-CPUs tests passed!")

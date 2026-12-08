@@ -9,6 +9,9 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -18,6 +21,7 @@ def main() -> int:
     kernel_elf = sys.argv[1]
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
@@ -27,6 +31,7 @@ def main() -> int:
         "-nic", "none",
         "-nographic",
         "-monitor", "none",
+        *qemu_hang.gdb_args(gdb_port),
         "-kernel", kernel_elf,
     ]
     proc = subprocess.Popen(
@@ -48,7 +53,10 @@ def main() -> int:
                     return buf
             elif proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}. Output:\n{buf}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -130,7 +138,13 @@ def main() -> int:
         print("[pass] mcc compiled & ran file I/O program using Malix syscalls")
 
         send("poweroff")
-        proc.wait(timeout=10.0)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0
         print("\nAll self-hosting mcc tests passed!")
         return 0

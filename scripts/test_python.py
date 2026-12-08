@@ -22,6 +22,9 @@ import threading
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 IMAGE_MB = 192
 
 SUM_SQUARES = sum(i * i for i in range(1, 8001))  # 170,698,668,000
@@ -282,6 +285,8 @@ def build_python_disk(disk_path: str) -> None:
 class QemuSession:
     def __init__(self, kernel_elf: str, disk_path: str, ncpus: int = 1,
                  mem_mb: int = 512, host_http_port: int = 18181) -> None:
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty_open()
         tty.setraw(slave_fd)
         cmd = [
@@ -296,6 +301,7 @@ class QemuSession:
             "-device", "virtio-net-device,netdev=net0",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
             "-kernel", kernel_elf,
@@ -327,10 +333,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}"
-        )
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def read_quiet(self, quiet_s: float = 2.0, max_s: float = 30.0) -> str:
         buf = ""
@@ -388,8 +395,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def close(self) -> None:
         if self.proc.poll() is None:
