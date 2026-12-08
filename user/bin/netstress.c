@@ -283,8 +283,8 @@ static size_t put_uint(char *buf, uint32_t v) {
 
 /* A record of the fanout: 20 bytes of head (the magic, who sends, its
  * number, the length of the payload, the payload's sum) and its payload.
- * A write reaches the socket 256 bytes at a time, and each of those is a
- * segment of its own: so a record is 256 bytes, one segment, and what
+ * A write of a socket is a segment of its own up to 1400 bytes: so a
+ * record is 256 bytes, written in one write, one segment, and what
  * several processes send at once interleaves by the record.  Each must
  * come once, and whole. */
 

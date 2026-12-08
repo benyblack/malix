@@ -56,15 +56,14 @@ REC_HDR = struct.Struct("<IIHHI")
 SEQ_END = 0xFFFFFFFF
 
 # A record of the fanout: the magic, who sends, its number, the length of
-# the payload, the payload's sum.  One segment of the socket (a write of a
-# socket goes 256 bytes at a time), so that what several processes send at
-# once interleaves by the record, never in one.
+# the payload, the payload's sum.  One write, so one segment of the socket
+# (a write of a socket is a segment of its own up to 1400 bytes), so that
+# what several processes send at once interleaves by the record, never in one.
 FAN_MAGIC = 0x314E4146
 FAN_HDR = struct.Struct("<IIIII")
 FAN_RECORD = 256
 
-# The guest sends the echo back in pieces of this many bytes.  A read of a
-# socket gives 256 bytes at a time, so a chunk is two pieces.
+# The guest sends the echo back in pieces of this many bytes.
 PIECE = 128
 
 

@@ -76,6 +76,49 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
     return 0;
 }
 
+/* What one read and one write carry through the kernel at a time: a page.
+ * The cache of a file is made of pages, a pipe takes a page whole, and a
+ * segment of TCP carries 1400 bytes.  The buffer is on the kernel stack,
+ * which read and write enter at the top of.  Of its 32 KiB, the deepest a
+ * read or a write went, over the suites with a pattern laid over each
+ * stack at the entry of every use, was 20768 bytes: a send on a socket,
+ * under python3.13, where the page sits on the network's own frames.  The
+ * chains the page is not on went no deeper: connect's, the deepest of
+ * them, at 18224. */
+#define IO_CHUNK 4096U
+
+/* Makes the pages of the program's memory at `uva` resident and writable,
+ * as copy_to_user would make them, and copies nothing.  A read takes from
+ * a pipe, a socket or a device what it then hands to copy_to_user: asked
+ * first, this makes the copy one that cannot fail. */
+static int user_range_ready(struct proc *p, uint64_t uva, size_t len) {
+    bool is_cur = (p == proc_current());
+    size_t done = 0;
+    while (done < len) {
+        if (is_cur) {
+            vm_ensure_mapped(p, uva + done, true);
+        }
+        uint64_t pa = mmu_lookup_pa_write(p->mm->pagetable, uva + done);
+        if (!pa) {
+            if (is_cur && vm_handle_fault(p, uva + done, true, false) == 0) {
+                pa = mmu_lookup_pa_write(p->mm->pagetable, uva + done);
+            }
+            if (!pa) {
+                return -EFAULT;
+            }
+        }
+        done += PAGE_SIZE - ((uva + done) & (PAGE_SIZE - 1UL));
+    }
+    return 0;
+}
+
+/* Whether what a read takes from this file is gone from the file once it
+ * is taken: a pipe, a socket, a device.  A file's bytes stay where they
+ * are, and the offset is all that a failed copy costs. */
+static bool read_consumes(const struct file *f) {
+    return f->type == FT_PIPE || f->type == FT_SOCK || f->type == FT_DEV || f->type == FT_TTY;
+}
+
 int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t max_len) {
     bool is_cur = (p == proc_current());
     for (size_t i = 0; i < max_len; i++) {
@@ -159,18 +202,25 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
     if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
         return -EBADF;
     }
+    struct file *f = proc_get_file(p, fd);
     if (count == 0) {
         return 0;
     }
 
-    char kbuf[256];
+    char kbuf[IO_CHUNK];
+    bool consumes = read_consumes(f);
     ssize_t total = 0;
     while ((size_t)total < count) {
         size_t chunk = count - (size_t)total;
         if (chunk > sizeof(kbuf)) {
             chunk = sizeof(kbuf);
         }
-        ssize_t n = fs_read(proc_get_file(p, fd), kbuf, chunk);
+        /* What this read takes, it cannot put back: the program's buffer is
+         * made good for it before anything is taken */
+        if (consumes && user_range_ready(p, buf_va + (uint64_t)total, chunk) < 0) {
+            return total > 0 ? total : -EFAULT;
+        }
+        ssize_t n = fs_read(f, kbuf, chunk);
         if (n < 0) {
             return total > 0 ? total : n;
         }
@@ -181,9 +231,9 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
             return -EFAULT;
         }
         total += n;
-        /* Interactive console, pipe, or socket returns as soon as data is available */
-        if (proc_get_file(p, fd)->type == FT_DEV || proc_get_file(p, fd)->type == FT_PIPE ||
-            proc_get_file(p, fd)->type == FT_SOCK || (size_t)n < chunk) {
+        /* Console, pipe, or socket returns as soon as data is available */
+        if (f->type == FT_DEV || f->type == FT_PIPE ||
+            f->type == FT_SOCK || (size_t)n < chunk) {
             break;
         }
     }
@@ -198,7 +248,7 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         return 0;
     }
 
-    char kbuf[256];
+    char kbuf[IO_CHUNK];
     ssize_t total = 0;
     while ((size_t)total < count) {
         size_t chunk = count - (size_t)total;
