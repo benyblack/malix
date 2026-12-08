@@ -19,8 +19,9 @@ to do.  The image and the ELF are copied to the disk with cp, read back on
 the host, compared to the host's to the byte, and the kernel Malix built
 boots through the smoke suite.
 
-Under emulation the build takes eleven minutes; on the native VM of
-Apple Silicon it takes two.
+The guest has three CPUs and builds with make -j3; on a four-core host under
+emulation the build takes about five minutes (where on one CPU it took eleven
+to twenty); on the native VM of Apple Silicon it takes two.
 
 Runs inside the build container:  make test-gcc-build
   or directly:  python3 scripts/test_gcc_build.py <build/malix.elf>
@@ -99,17 +100,18 @@ def main() -> int:
         dt.make_disk(disk_img, parts, tree=[(src, "malix/" + rel) for src, rel in tree],
                      size_mib=1024)
 
-        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024)
+        # three CPUs and make -j3: the jobs of the Makefile are its compiles
+        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024, ncpus=3)
         print("[test-gcc-build] Booting Malix with the toolchain and its own sources on the "
-              "disk...", flush=True)
+              "disk (3 CPUs)...", flush=True)
         boot = sess.read_until("malix:/# ", timeout=20.0)
         assert "[ext2]" in boot, f"The disk was not mounted:\n{boot}"
         sess.check_kernel_log("the boot")
 
-        print("[test-gcc-build] make build-gcc: GNU make and Debian's gcc build the reference "
-              "image (eleven minutes under emulation)...", flush=True)
+        print("[test-gcc-build] make -j3 build-gcc: GNU make and Debian's gcc build the reference "
+              "image (minutes under emulation)...", flush=True)
         started = time.monotonic()
-        cmd = ('/disk/usr/bin/make -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh BUILD_EPOCH=0 '
+        cmd = ('/disk/usr/bin/make -j3 -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh BUILD_EPOCH=0 '
                'CC="%s" build-gcc' % dt.cc_freestanding(parts))
         out = sess.run(cmd, timeout=BUILD_TIMEOUT)
         took = time.monotonic() - started
@@ -124,7 +126,7 @@ def main() -> int:
         sess.check_kernel_log("the build")
         compiles = len(re.findall(r" -std=gnu11 .* -c ", out))
         assert compiles == host_compiles, (compiles, host_compiles)
-        print(f"[pass] make build-gcc on Malix: {compiles} compiles by Debian's gcc, the programs "
+        print(f"[pass] make -j3 build-gcc on Malix: {compiles} compiles by Debian's gcc, the programs "
               f"linked, mcc-host built, /src staged, the initrd packed and malix.img linked "
               f"in {took:.0f} s")
 

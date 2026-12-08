@@ -22,7 +22,13 @@ sh ./configure --build=aarch64-linux-gnu MAKE="$MKMAKE" > configure.out 2>&1 \
 echo "checks: $(grep -c '^checking' configure.out)"
 grep '\.\.\. no$' configure.out || true
 echo "== make"
-make > make.log 2>&1 || { tail -30 make.log; exit 1; }
+# configure's own trials of make ran serially; the build itself goes three
+# jobs at a time on the guest's three CPUs
+if [ -n "$ON_MALIX" ]; then
+    make -j3 > make.log 2>&1 || { tail -30 make.log; exit 1; }
+else
+    make > make.log 2>&1 || { tail -30 make.log; exit 1; }
+fi
 echo "compiled: $(grep -c ' CC  ' make.log)"
 mkdir -p "$OUT"
 cp configure.out config.h "$OUT/"

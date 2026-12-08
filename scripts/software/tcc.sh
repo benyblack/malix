@@ -23,7 +23,7 @@ else
 fi || { cat configure.out; exit 1; }
 grep -v directory configure.out
 echo "== make"
-$MK > make.log 2>&1 || { tail -30 make.log; exit 1; }
+$MKJ > make.log 2>&1 || { tail -30 make.log; exit 1; }
 echo "compiled: $(grep -c '^gcc' make.log)"
 $MK install > install.log 2>&1 || { tail install.log; exit 1; }
 T="$PREFIX/bin/tcc"
