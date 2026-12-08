@@ -5,8 +5,9 @@
  * with the host's own.
  *
  *   echo <host> <port> <piece>  send back what comes, in pieces of <piece>
- *   udp  <host> <port>          check a stream of numbered records, four at
- *                               a time: a datagram back lets the next four go
+ *   udp  <host> <port>          check numbered records, four at a time, each
+ *                               one datagram that goes back as one: four back
+ *                               let the next four go
  *   drain <host> <port> [pause] read a download to the end of it, and sum
  *                               it; with a pause, sleep so many ms every 64
  *                               reads: a reader slower than the wire
@@ -137,15 +138,14 @@ static int do_drain(uint32_t host, uint16_t port, uint32_t pause_ms) {
     return 0;
 }
 
-/* A record is 16 bytes of head and a payload: the magic, the number, the
- * length of the payload, two bytes of nothing, and the payload's sum.  The
- * last record has no payload and the number that no other record has.  The
- * socket gives a stream of bytes, not datagrams, so a record is found by its
- * magic: bytes that are not the start of one came from a record cut short.
+/* A record is one datagram: 16 bytes of head (the magic, the number, the
+ * length of the payload, two bytes of nothing, and the payload's sum) and
+ * the payload.  The last record has no payload and the number that no
+ * other record has.  What comes whole goes back as it came, in one
+ * datagram, and the host holds the next four until four came back.
  *
- * The socket holds 8 KiB and drops over that, as a stream socket does: the
- * host sends four records and waits for a datagram back, which goes for
- * every four taken. */
+ * A datagram that is not one whole record, or that did not come from where
+ * the records come from, is a stray one. */
 
 #define REC_MAGIC 0x53545231U
 #define REC_HDR   16U
@@ -162,7 +162,7 @@ static uint32_t ld16(const uint8_t *p) {
 }
 
 static int do_udp(uint32_t host, uint16_t port) {
-    static uint8_t buf[4U * RECV_MAX];
+    static uint8_t buf[REC_HDR + REC_MAX];
     int fd = connect_to(host, port, SOCK_DGRAM);
     if (fd < 0) {
         return 1;
@@ -176,75 +176,53 @@ static int do_udp(uint32_t host, uint16_t port) {
         return 1;
     }
 
-    size_t have = 0;
     uint64_t good = 0, again = 0, broken = 0, stray = 0, lost = 0;
     uint32_t last = 0;
-    uint32_t taken = 0; /* records since the last word back */
     bool have_last = false;
     bool done = false;
     while (!done) {
-        ssize_t n = recv(fd, buf + have, sizeof(buf) - have);
+        uint32_t from_ip = 0;
+        uint16_t from_port = 0;
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), &from_ip, &from_port);
         if (n <= 0) {
             printf("netstress: udp: recv gave %ld after %lu records\n", (long)n, good);
             close(fd);
             return 1;
         }
-        have += (size_t)n;
-
-        size_t pos = 0;
-        while (have - pos >= REC_HDR) {
-            if (ld32(buf + pos) != REC_MAGIC) {
-                pos++;
-                stray++;
-                continue;
-            }
-            uint32_t seq = ld32(buf + pos + 4);
-            uint32_t len = ld16(buf + pos + 8);
-            uint32_t sum = ld32(buf + pos + 12);
-            if (len > REC_MAX || (seq == SEQ_END && len != 0)) {
-                pos += 4;
-                broken++;
-                continue;
-            }
-            if (have - pos < REC_HDR + len) {
-                break; /* the rest of the record is still to come */
-            }
-            if (seq == SEQ_END) {
-                done = true;
-            } else if (crc_of(buf + pos + REC_HDR, len) != sum) {
-                broken++;
-            } else {
-                good++;
-                if (have_last) {
-                    if (seq <= last) {
-                        again++;
-                    } else if (seq - last > 1U) {
-                        lost += seq - last - 1U;
-                    }
-                }
-                last = seq;
-                have_last = true;
-            }
-            pos += REC_HDR + len;
-            taken++;
-            if (taken == UDP_BURST) {
-                /* Four taken: the next four may come */
-                uint8_t go = 3;
-                if (send(fd, &go, 1) != 1) {
-                    printf("netstress: udp: a word back did not go, after %lu records\n", good);
-                    close(fd);
-                    return 1;
-                }
-                taken = 0;
-            }
+        if (from_ip != host || from_port != port || n < (ssize_t)REC_HDR) {
+            stray++;
+            continue;
         }
-        memmove(buf, buf + pos, have - pos);
-        have -= pos;
-        if (have == sizeof(buf)) {
-            /* A full buffer and not one record in it: the stream is not
-             * what was sent.  It is dropped, and counted. */
-            stray += have;
-            have = 0;
+        uint32_t seq = ld32(buf + 4);
+        uint32_t len = ld16(buf + 8);
+        uint32_t sum = ld32(buf + 12);
+        if (ld32(buf) != REC_MAGIC || len > REC_MAX || (seq == SEQ_END && len != 0U) ||
+            (uint32_t)n != REC_HDR + len) {
+            stray++; /* cut, or two in one, or not a record */
+            continue;
+        }
+        if (seq == SEQ_END) {
+            done = true;
+        } else if (crc_of(buf + REC_HDR, len) != sum) {
+            broken++;
+        } else {
+            good++;
+            if (have_last) {
+                if (seq <= last) {
+                    again++;
+                } else if (seq - last > 1U) {
+                    lost += seq - last - 1U;
+                }
+            }
+            last = seq;
+            have_last = true;
+        }
+        /* What came whole goes back whole: one datagram */
+        if (send(fd, buf, (size_t)n) != n) {
+            printf("netstress: udp: a record of %ld bytes did not go back, after %lu records\n",
+                   (long)n, good);
+            close(fd);
+            return 1;
         }
     }
 

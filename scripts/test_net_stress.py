@@ -11,8 +11,11 @@ a network and runs netstress against a partner on the host:
      the handler of CPU 0; and the host sends 4 MiB as fast as the guest's
      window lets it, to a reader at full speed, and 2 MiB to one that
      pauses every 64 reads;
-  2. numbered records over UDP, four at a time, where a record that comes
-     twice or broken can only be the receive queue taken by two CPUs at once;
+  2. numbered records over UDP, four at a time, each one datagram that
+     must come back as one datagram, the same; a record that comes twice or
+     broken can only be the receive queue taken by two CPUs at once, and
+     one that comes cut, or two in one, is a socket that is not keeping
+     datagrams whole;
   3. four processes sending on one socket at once, a round at a time: every
      record must come once, and whole, which takes the numbers of the
      socket's segments to be handed out by one CPU at a time;
@@ -245,36 +248,52 @@ class Partner:
         except (OSError, Failure) as e:
             self.errors.append(Failure(f"the download {name}: {e}"))
 
-    UDP_BURST = 4  # records that go before the guest's word back
+    UDP_BURST = 4  # records that go before their echoes must come back
 
     def udp_records(self, count):
-        """`count` numbered records, four at a time, and then the end.  A
-        socket of the guest holds 8 KiB and drops over that, so the next four
-        go when a datagram back says the last four were taken."""
+        """`count` numbered records, four at a time, and then the end.  Each
+        goes as one datagram and must come back as one, the same: a socket
+        that cut it, or glued it to its neighbour, is caught here.  The next
+        four go when the last four came back."""
         srv = self.udp_srv
         srv.settimeout(self.timeout)
         hello, peer = srv.recvfrom(16)
         if hello != b"\x01":
             raise Failure(f"the guest's first datagram is {hello!r}, not its hello")
         pattern = random.Random(0x55445021).randbytes(1 << 12)
-        bursts = 0
-        for seq in range(count):
-            payload, _ = take(pattern, (seq * 613) % 3072, 600 + (seq % 3) * 100)
-            srv.sendto(REC_HDR.pack(REC_MAGIC, seq, len(payload), 0, zlib.crc32(payload)) + payload, peer)
-            if seq % self.UDP_BURST == self.UDP_BURST - 1:
+        gone = 0
+        while gone < count:
+            batch = []
+            for seq in range(gone, min(gone + self.UDP_BURST, count)):
+                payload, _ = take(pattern, (seq * 613) % 3072, 600 + (seq % 3) * 100)
+                batch.append(REC_HDR.pack(REC_MAGIC, seq, len(payload), 0, zlib.crc32(payload))
+                             + payload)
+            for rec in batch:
+                srv.sendto(rec, peer)
+            waiting = list(batch)
+            while waiting:
                 try:
-                    word, _ = srv.recvfrom(16)
+                    back, who = srv.recvfrom(4096)
                 except socket.timeout:
-                    raise Failure(f"no word back after burst {bursts} for {self.timeout:.0f} s, "
-                                  f"{seq + 1} records gone")
-                if word != b"\x03":
-                    raise Failure(f"the guest's datagram back is {word!r}, after {seq + 1} records")
-                bursts += 1
-        srv.sendto(REC_HDR.pack(REC_MAGIC, SEQ_END, 0, 0, 0), peer)
+                    raise Failure(f"no echo back for {self.timeout:.0f} s, {len(waiting)} of a "
+                                  f"burst of {len(batch)} still to come, after {gone} records")
+                if who != peer:
+                    raise Failure(f"an echo came from {who}, and the records went to {peer}")
+                if back not in waiting:
+                    raise Failure(f"an echo came {len(back)} bytes long, other than it went, "
+                                  f"after {gone} records")
+                waiting.remove(back)
+            gone += len(batch)
+        end = REC_HDR.pack(REC_MAGIC, SEQ_END, 0, 0, 0)
+        srv.sendto(end, peer)
         try:
+            back, _ = srv.recvfrom(4096)
             bye, _ = srv.recvfrom(16)
         except socket.timeout:
-            raise Failure(f"the guest did not end its count of {count} records in {self.timeout:.0f} s")
+            raise Failure(f"the guest did not end its count of {count} records in "
+                          f"{self.timeout:.0f} s")
+        if back != end:
+            raise Failure(f"the end of the records came back {back!r}, other than it went")
         if bye != b"\x02":
             raise Failure(f"the guest's last datagram is {bye!r}, not its goodbye")
         return count
