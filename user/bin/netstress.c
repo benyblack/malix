@@ -4,7 +4,8 @@
  * the other end of everything, and the numbers printed here are compared
  * with the host's own.
  *
- *   echo <host> <port> <piece>  send back what comes, in pieces of <piece>
+ *   echo <host> <port> <piece>  send back what comes, in pieces of <piece>,
+ *                               as fast as the socket takes them
  *   udp  <host> <port>          check numbered records, four at a time, each
  *                               one datagram that goes back as one: four back
  *                               let the next four go
@@ -604,8 +605,8 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "echo") == 0 && argc == 5) {
         uint32_t piece = (uint32_t)atoi(argv[4]);
-        if (piece == 0 || piece > 1400U) {
-            dprintf(STDERR_FILENO, "netstress: a piece is 1 to 1400 bytes\n");
+        if (piece == 0 || piece > RECV_MAX) {
+            dprintf(STDERR_FILENO, "netstress: a piece is 1 to 8192 bytes\n");
             return 2;
         }
         return do_echo(host, port, piece);

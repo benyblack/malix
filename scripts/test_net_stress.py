@@ -6,11 +6,13 @@ The driver's transmit and receive are reached from the interrupt handler of
 CPU 0 and from threads on any other CPU.  This suite boots with two CPUs and
 a network and runs netstress against a partner on the host:
 
-  1. an echo and two downloads at once: the guest sends pieces back as fast
-     as it can while the host's segments keep arriving, each answered from
-     the handler of CPU 0; and the host sends 4 MiB as fast as the guest's
-     window lets it, to a reader at full speed, and 2 MiB to one that
-     pauses every 64 reads;
+  1. an echo at full speed, two downloads and a push, all at once: the
+     host sends what the guest's window takes and the guest sends it back
+     while the host's segments keep arriving, each answered from the
+     handler of CPU 0; the host sends 4 MiB as fast as the guest's window
+     lets it, to a reader at full speed, and 2 MiB to one that pauses every
+     64 reads; and the guest pushes 8 MiB to the host, a byte where each
+     byte belongs;
   2. numbered records over UDP, four at a time, each one datagram that
      must come back as one datagram, the same; a record that comes twice or
      broken can only be the receive queue taken by two CPUs at once, and
@@ -24,13 +26,16 @@ a network and runs netstress against a partner on the host:
 
 and then all of it again on four CPUs.
 
-The echo and the records keep inside what the stack gives (nothing is
-retransmitted): the echo is in lock step, a burst goes when the last one
-came back, and the records go no further than the guest's word that they
-were taken.  The downloads ask for no such care.  They go as fast as the
-guest's window allows, and the window is the room the socket has: before
-it was, a download of 2 MiB left 8192 bytes of itself in the guest and
-the stream ended as if nothing were missing.
+The echo asks for no care: the host sends as much as the guest's window
+takes and every byte must come back as it went, in the order it went.
+The downloads go as fast as the guest's window allows, and the window is
+the room the socket has: before it was, a download of 2 MiB left 8192
+bytes of itself in the guest and the stream ended as if nothing were
+missing.  Before the guest kept what it sent until it was acknowledged,
+the echo was in lock step, a burst going when the last one came back, for
+a piece lost on the way was lost for good.  The records over UDP go no
+further than the guest's word that they were taken: a datagram is not
+sent again.
 
     python3 scripts/test_net_stress.py <build/malix.elf> [--seconds 6]
            [--records 2000] [--procs 4] [--fanout-records 100] [--rounds 150]
@@ -66,8 +71,9 @@ FAN_MAGIC = 0x314E4146
 FAN_HDR = struct.Struct("<IIIII")
 FAN_RECORD = 256
 
-# The guest sends the echo back in pieces of this many bytes.
-PIECE = 128
+# The guest sends the echo back in pieces of this many bytes: a page, what
+# one read of a socket brings.
+PIECE = 4096
 
 
 class Failure(Exception):
@@ -93,7 +99,8 @@ class Partner:
     QEMU's user network that is the gateway, and on the native machine the
     gateway of its NAT, where the servers listen on every address."""
 
-    ECHO_BURST = 4 * 1400  # what a burst of the echo holds
+    ECHO_SEND = 64 * 1024  # what the host puts on the echo's connection at a time
+    PUSH_BYTES = 8 << 20  # what the guest pushes at the host
     DRAIN_BYTES = 4 << 20  # what a download to a reader at full speed holds
     DRAIN_SLOW_BYTES = 2 << 20  # and one to a reader that pauses
     DRAIN_PAUSE = 10  # for how many ms, every 64 reads
@@ -119,10 +126,12 @@ class Partner:
         self.echo_srv = self._listen()
         self.drain_srv = self._listen()
         self.drain_slow_srv = self._listen()
+        self.push_srv = self._listen()
         self.udp_srv = self._listen(socket.SOCK_DGRAM)
         self.echo_port = self.echo_srv.getsockname()[1]
         self.drain_port = self.drain_srv.getsockname()[1]
         self.drain_slow_port = self.drain_slow_srv.getsockname()[1]
+        self.push_port = self.push_srv.getsockname()[1]
         self.udp_port = self.udp_srv.getsockname()[1]
         self.fanout_srv = self._listen()
         self.clients_srv = self._listen()
@@ -132,8 +141,9 @@ class Partner:
     def close_tcp(self):
         """The exchange's connections and servers: what a thread may be
         waiting on."""
-        for name in ("echo_conn", "drain_conn", "drain_slow_conn", "fanout_conn",
-                     "echo_srv", "drain_srv", "drain_slow_srv", "fanout_srv", "clients_srv"):
+        for name in ("echo_conn", "drain_conn", "drain_slow_conn", "push_conn", "fanout_conn",
+                     "echo_srv", "drain_srv", "drain_slow_srv", "push_srv", "fanout_srv",
+                     "clients_srv"):
             s = getattr(self, name, None)
             if s is not None:
                 try:
@@ -143,8 +153,8 @@ class Partner:
 
     def close(self):
         self.close_tcp()
-        for name in ("echo_srv", "drain_srv", "drain_slow_srv", "udp_srv", "fanout_srv",
-                     "clients_srv"):
+        for name in ("echo_srv", "drain_srv", "drain_slow_srv", "push_srv", "udp_srv",
+                     "fanout_srv", "clients_srv"):
             s = getattr(self, name, None)
             if s is not None:
                 try:
@@ -164,6 +174,7 @@ class Partner:
                              args=("drain_slow_srv", self.DRAIN_SLOW_BYTES, "drain_slow"),
                              daemon=True),
             threading.Thread(target=self._echo, args=(seconds,), daemon=True),
+            threading.Thread(target=self._push, daemon=True),
         ]
         for t in threads:
             t.start()
@@ -182,48 +193,55 @@ class Partner:
         return dict(self.sent)
 
     def _echo(self, seconds):
+        """The echo at full speed: the host sends as much as the guest's
+        window takes and goes on sending as the guest gives room, for
+        `seconds`, and every byte that comes back must be the one that went,
+        in the order it went.  It is the guest's window that holds the host
+        back, and nothing else."""
         try:
             conn, _ = self.echo_srv.accept()
             self.echo_conn = conn
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(self.timeout)
-            pattern = random.Random(0x4543484F).randbytes(1 << 16)
-            pos, sent, bursts = 0, 0, 0
+            pattern = random.Random(0x4543484F).randbytes(1 << 20)
+            sent = [0]
             deadline = time.monotonic() + seconds
-            while time.monotonic() < deadline:
-                data, pos = take(pattern, pos, self.ECHO_BURST)
-                conn.sendall(data)
-                sent += len(data)
-                got = bytearray()
-                while len(got) < len(data):
-                    try:
-                        chunk = conn.recv(len(data) - len(got))
-                    except socket.timeout:
-                        raise Failure(
-                            f"nothing came back of burst {bursts} for {self.timeout:.0f} s, "
-                            f"{len(data) - len(got)} of its {len(data)} bytes still to come, "
-                            f"after {sent} bytes in {bursts} bursts")
-                    if not chunk:
-                        raise Failure(
-                            f"the echo closed with {len(data) - len(got)} of the {len(data)} bytes "
-                            f"of burst {bursts} still to come, after {sent} bytes")
-                    got += chunk
-                if bytes(got) != data:
-                    i = next(k for k in range(len(data)) if got[k] != data[k])
-                    raise Failure(
-                        f"burst {bursts} came back other than it went: byte {i} of {len(data)} is "
-                        f"{got[i]:#04x}, not {data[i]:#04x}, after {sent} bytes")
-                bursts += 1
+
+            def feed():
+                pos = 0
+                try:
+                    while time.monotonic() < deadline:
+                        data, pos = take(pattern, pos, self.ECHO_SEND)
+                        conn.sendall(data)  # waits when the guest's window is full
+                        sent[0] += len(data)
+                except OSError as e:
+                    self.errors.append(Failure(f"the echo's sending: {e}"))
+
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            got = 0
+            while feeder.is_alive() or got < sent[0]:
+                chunk = conn.recv(1 << 18)
+                if not chunk:
+                    raise Failure(f"the echo closed with {sent[0] - got} bytes still to come")
+                at = got % len(pattern)
+                expect = pattern[at:at + len(chunk)]
+                if len(expect) < len(chunk):
+                    expect += pattern[:len(chunk) - len(expect)]
+                if chunk != expect:
+                    i = next(k for k in range(len(chunk)) if chunk[k] != expect[k])
+                    raise Failure(f"the echo came back other than it went: byte {got + i} is "
+                                  f"{chunk[i]:#04x}, not {expect[i]:#04x}, after {got} bytes")
+                got += len(chunk)
+            self.sent["echo_bytes"] = got
             conn.shutdown(socket.SHUT_WR)
+            # The guest closes once it has sent the end back
             while conn.recv(65536):
                 pass
-            self.sent["echo_bytes"] = sent
-            self.sent["echo_bursts"] = bursts
         except (OSError, Failure) as e:
             self.errors.append(Failure(f"the echo: {e}"))
         finally:
             self.stop.set()
-
     def _drain(self, server, nbytes, name):
         """A download of `nbytes`, as fast as the guest's window lets it, to
         the end of the stream: the guest reads it and sums it."""
@@ -247,6 +265,41 @@ class Partner:
             self.sent[name + "_crc"] = crc & 0xFFFFFFFF
         except (OSError, Failure) as e:
             self.errors.append(Failure(f"the download {name}: {e}"))
+
+    def _push(self):
+        """The guest pushes PUSH_BYTES as fast as the socket takes them: each
+        byte must be the function of its place that netstress sends, and
+        the guest's count must be the host's."""
+        name = "push"
+        try:
+            conn, _ = self.push_srv.accept()
+            self.push_conn = conn
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(self.timeout)
+            # push_byte(off) in netstress.c: (off * 7 + (off >> 8)) & 0xFF,
+            # which comes round every 65536 bytes: five rounds of it cover
+            # a read of any size the socket hands over (a quarter of a MiB
+            # is asked for, and a fast machine gives it)
+            expect = bytes(((i * 7 + (i >> 8)) & 0xFF) for i in range(65536)) * 5
+            got = 0
+            t0 = time.monotonic()
+            while True:
+                chunk = conn.recv(1 << 18)
+                if not chunk:
+                    break
+                at = got % len(expect)
+                want = expect[at:at + len(chunk)]
+                if len(want) < len(chunk):
+                    want += expect[:len(chunk) - len(want)]
+                if chunk != want:
+                    i = next(k for k in range(len(chunk)) if chunk[k] != want[k])
+                    raise Failure(f"the push came other than it went: byte {got + i} is "
+                                  f"{chunk[i]:#04x}, not {want[i]:#04x}")
+                got += len(chunk)
+            self.sent["push_bytes"] = got
+            self.sent["push_ms"] = (time.monotonic() - t0) * 1000.0
+        except (OSError, Failure) as e:
+            self.errors.append(Failure(f"the push: {e}"))
 
     UDP_BURST = 4  # records that go before their echoes must come back
 
@@ -450,6 +503,7 @@ class Console:
 SAID = re.compile(r"netstress: ([a-z]+)([^\r\n]*)")
 COUNT = {
     "echo": re.compile(r" (\d+) bytes in (\d+) pieces$"),
+    "push": re.compile(r" (\d+) bytes in (\d+) ms$"),
     "drain": re.compile(r" (\d+) bytes crc ([0-9a-f]{8}) in (\d+) ms$"),
     "udp": re.compile(r" (\d+) records, (\d+) again, (\d+) broken, (\d+) stray, (\d+) lost$"),
     "fanout": re.compile(r" (\d+) records by (\d+) processes, (\d+) came back$"),
@@ -571,11 +625,13 @@ def qemu(kernel_elf, ncpus, dump=None):
 
 
 def phase_tcp(sess, partner, seconds, timeout):
-    """The echo and two downloads at once: the guest's numbers are the host's."""
+    """The echo, two downloads and a push at once: the guest's numbers are
+    the host's."""
     start = len(sess.text())
     sess.send(f"netstress echo {partner.host} {partner.echo_port} {PIECE} &")
     sess.send(f"netstress drain {partner.host} {partner.drain_port} &")
     sess.send(f"netstress drain {partner.host} {partner.drain_slow_port} {Partner.DRAIN_PAUSE} &")
+    sess.send(f"netstress push {partner.host} {partner.push_port} {Partner.PUSH_BYTES} &")
     try:
         sent = while_watching(sess, start, lambda: partner.tcp_both_ways(seconds),
                               seconds + 2 * timeout)
@@ -591,9 +647,14 @@ def phase_tcp(sess, partner, seconds, timeout):
         want = (str(sent[name + "_bytes"]), f"{sent[name + '_crc']:08x}")
         check(any(line[:2] == want for line in drains),
               f"a download of {want[0]} bytes to {reader} summed {want[1]}, and the guest said {drains}")
-    return (f"echo {sent['echo_bytes']} bytes, {sent['echo_bursts']} bursts lock-step, "
-            f"in {pieces} pieces; downloads of {sent['drain_bytes']} bytes to a reader at full "
-            f"speed and of {sent['drain_slow_bytes']} to one that pauses came whole")
+    pushed, push_ms = read_count(sess, "push", timeout, start)
+    check(int(pushed) == sent["push_bytes"] == Partner.PUSH_BYTES,
+          f"the guest pushed {pushed} bytes, and {sent['push_bytes']} came to the host, each where it belongs")
+    rate = sent["echo_bytes"] / max(seconds, 0.001) / 1e6
+    return (f"echo {sent['echo_bytes']} bytes back at {rate:.1f} MB/s in {pieces} pieces; "
+            f"downloads of {sent['drain_bytes']} bytes to a reader at full speed and of "
+            f"{sent['drain_slow_bytes']} to one that pauses came whole; a push of "
+            f"{sent['push_bytes']} bytes came right, in {push_ms} ms")
 
 
 def phase_udp(sess, partner, count, timeout):
@@ -662,7 +723,7 @@ def run_on(sess, cpus, args):
         partner.open()
 
         phases = [
-            ("echo", "an echo and two downloads at once",
+            ("echo", "an echo at full speed, two downloads and a push at once",
              lambda: phase_tcp(sess, partner, args.seconds, args.timeout)),
             ("records", "records over UDP",
              lambda: phase_udp(sess, partner, args.records, args.timeout)),
