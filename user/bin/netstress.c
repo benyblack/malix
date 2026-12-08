@@ -11,6 +11,10 @@
  *   drain <host> <port> [pause] read a download to the end of it, and sum
  *                               it; with a pause, sleep so many ms every 64
  *                               reads: a reader slower than the wire
+ *   push <host> <port> <bytes> [piece]
+ *                               send that many bytes as fast as the socket
+ *                               takes them, in pieces of that size (1400 if
+ *                               none is given), and say how long that took
  *   fanout <host> <port> <n> <records>
  *                               n processes send records on one socket at
  *                               once, a round at a time: each record must
@@ -231,6 +235,50 @@ static int do_udp(uint32_t host, uint16_t port) {
     close(fd);
     printf("netstress: udp %lu records, %lu again, %lu broken, %lu stray, %lu lost\n",
            good, again, broken, stray, lost);
+    return 0;
+}
+
+/* Each byte of a push is a function of its place, so that the other end
+ * can tell what came from what did not, and whether it came in order.  A
+ * push goes in pieces of the size given, 1400 bytes if none is. */
+#define PUSH_PIECE 1400U
+#define PUSH_MAX   65536U
+
+static uint8_t push_byte(uint32_t off) {
+    return (uint8_t)(off * 7U + (off >> 8));
+}
+
+static int do_push(uint32_t host, uint16_t port, uint32_t bytes, uint32_t piece) {
+    static uint8_t buf[PUSH_MAX];
+    if (piece == 0U || piece > sizeof(buf)) {
+        piece = PUSH_PIECE;
+    }
+    int fd = connect_to(host, port, SOCK_STREAM);
+    if (fd < 0) {
+        return 1;
+    }
+    uint64_t t0 = uptime_ms();
+    uint32_t sent = 0;
+    while (sent < bytes) {
+        size_t n = bytes - sent;
+        if (n > piece) {
+            n = piece;
+        }
+        for (size_t i = 0; i < n; i++) {
+            buf[i] = push_byte(sent + (uint32_t)i);
+        }
+        ssize_t s = send(fd, buf, n);
+        if (s <= 0) {
+            printf("netstress: push: send said %ld after %lu bytes, in %lu ms\n",
+                   (long)s, (uint64_t)sent, uptime_ms() - t0);
+            close(fd);
+            return 1;
+        }
+        sent += (uint32_t)s;
+    }
+    uint64_t ms = uptime_ms() - t0;
+    close(fd);
+    printf("netstress: push %lu bytes in %lu ms\n", (uint64_t)sent, ms);
     return 0;
 }
 
@@ -521,6 +569,7 @@ int main(int argc, char **argv) {
                 "usage: netstress echo <host> <port> <piece>\n"
                 "       netstress udp <host> <port>\n"
                 "       netstress drain <host> <port> [pause]\n"
+                "       netstress push <host> <port> <bytes> [piece]\n"
                 "       netstress fanout <host> <port> <n> <records>\n"
                 "       netstress clients <host> <port> <n> <rounds>\n");
         return 2;
@@ -554,6 +603,14 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "drain") == 0 && (argc == 4 || argc == 5)) {
         return do_drain(host, port, argc == 5 ? (uint32_t)atoi(argv[4]) : 0U);
+    }
+    if (strcmp(argv[1], "push") == 0 && (argc == 5 || argc == 6)) {
+        uint32_t bytes = (uint32_t)atoi(argv[4]);
+        if (bytes == 0U) {
+            dprintf(STDERR_FILENO, "netstress: a push is of some bytes\n");
+            return 2;
+        }
+        return do_push(host, port, bytes, argc == 6 ? (uint32_t)atoi(argv[5]) : 0U);
     }
     if ((strcmp(argv[1], "fanout") == 0 || strcmp(argv[1], "clients") == 0) && argc == 6) {
         uint32_t procs = (uint32_t)atoi(argv[4]);
