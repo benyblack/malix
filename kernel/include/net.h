@@ -9,6 +9,8 @@
 #ifndef AF_UNIX
 #define AF_UNIX      1
 #endif
+/* The most one datagram carries */
+#define UDP_MAX_PAYLOAD 1400U
 /* Kernel-internal kind of an AF_UNIX socket (its rx ring is the pipe) */
 #define SOCK_UNIX    3
 /* Longest name a unix socket can hold (sun_path minus its NUL) */
@@ -41,6 +43,20 @@ ssize_t        sock_send(struct socket *s, const void *buf, size_t len);
 ssize_t        sock_send_nb(struct socket *s, const void *buf, size_t len);
 ssize_t        sock_recv(struct socket *s, void *buf, size_t len);
 ssize_t        sock_recv_nb(struct socket *s, void *buf, size_t len);
+/* A datagram socket: a send is one datagram, to the address given or to
+ * the peer connect named (-EDESTADDRREQ with neither, -EMSGSIZE over
+ * UDP_MAX_PAYLOAD bytes); a recv takes one datagram out, cut to the
+ * buffer when it must be, and says who sent it.  A socket connect named
+ * hears from that peer alone.  On a stream socket both do what send and
+ * recv do. */
+ssize_t        sock_sendto(struct socket *s, const void *buf, size_t len,
+                           uint32_t ip, uint16_t port, bool nonblock);
+ssize_t        sock_recvfrom(struct socket *s, void *buf, size_t len,
+                             uint32_t *ip, uint16_t *port, bool nonblock);
+/* Who the socket is connected to, -ENOTCONN while that is nobody; and its
+ * own address and port (the address 0 until it is bound or connected) */
+int            sock_get_peer(struct socket *s, uint32_t *ip, uint16_t *port);
+void           sock_get_local(struct socket *s, uint32_t *ip, uint16_t *port);
 uint32_t       sock_poll_events(struct socket *s);
 /* AF_NETLINK (NETLINK_ROUTE): answers RTM_GETADDR with the one IPv4
  * address, which is what glibc's getaddrinfo() needs to conclude that the

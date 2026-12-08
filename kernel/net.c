@@ -73,6 +73,7 @@ static bool net_lock_held_by_me(void) {
 #define SOCK_RX_CAP    8192U
 #define INET_RX_CAP    32768U
 #define TCP_MSS        1400U  /* the most one segment carries */
+#define DG_HEAD         8U     /* a datagram's head in a socket's ring */
 #define ACCEPT_Q_CAP   8
 #define ARP_CACHE_CAP  16
 
@@ -575,6 +576,8 @@ static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
                                   bool nonblock);
 static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
                                   bool nonblock);
+static ssize_t sock_recv_datagram(struct socket *s, void *buf, size_t len,
+                                  uint32_t *from_ip, uint16_t *from_port, bool nonblock);
 
 #define TCP_FIN_WAIT_TICKS 600UL  /* give up on a peer that never finishes */
 #define TCP_TIME_WAIT_TICKS 20UL  /* 200 ms: enough for retransmitted FINs */
@@ -636,6 +639,55 @@ static struct socket *alloc_sock(int type) {
         return alloc_sock(type);
     }
     return NULL;
+}
+
+/* Bytes into a socket's ring at `pos` of its counting, which goes on past
+ * its end: the ring is a power of two long and wraps at a mask.  net_lock
+ * held. */
+static void sock_ring_put(struct socket *s, uint32_t pos, const uint8_t *src, size_t n) {
+    size_t at = pos & s->rx_mask;
+    size_t first = s->rx_cap - at;
+    if (first > n) {
+        first = n;
+    }
+    memcpy(s->rx_buf + at, src, first);
+    memcpy(s->rx_buf, src + first, n - first);
+}
+
+static void sock_ring_get(struct socket *s, uint32_t pos, uint8_t *dst, size_t n) {
+    size_t at = pos & s->rx_mask;
+    size_t first = s->rx_cap - at;
+    if (first > n) {
+        first = n;
+    }
+    memcpy(dst, s->rx_buf + at, first);
+    memcpy(dst + first, s->rx_buf, n - first);
+}
+
+/* A datagram whole into the ring of a socket, behind a head that says how
+ * long it is and who sent it; or not at all, when the ring has not the
+ * room for the whole of it.  A datagram is not a piece of a stream, and
+ * half of one is worth nothing.  Says whether it went in.  net_lock held. */
+static bool sock_rx_put_datagram(struct socket *s, uint32_t from_ip, uint16_t from_port,
+                                 const uint8_t *data, size_t len) {
+    if (s->rx_cap - (s->rx_wpos - s->rx_rpos) < DG_HEAD + len) {
+        return false;
+    }
+    uint8_t head[DG_HEAD];
+    head[0] = (uint8_t)(len >> 8);
+    head[1] = (uint8_t)len;
+    head[2] = (uint8_t)(from_ip >> 24);
+    head[3] = (uint8_t)(from_ip >> 16);
+    head[4] = (uint8_t)(from_ip >> 8);
+    head[5] = (uint8_t)from_ip;
+    head[6] = (uint8_t)(from_port >> 8);
+    head[7] = (uint8_t)from_port;
+    sock_ring_put(s, s->rx_wpos, head, DG_HEAD);
+    sock_ring_put(s, s->rx_wpos + DG_HEAD, data, len);
+    s->rx_wpos += (uint32_t)(DG_HEAD + len);
+    proc_wakeup(s);
+    sock_notify_poll();
+    return true;
 }
 
 /* Puts in the ring what fits of `len` bytes, and says how many that was:
@@ -741,14 +793,25 @@ static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len,
         return;
     }
 
+    bool bound = false;
     for (int i = 0; i < MAX_SOCKETS; i++) {
         struct socket *s = &sockets[i];
-        if (s->used && s->type == SOCK_DGRAM && s->local_port == dport) {
-            s->remote_ip = src_ip;
-            s->remote_port = sport;
-            sock_rx_push(s, payload, plen);
-            return;
+        if (!s->used || s->type != SOCK_DGRAM || s->local_port != dport) {
+            continue;
         }
+        bound = true;
+        /* A socket connected to one peer hears from that peer alone */
+        if (s->state == TCP_ESTABLISHED &&
+            (s->remote_ip != src_ip || s->remote_port != sport)) {
+            continue;
+        }
+        /* Whole or not at all: a datagram the ring has no room for is
+         * dropped here, as one might be on the way */
+        sock_rx_put_datagram(s, src_ip, sport, payload, plen);
+        return;
+    }
+    if (bound) {
+        return; /* the port is somebody's, and that one talks to another */
     }
 
     /* Nobody bound to this port: tell the sender (ICMP destination
@@ -1512,8 +1575,17 @@ uint32_t sock_poll_events(struct socket *s) {
     return ev;
 }
 
+/* A port for a socket that has none, of the range set aside for them:
+ * net_lock held. */
+static void port_of_its_own(struct socket *s) {
+    if (s->local_port == 0) {
+        s->local_port = ephemeral_port++;
+        if (ephemeral_port < 49152) ephemeral_port = 49152;
+    }
+}
+
 int sock_bind(struct socket *s, uint32_t ip, uint16_t port) {
-    if (!s || port == 0) {
+    if (!s) {
         return -EINVAL;
     }
     uint64_t daif = spin_lock_irqsave(&net_lock);
@@ -1530,8 +1602,13 @@ int sock_bind(struct socket *s, uint32_t ip, uint16_t port) {
             return -EEXIST;
         }
     }
-    s->local_ip = (ip == 0) ? my_ip : ip;
-    s->local_port = port;
+    /* The address 0 is any address, and it stays that: getsockname says so */
+    s->local_ip = ip;
+    if (port == 0) {
+        port_of_its_own(s); /* asked for none in particular: one of its own */
+    } else {
+        s->local_port = port;
+    }
     spin_unlock_irqrestore(&net_lock, daif);
     return 0;
 }
@@ -1851,10 +1928,7 @@ int sock_shutdown(struct socket *s, int how) {
 /* Gives a socket still in use a port of its own if it has none, and names
  * the peer: net_lock held */
 static void connect_records_peer(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
-    if (s->local_port == 0) {
-        s->local_port = ephemeral_port++;
-        if (ephemeral_port < 49152) ephemeral_port = 49152;
-    }
+    port_of_its_own(s);
     s->local_ip    = my_ip;
     s->remote_ip   = dst_ip;
     s->remote_port = dst_port;
@@ -1954,6 +2028,42 @@ ssize_t sock_send(struct socket *s, const void *buf, size_t len) {
     return sock_send_internal(s, buf, len, false);
 }
 
+/* One datagram, to `dst_ip:dst_port`, or with no address given to the peer
+ * the socket was connected to.  A send is one datagram: one longer than
+ * the wire carries is not cut and said to have gone, it is too long, and
+ * nothing goes. */
+static ssize_t sock_sendto_internal(struct socket *s, const void *buf, size_t len,
+                                    uint32_t dst_ip, uint16_t dport) {
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    bool refused = s->reset;
+    s->reset = false;
+    if (dst_ip == 0) {
+        dst_ip = s->remote_ip;
+        dport = s->remote_port;
+    }
+    port_of_its_own(s);
+    uint16_t sport = s->local_port;
+    spin_unlock_irqrestore(&net_lock, daif);
+    if (refused) {
+        return -ECONNREFUSED; /* an ICMP port unreachable came back */
+    }
+    if (dst_ip == 0 || dport == 0) {
+        return -EDESTADDRREQ; /* connected to nobody, and told nowhere */
+    }
+    if (len > UDP_MAX_PAYLOAD) {
+        return -EMSGSIZE;
+    }
+    uint8_t pkt[sizeof(struct udp_hdr) + UDP_MAX_PAYLOAD];
+    struct udp_hdr *uh = (struct udp_hdr *)pkt;
+    uh->src_port = htons(sport);
+    uh->dst_port = htons(dport);
+    uh->len      = htons((uint16_t)(sizeof(struct udp_hdr) + len));
+    uh->checksum = 0;
+    memcpy(pkt + sizeof(struct udp_hdr), buf, len);
+    int rc = send_from_thread(dst_ip, IP_PROTO_UDP, pkt, sizeof(struct udp_hdr) + len);
+    return rc < 0 ? rc : (ssize_t)len;
+}
+
 static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
                                   bool nonblock) {
     if (!s || !s->used) {
@@ -2009,25 +2119,7 @@ static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
         return netlink_send(s, buf, len);
     }
     if (s->type == SOCK_DGRAM) {
-        uint64_t daif = spin_lock_irqsave(&net_lock);
-        uint16_t sport = s->local_port, dport = s->remote_port;
-        uint32_t dst = s->remote_ip;
-        bool refused = s->reset;
-        s->reset = false;
-        spin_unlock_irqrestore(&net_lock, daif);
-        if (refused) {
-            return -ECONNREFUSED; /* ICMP port unreachable came back */
-        }
-        if (len > 1400U) len = 1400U;
-        uint8_t pkt[sizeof(struct udp_hdr) + 1400U];
-        struct udp_hdr *uh = (struct udp_hdr *)pkt;
-        uh->src_port = htons(sport);
-        uh->dst_port = htons(dport);
-        uh->len      = htons((uint16_t)(sizeof(struct udp_hdr) + len));
-        uh->checksum = 0;
-        memcpy(pkt + sizeof(struct udp_hdr), buf, len);
-        int rc = send_from_thread(dst, IP_PROTO_UDP, pkt, sizeof(struct udp_hdr) + len);
-        return rc < 0 ? rc : (ssize_t)len;
+        return sock_sendto_internal(s, buf, len, 0, 0);
     }
     if (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) {
         return -EPIPE;
@@ -2070,6 +2162,111 @@ ssize_t sock_recv(struct socket *s, void *buf, size_t len) {
     return sock_recv_internal(s, buf, len, false);
 }
 
+ssize_t sock_sendto(struct socket *s, const void *buf, size_t len,
+                    uint32_t ip, uint16_t port, bool nonblock) {
+    if (!s || !s->used) {
+        return -EBADF;
+    }
+    if (s->type != SOCK_DGRAM) {
+        return sock_send_internal(s, buf, len, nonblock); /* a stream sends where it is connected */
+    }
+    return sock_sendto_internal(s, buf, len, ip, port);
+}
+
+ssize_t sock_recvfrom(struct socket *s, void *buf, size_t len,
+                      uint32_t *ip, uint16_t *port, bool nonblock) {
+    if (s->type == SOCK_DGRAM) {
+        return sock_recv_datagram(s, buf, len, ip, port, nonblock);
+    }
+    return sock_recv_internal(s, buf, len, nonblock);
+}
+
+int sock_get_peer(struct socket *s, uint32_t *ip, uint16_t *port) {
+    if (!s || !s->used) {
+        return -EBADF;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    bool connected = false;
+    if (s->used) {
+        if (s->type == SOCK_DGRAM) {
+            connected = s->state == TCP_ESTABLISHED;
+        } else if (s->type == SOCK_STREAM) {
+            connected = s->state != TCP_CLOSED && s->state != TCP_LISTEN;
+        }
+        if (connected) {
+            if (ip) {
+                *ip = s->remote_ip;
+            }
+            if (port) {
+                *port = s->remote_port;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&net_lock, daif);
+    return connected ? 0 : -ENOTCONN;
+}
+
+void sock_get_local(struct socket *s, uint32_t *ip, uint16_t *port) {
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (ip) {
+        *ip = s->local_ip;
+    }
+    if (port) {
+        *port = s->local_port;
+    }
+    spin_unlock_irqrestore(&net_lock, daif);
+}
+
+/* One datagram out of the ring: what fits of it in `len` bytes, and who
+ * sent it.  The rest of one that did not fit goes, as it does on the BSD
+ * sockets, and a datagram is never left half taken. */
+static ssize_t sock_recv_datagram(struct socket *s, void *buf, size_t len,
+                                  uint32_t *from_ip, uint16_t *from_port, bool nonblock) {
+    for (;;) {
+        virtio_net_poll();
+        uint64_t daif = spin_lock_irqsave(&net_lock);
+        if (!s->used) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EBADF;
+        }
+        if (s->rx_rpos != s->rx_wpos) {
+            uint8_t head[DG_HEAD];
+            sock_ring_get(s, s->rx_rpos, head, DG_HEAD);
+            size_t dlen = ((size_t)head[0] << 8) | head[1];
+            if (from_ip) {
+                *from_ip = ((uint32_t)head[2] << 24) | ((uint32_t)head[3] << 16) |
+                           ((uint32_t)head[4] << 8) | head[5];
+            }
+            if (from_port) {
+                *from_port = (uint16_t)(((uint16_t)head[6] << 8) | head[7]);
+            }
+            size_t n = dlen < len ? dlen : len;
+            sock_ring_get(s, s->rx_rpos + DG_HEAD, buf, n);
+            s->rx_rpos += (uint32_t)(DG_HEAD + dlen);
+            spin_unlock_irqrestore(&net_lock, daif);
+            proc_wakeup(s);
+            poll_wake();
+            return (ssize_t)n;
+        }
+        if (s->reset) {
+            s->reset = false;
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -ECONNREFUSED; /* an ICMP port unreachable came back */
+        }
+        struct proc *p = proc_current();
+        if (nonblock) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EAGAIN;
+        }
+        if (p && sig_actionable_mask(p) != 0) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return -EINTR;
+        }
+        proc_sleep_unlock(s, &net_lock);
+        spin_unlock_irqrestore(&net_lock, daif);
+    }
+}
+
 static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
                                   bool nonblock) {
     if (!s) {
@@ -2077,6 +2274,9 @@ static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
     }
     if (len == 0) {
         return 0;
+    }
+    if (s->type == SOCK_DGRAM) {
+        return sock_recv_datagram(s, buf, len, NULL, NULL, nonblock);
     }
 
     for (;;) {
@@ -2118,16 +2318,11 @@ static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
         }
         bool eof = (s->type == SOCK_UNIX)
                        ? (s->peer_dead || !s->unix_peer || !s->unix_peer->used)
-                       : (s->type != SOCK_NETLINK && s->type != SOCK_DGRAM &&
+                       : (s->type != SOCK_NETLINK &&
                           (s->peer_closed || s->state == TCP_CLOSED));
         if (eof) {
             spin_unlock_irqrestore(&net_lock, daif);
             return 0; /* EOF */
-        }
-        if (s->type == SOCK_DGRAM && s->reset) {
-            s->reset = false;
-            spin_unlock_irqrestore(&net_lock, daif);
-            return -ECONNREFUSED; /* ICMP port unreachable came back */
         }
         struct proc *p = proc_current();
         if (nonblock) {
