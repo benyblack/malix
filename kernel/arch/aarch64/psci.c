@@ -3,6 +3,7 @@
 #include "board.h"
 #include "kprintf.h"
 #include "kstring.h"
+#include "spinlock.h"
 #include "timer.h"
 
 #define PSCI_SYSTEM_OFF   0x84000008UL
@@ -81,6 +82,7 @@ int psci_cpu_on(uint64_t target_mpidr, uint64_t entry_pa, uint64_t context_id) {
 
 void psci_poweroff(void) {
     irq_disable();
+    lo_dump_hold_times();
     if (g_board.psci_method != PSCI_METHOD_NONE) {
         psci_invoke(PSCI_SYSTEM_OFF, 0, 0, 0);
     }

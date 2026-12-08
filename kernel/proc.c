@@ -1029,6 +1029,7 @@ void proc_scheduler(void) {
             fp_restore(&chosen->fp);
 
             /* Keep proc_lock held across swtch(); resumed process releases it */
+            lo_check_swtch(&proc_lock, __FILE__, __LINE__);
             swtch(&c->sched_ctx, &chosen->ctx);
 
             /* Returned from process with proc_lock held */
@@ -1057,6 +1058,7 @@ void proc_yield(void) {
     }
     spin_lock(&proc_lock);
     p->state = PSTATE_RUNNABLE;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     spin_unlock(&proc_lock);
 }
@@ -1078,6 +1080,7 @@ void proc_sleep_unlock(void *chan, struct spinlock *lk) {
 
     p->sleep_chan = chan;
     p->state = PSTATE_SLEEPING;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     p->sleep_chan = NULL;
 
@@ -1115,6 +1118,7 @@ void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
         p->wake_tick = timer_ticks() + ticks;
     }
     p->state = PSTATE_SLEEPING;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     p->sleep_chan = NULL;
     p->wake_tick = 0;
@@ -1142,6 +1146,7 @@ void proc_sleep_registered(void *chan, uint64_t deadline_tick) {
         p->wake_tick = deadline_tick;
     }
     p->state = PSTATE_SLEEPING;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     /* Resumed: proc_lock handed to us per the scheduler convention */
     p->sleep_chan = NULL;
@@ -1566,6 +1571,7 @@ static void proc_stop_self(int sig) {
         }
     }
     /* Keep proc_lock held across swtch(); resumed process releases it */
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     spin_unlock(&proc_lock);
     if (woke) {
@@ -2075,6 +2081,7 @@ static void thread_exit_impl(int code) {
         p->state = PSTATE_DEAD;
         dead_count++;
         /* Keep proc_lock held across swtch(); scheduler reaps the slot */
+        lo_check_swtch(&proc_lock, __FILE__, __LINE__);
         swtch(&p->ctx, &smp_cpu()->sched_ctx);
         kpanic("proc_exit: dead orphan resumed");
     }
@@ -2196,6 +2203,7 @@ static void thread_exit_impl(int code) {
     }
 
     /* Keep proc_lock held across swtch(); scheduler switches TTBR0 and unlocks */
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
 
     kpanic("proc_exit: zombie resumed");

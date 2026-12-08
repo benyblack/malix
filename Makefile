@@ -21,12 +21,15 @@ endif
 # compiler makes (make build), and what the host makes it with: mcc-host and
 # the runtime objects it compiles for /lib/mcc.  GCC_DIR holds the image gcc
 # makes of the same tree (make build-gcc): the reference.
-GCC_DIR := $(BUILD_DIR)-gcc
+GCC_DIR ?= $(BUILD_DIR)-gcc
+LOCKORDER_DIR := $(BUILD_DIR)-lockorder
 
-KERNEL_ELF   := $(BUILD_DIR)/malix.elf
-KERNEL_IMG   := $(BUILD_DIR)/malix.img
-GCC_ELF      := $(GCC_DIR)/malix.elf
-GCC_IMG      := $(GCC_DIR)/malix.img
+KERNEL_ELF    := $(BUILD_DIR)/malix.elf
+KERNEL_IMG    := $(BUILD_DIR)/malix.img
+GCC_ELF       := $(GCC_DIR)/malix.elf
+GCC_IMG       := $(GCC_DIR)/malix.img
+LOCKORDER_ELF := $(LOCKORDER_DIR)/malix.elf
+LOCKORDER_IMG := $(LOCKORDER_DIR)/malix.img
 INITRD_TAR   := $(GCC_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
 MCC_HOST     := $(BUILD_DIR)/mcc-host
@@ -88,7 +91,9 @@ COMMON_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror \
                  -fno-omit-frame-pointer -Iinclude
 
 BUILD_EPOCH ?= $(shell date +%s)
-KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUILD_EPOCH)
+EXTRA_KCFLAGS ?=
+EXTRA_KERNEL_C_SRCS ?=
+KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUILD_EPOCH) $(EXTRA_KCFLAGS)
 UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
 ASFLAGS := -Iinclude -Ikernel/include -I$(GCC_DIR)
 
@@ -151,7 +156,7 @@ KERNEL_C_SRCS := \
 
 KERNEL_OBJS := \
 	$(patsubst %.S,$(GCC_DIR)/obj/%.o,$(KERNEL_ASM_SRCS)) \
-	$(patsubst %.c,$(GCC_DIR)/obj/%.o,$(KERNEL_C_SRCS) $(KERNEL_SD_SRCS)) \
+	$(patsubst %.c,$(GCC_DIR)/obj/%.o,$(KERNEL_C_SRCS) $(KERNEL_SD_SRCS) $(EXTRA_KERNEL_C_SRCS)) \
 	$(GCC_DIR)/obj/kernel/initrd.o
 
 USER_LIB_OBJS := \
@@ -175,8 +180,8 @@ USER_BINS  := $(addprefix $(GCC_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
               $(patsubst %,$(GCC_DIR)/obj/user/bin/%.d,$(USER_PROGS)) $(BUILD_DIR)/obj/host/mcc.d
 
-.PHONY: all build build-gcc image raspi4b applevz vm-build vm-run vm-gui run sdcard \
-        selfhost selfhost-stage test-gcc-kernel \
+.PHONY: all build build-gcc build-lockorder image raspi4b applevz vm-build vm-run vm-gui run sdcard \
+        selfhost selfhost-stage test-gcc-kernel test-lockorder \
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
@@ -207,6 +212,10 @@ build: docker-ensure
 # The image gcc makes of the same tree: the reference
 build-gcc: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) build-gcc
+
+# The lock-order witness build: gcc with -DLOCK_ORDER into build-lockorder/
+build-lockorder: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) build-lockorder
 
 image: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) image
@@ -403,6 +412,10 @@ test-selfhost-tools: build
 test-gcc-kernel: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-gcc-kernel
 
+# The kernel suites against the lock-order witness build (-DLOCK_ORDER)
+test-lockorder: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-lockorder
+
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
 
@@ -425,10 +438,11 @@ test-all: docker-ensure
 	fi
 
 clean:
-	rm -rf $(BUILD_DIR) $(GCC_DIR) $(SELFHOST_DIR)
+	rm -rf $(BUILD_DIR) $(GCC_DIR) $(LOCKORDER_DIR) $(SELFHOST_DIR)
 
 clean-all:
-	rm -rf build build-gcc build-raspi4b build-raspi4b-gcc build-applevz build-applevz-gcc \
+	rm -rf build build-gcc build-lockorder build-raspi4b build-raspi4b-gcc build-raspi4b-lockorder \
+	       build-applevz build-applevz-gcc build-applevz-lockorder \
 	       build-selfhost build-selfhost-raspi4b build-selfhost-applevz
 
 else
@@ -436,6 +450,9 @@ else
 build: $(KERNEL_ELF) $(KERNEL_IMG)
 
 build-gcc: $(GCC_ELF) $(GCC_IMG)
+
+build-lockorder:
+	$(MAKE) BOARD=$(BOARD) GCC_DIR=$(LOCKORDER_DIR) EXTRA_KCFLAGS=-DLOCK_ORDER EXTRA_KERNEL_C_SRCS=kernel/lockorder.c build-gcc
 
 image: $(KERNEL_IMG)
 
@@ -693,10 +710,11 @@ $(DISK_IMG):
 	mke2fs -t ext2 -b 4096 -F -q $@
 
 clean:
-	rm -rf $(BUILD_DIR) $(GCC_DIR)
+	rm -rf $(BUILD_DIR) $(GCC_DIR) $(LOCKORDER_DIR)
 
 clean-all:
-	rm -rf build build-gcc build-raspi4b build-raspi4b-gcc build-applevz build-applevz-gcc
+	rm -rf build build-gcc build-lockorder build-raspi4b build-raspi4b-gcc build-raspi4b-lockorder \
+	       build-applevz build-applevz-gcc build-applevz-lockorder
 
 # --- The reference build, by gcc ---
 
@@ -850,6 +868,11 @@ KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound tes
 
 test-gcc-kernel:
 	$(MAKE) KERNEL_ELF=$(GCC_ELF) KERNEL_IMG=$(GCC_IMG) $(KERNEL_TESTS)
+
+LOCK_TESTS := $(KERNEL_TESTS)
+
+test-lockorder: build-lockorder
+	$(MAKE) KERNEL_ELF=$(LOCKORDER_ELF) KERNEL_IMG=$(LOCKORDER_IMG) $(LOCK_TESTS)
 
 # The claim itself.  The default image carries the tree in /src, the tools
 # in /bin and the runtime objects in /lib/mcc.  Booted with a disk, it runs
