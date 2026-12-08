@@ -80,7 +80,9 @@ def main() -> int:
         print("[test-net] Booting Malix with virtio-net (SLIRP hostfwd :18080 -> :80)...")
         boot = read_until("malix:/# ", timeout=15.0)
         assert "[net]  virtio-net ready" in boot, boot
-        assert "[net]  IPv4 stack initialized" in boot, boot
+        assert "[net]  DHCP lease 10.0.2.15/255.255.255.0 gw 10.0.2.2" in boot, boot
+        print("[pass] DHCP: the lease of QEMU's server, a reply of 548 bytes taken whole")
+        assert "[net]  IPv4 stack initialized (ip=10.0.2.15 gw=10.0.2.2)" in boot, boot
         print("[pass] virtio-net + IPv4 stack initialized")
 
         # 1. ICMP ping to QEMU SLIRP gateway 10.0.2.2

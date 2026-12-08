@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""The network stack on two CPUs: traffic both ways at once, and what crosses
+comes through whole.
+
+The driver's transmit and receive are reached from the interrupt handler of
+CPU 0 and from threads on any other CPU.  This suite boots with two CPUs and
+a network and runs netstress against a partner on the host:
+
+  1. an echo and a sink at once: the guest sends pieces back as fast as it can
+     while the host's segments keep arriving, and each of those is answered
+     from the handler of CPU 0;
+  2. numbered records over UDP, four at a time, where a record that comes
+     twice or broken can only be the receive queue taken by two CPUs at once;
+  3. four processes sending on one socket at once, a round at a time: every
+     record must come once, and whole, which takes the numbers of the
+     socket's segments to be handed out by one CPU at a time;
+  4. four processes connecting at once, round after round: each must get a
+     port of its own, and its line echoed back;
+
+and then all of it again on four CPUs.
+
+The exchange keeps inside what the stack gives (a socket holds 8 KiB, and
+nothing is retransmitted): the echo is in lock step, a burst goes when the
+last one came back, and the sink and the records go no further than the
+guest's word that they were taken.
+
+    python3 scripts/test_net_stress.py <build/malix.elf> [--seconds 6]
+           [--records 2000] [--procs 4] [--fanout-records 100] [--rounds 150]
+           [--timeout 60] [--diagnose]
+"""
+
+import argparse
+import os
+import pty
+import random
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tty
+import zlib
+
+# The record netstress parses (user/bin/netstress.c): the magic, the number,
+# the length of the payload, two bytes of nothing, and the payload's sum
+REC_MAGIC = 0x53545231
+REC_HDR = struct.Struct("<IIHHI")
+SEQ_END = 0xFFFFFFFF
+
+# A record of the fanout: the magic, who sends, its number, the length of
+# the payload, the payload's sum.  One segment of the socket (a write of a
+# socket goes 256 bytes at a time), so that what several processes send at
+# once interleaves by the record, never in one.
+FAN_MAGIC = 0x314E4146
+FAN_HDR = struct.Struct("<IIIII")
+FAN_RECORD = 256
+
+# The guest sends the echo back in pieces of this many bytes.  A read of a
+# socket gives 256 bytes at a time, so a chunk is two pieces.
+PIECE = 128
+
+
+class Failure(Exception):
+    """A phase did not hold."""
+
+
+def check(cond, message):
+    if not cond:
+        raise Failure(message)
+
+
+def take(pattern, pos, n):
+    """n bytes of the pattern from pos, on past its end: the new position
+    comes with them."""
+    end = pos + n
+    if end <= len(pattern):
+        return pattern[pos:end], end % len(pattern)
+    return pattern[pos:] + pattern[: end - len(pattern)], end - len(pattern)
+
+
+class Partner:
+    """The host's end of the exchange.  The guest connects to `host`: under
+    QEMU's user network that is the gateway, and on the native machine the
+    gateway of its NAT, where the servers listen on every address."""
+
+    ECHO_BURST = 4 * 1400  # what a burst of the echo holds
+    SINK_SEGMENT = 200
+    SINK_BURST = 8  # segments a burst of the sink holds
+    SINK_CREDIT = 2048  # the guest's byte back is for this many bytes taken
+    SINK_LIMIT = 4096  # what may be with the guest before the next byte back
+
+    def __init__(self, host, listen_on="127.0.0.1", pace=1.0, timeout=60.0):
+        self.host = host
+        self.listen_on = listen_on
+        self.pace = pace  # what the sleeps are multiplied by: 1 under emulation
+        self.timeout = timeout
+        self.errors = []
+        self.sent = {}
+
+    def _listen(self, kind=socket.SOCK_STREAM):
+        srv = socket.socket(socket.AF_INET, kind)
+        srv.bind((self.listen_on, 0))
+        if kind == socket.SOCK_STREAM:
+            srv.listen(4)
+        srv.settimeout(self.timeout)
+        return srv
+
+    def open(self):
+        """The servers, before the guest is told to connect."""
+        self.echo_srv = self._listen()
+        self.sink_srv = self._listen()
+        self.udp_srv = self._listen(socket.SOCK_DGRAM)
+        self.echo_port = self.echo_srv.getsockname()[1]
+        self.sink_port = self.sink_srv.getsockname()[1]
+        self.udp_port = self.udp_srv.getsockname()[1]
+        self.fanout_srv = self._listen()
+        self.clients_srv = self._listen()
+        self.fanout_port = self.fanout_srv.getsockname()[1]
+        self.clients_port = self.clients_srv.getsockname()[1]
+
+    def close_tcp(self):
+        """The exchange's connections and servers: what a thread may be
+        waiting on."""
+        for name in ("echo_conn", "sink_conn", "fanout_conn",
+                     "echo_srv", "sink_srv", "fanout_srv", "clients_srv"):
+            s = getattr(self, name, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        self.close_tcp()
+        for name in ("echo_srv", "sink_srv", "udp_srv", "fanout_srv", "clients_srv"):
+            s = getattr(self, name, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def tcp_both_ways(self, seconds):
+        """The echo in lock step for `seconds`, the sink sending until the
+        echo is done.  Returns what went over to the guest."""
+        self.stop = threading.Event()
+        self.sent = {}
+        threads = [
+            threading.Thread(target=self._sink, daemon=True),
+            threading.Thread(target=self._echo, args=(seconds,), daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + seconds + self.timeout
+        for t in threads:
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(t.is_alive() for t in threads):
+            self.stop.set()
+            self.close_tcp()
+            for t in threads:
+                t.join(timeout=5.0)
+            why = str(self.errors[0]) if self.errors else "the echo or the sink is still waiting"
+            raise Failure(f"the exchange did not end in time: {why}")
+        if self.errors:
+            raise self.errors[0]
+        return dict(self.sent)
+
+    def _echo(self, seconds):
+        try:
+            conn, _ = self.echo_srv.accept()
+            self.echo_conn = conn
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(self.timeout)
+            pattern = random.Random(0x4543484F).randbytes(1 << 16)
+            pos, sent, bursts = 0, 0, 0
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                data, pos = take(pattern, pos, self.ECHO_BURST)
+                conn.sendall(data)
+                sent += len(data)
+                got = bytearray()
+                while len(got) < len(data):
+                    try:
+                        chunk = conn.recv(len(data) - len(got))
+                    except socket.timeout:
+                        raise Failure(
+                            f"nothing came back of burst {bursts} for {self.timeout:.0f} s, "
+                            f"{len(data) - len(got)} of its {len(data)} bytes still to come, "
+                            f"after {sent} bytes in {bursts} bursts")
+                    if not chunk:
+                        raise Failure(
+                            f"the echo closed with {len(data) - len(got)} of the {len(data)} bytes "
+                            f"of burst {bursts} still to come, after {sent} bytes")
+                    got += chunk
+                if bytes(got) != data:
+                    i = next(k for k in range(len(data)) if got[k] != data[k])
+                    raise Failure(
+                        f"burst {bursts} came back other than it went: byte {i} of {len(data)} is "
+                        f"{got[i]:#04x}, not {data[i]:#04x}, after {sent} bytes")
+                bursts += 1
+            conn.shutdown(socket.SHUT_WR)
+            while conn.recv(65536):
+                pass
+            self.sent["echo_bytes"] = sent
+            self.sent["echo_bursts"] = bursts
+        except (OSError, Failure) as e:
+            self.errors.append(Failure(f"the echo: {e}"))
+        finally:
+            self.stop.set()
+
+    def _sink(self):
+        try:
+            conn, _ = self.sink_srv.accept()
+            self.sink_conn = conn
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(self.timeout)
+            pattern = random.Random(0x53494E4B).randbytes(1 << 16)
+            pos, sent, crc, outstanding = 0, 0, 0, 0
+            while not self.stop.is_set():
+                for _ in range(self.SINK_BURST):
+                    # a socket of the guest holds 8 KiB and drops over that:
+                    # so no more goes than it may hold before a byte comes
+                    # back saying some was taken
+                    while outstanding > self.SINK_LIMIT:
+                        try:
+                            tick = conn.recv(1)
+                        except socket.timeout:
+                            raise Failure(f"no byte back from the sink for {self.timeout:.0f} s, "
+                                          f"{outstanding} bytes with it, after {sent} bytes")
+                        if not tick:
+                            raise Failure(f"the sink closed with {outstanding} bytes with it, "
+                                          f"after {sent} bytes")
+                        outstanding -= self.SINK_CREDIT
+                    data, pos = take(pattern, pos, self.SINK_SEGMENT)
+                    conn.sendall(data)
+                    crc = zlib.crc32(data, crc)
+                    sent += len(data)
+                    outstanding += len(data)
+                self.stop.wait(0.002 * self.pace)
+            if self.errors:
+                return  # the echo's is the failure to report
+            conn.shutdown(socket.SHUT_WR)
+            while conn.recv(65536):
+                pass
+            self.sent["sink_bytes"] = sent
+            self.sent["sink_crc"] = crc
+        except (OSError, Failure) as e:
+            self.errors.append(Failure(f"the sink: {e}"))
+
+    UDP_BURST = 4  # records that go before the guest's word back
+
+    def udp_records(self, count):
+        """`count` numbered records, four at a time, and then the end.  A
+        socket of the guest holds 8 KiB and drops over that, so the next four
+        go when a datagram back says the last four were taken."""
+        srv = self.udp_srv
+        srv.settimeout(self.timeout)
+        hello, peer = srv.recvfrom(16)
+        if hello != b"\x01":
+            raise Failure(f"the guest's first datagram is {hello!r}, not its hello")
+        pattern = random.Random(0x55445021).randbytes(1 << 12)
+        bursts = 0
+        for seq in range(count):
+            payload, _ = take(pattern, (seq * 613) % 3072, 600 + (seq % 3) * 100)
+            srv.sendto(REC_HDR.pack(REC_MAGIC, seq, len(payload), 0, zlib.crc32(payload)) + payload, peer)
+            if seq % self.UDP_BURST == self.UDP_BURST - 1:
+                try:
+                    word, _ = srv.recvfrom(16)
+                except socket.timeout:
+                    raise Failure(f"no word back after burst {bursts} for {self.timeout:.0f} s, "
+                                  f"{seq + 1} records gone")
+                if word != b"\x03":
+                    raise Failure(f"the guest's datagram back is {word!r}, after {seq + 1} records")
+                bursts += 1
+        srv.sendto(REC_HDR.pack(REC_MAGIC, SEQ_END, 0, 0, 0), peer)
+        try:
+            bye, _ = srv.recvfrom(16)
+        except socket.timeout:
+            raise Failure(f"the guest did not end its count of {count} records in {self.timeout:.0f} s")
+        if bye != b"\x02":
+            raise Failure(f"the guest's last datagram is {bye!r}, not its goodbye")
+        return count
+
+
+    def fanout(self, procs, records):
+        """`procs` processes send `records` each on one socket, let go
+        together a round at a time.  Every record is echoed as it comes, and
+        must come once and whole."""
+        conn, _ = self.fanout_srv.accept()
+        self.fanout_conn = conn
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(self.timeout)
+        want = procs * records
+        buf = bytearray()
+        seen = set()
+        good = again = broken = 0
+        while good + again + broken < want:
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= FAN_RECORD:
+                rec = bytes(buf[:FAN_RECORD])
+                del buf[:FAN_RECORD]
+                conn.sendall(rec)
+                magic, who, seq, length, crc = FAN_HDR.unpack_from(rec)
+                if (magic != FAN_MAGIC or who >= procs or seq >= records
+                        or length != FAN_RECORD - FAN_HDR.size
+                        or zlib.crc32(rec[FAN_HDR.size:]) != crc):
+                    broken += 1
+                elif (who, seq) in seen:
+                    again += 1
+                else:
+                    seen.add((who, seq))
+                    good += 1
+        return dict(good=good, again=again, broken=broken, want=want)
+
+    def clients(self, procs, rounds):
+        """The server the clients come to: each is echoed its line, and
+        closed."""
+        srv = self.clients_srv
+        srv.settimeout(self.timeout)
+        came = 0
+        for round_no in range(rounds):
+            conns = []
+            for i in range(procs):
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    raise Failure(f"round {round_no}: {i} of {procs} connections came, "
+                                  f"then none for {self.timeout:.0f} s")
+                conns.append(conn)
+            for conn in conns:
+                conn.settimeout(self.timeout)
+                line = bytearray()
+                while not line.endswith(b"\n"):
+                    chunk = conn.recv(256)
+                    if not chunk:
+                        break
+                    line += chunk
+                conn.sendall(bytes(line))
+                conn.close()
+                came += 1
+        return came
+
+
+class Console:
+    """A machine started with `cmd`, on its serial console.  A thread of its
+    own keeps reading the console, so that nothing is lost while the host is
+    busy with its end of the exchange."""
+
+    def __init__(self, cmd):
+        self.master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        self.proc = subprocess.Popen(
+            cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True
+        )
+        os.close(slave_fd)
+        self.chunks = []
+        self.lock = threading.Lock()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        while True:
+            rlist, _, _ = select.select([self.master_fd], [], [])
+            if not rlist:
+                continue
+            try:
+                chunk = os.read(self.master_fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self.lock:
+                self.chunks.append(chunk.decode("utf-8", errors="replace"))
+
+    def text(self, start=0):
+        """The console so far, from `start` on."""
+        with self.lock:
+            return "".join(self.chunks)[start:]
+
+    def send(self, line):
+        for ch in (line + "\n").encode("utf-8"):
+            try:
+                os.write(self.master_fd, bytes([ch]))
+            except OSError as e:
+                raise Failure(f"the machine is gone: {e}")
+            time.sleep(0.001)
+
+    def read_until(self, patterns, timeout, start=0):
+        """Waits until every pattern is in the console from `start` on.  A
+        panic or a machine that goes away ends the wait."""
+        deadline = time.monotonic() + timeout
+        while True:
+            text = self.text(start)
+            if "[KERNEL PANIC]" in text:
+                raise Failure(f"the kernel panicked:\n{text[-2000:]}")
+            if all(p.search(text) for p in patterns):
+                return text
+            if self.proc.poll() is not None:
+                raise Failure(f"the machine went away (exit {self.proc.returncode}):\n{text[-2000:]}")
+            if time.monotonic() > deadline:
+                names = " and ".join(p.pattern for p in patterns)
+                raise Failure(f"{timeout:.0f} s, and not {names}:\n{text[-2000:]}")
+            time.sleep(0.05)
+
+    def wait_exit(self, timeout=15.0):
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise Failure(f"the machine did not power off in {timeout:.0f} s")
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        try:
+            os.close(self.master_fd)
+        except OSError:
+            pass
+
+
+# What netstress says: a line of its name, and then either its counts or what
+# went wrong
+SAID = re.compile(r"netstress: ([a-z]+)([^\r\n]*)")
+COUNT = {
+    "echo": re.compile(r" (\d+) bytes in (\d+) pieces$"),
+    "sink": re.compile(r" (\d+) bytes crc ([0-9a-f]{8})$"),
+    "udp": re.compile(r" (\d+) records, (\d+) again, (\d+) broken, (\d+) stray, (\d+) lost$"),
+    "fanout": re.compile(r" (\d+) records by (\d+) processes, (\d+) came back$"),
+    "clients": re.compile(r" (\d+) rounds of (\d+): (\d+) failed of (\d+)$"),
+}
+
+
+def said_since(sess, start):
+    """The lines of netstress on the console from `start` on, as its mode and
+    what follows the name.  A line still on its way is left out: the console
+    comes in pieces, a piece ends anywhere, and half of a count is no count."""
+    text = sess.text(start)
+    whole = text[:text.rfind("\n") + 1]
+    return [(m.group(1), m.group(2)) for m in SAID.finditer(whole)]
+
+
+def went_wrong(lines):
+    """The first line of netstress that is not a count, if there is one."""
+    for mode, rest in lines:
+        if mode not in COUNT or not COUNT[mode].search(rest):
+            return f"netstress {mode}{rest}"
+    return None
+
+
+PROMPT = re.compile(r"malix:/# ")
+
+
+def console_state(sess, start):
+    """For a phase that did not end: whether the console still answers, and
+    its last lines."""
+    mark = len(sess.text())
+    sess.send("")
+    try:
+        sess.read_until([PROMPT], timeout=3.0, start=mark)
+        answers = "still answers"
+    except Failure:
+        answers = "does not answer any more"
+    return f"the console {answers}; its last lines:\n{sess.text(start)[-700:]}"
+
+
+def while_watching(sess, start, work, timeout):
+    """Runs work() with the console watched from `start` on: a line of
+    netstress that is not a count, or a panic, ends the wait.  The phase
+    holds no longer than `timeout` either way."""
+    done = threading.Event()
+    outcome = {}
+
+    def run():
+        try:
+            outcome["result"] = work()
+        except (Failure, OSError) as e:
+            outcome["error"] = e
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    while not done.wait(0.05):
+        wrong = went_wrong(said_since(sess, start))
+        if wrong is None and "[KERNEL PANIC]" in sess.text(start):
+            wrong = "the kernel panicked:\n" + sess.text(start)[-1500:]
+        if wrong is not None:
+            raise Failure(wrong)
+        if time.monotonic() > deadline:
+            raise Failure(f"the phase did not end in {timeout:.0f} s: "
+                          f"{console_state(sess, start)}")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
+def read_count(sess, mode, timeout, start):
+    """The counts of netstress's line for `mode`, from the console."""
+    deadline = time.monotonic() + timeout
+    while True:
+        for said_mode, rest in said_since(sess, start):
+            if said_mode != mode:
+                continue
+            m = COUNT[mode].search(rest)
+            if m:
+                return m.groups()
+            raise Failure(f"netstress {mode}{rest}")
+        if "[KERNEL PANIC]" in sess.text(start):
+            raise Failure("the kernel panicked:\n" + sess.text(start)[-1500:])
+        if time.monotonic() > deadline:
+            raise Failure(f"no count from netstress {mode} in {timeout:.0f} s:\n{sess.text(start)[-1500:]}")
+        time.sleep(0.05)
+
+
+def qemu(kernel_elf, ncpus, dump=None):
+    """QEMU with the kernel, `ncpus` CPUs and a user network, whose gateway
+    is the host."""
+    cmd = [
+        "qemu-system-aarch64",
+        "-M", "virt,gic-version=2",
+        "-cpu", "cortex-a53",
+        "-m", "128M",
+        "-smp", str(ncpus),
+        "-nographic",
+        "-monitor", "none",
+        "-netdev", "user,id=net0",
+        "-device", "virtio-net-device,netdev=net0",
+        "-kernel", kernel_elf,
+    ]
+    if dump:
+        # everything that crossed, in the format of tcpdump
+        cmd += ["-object", f"filter-dump,id=dump0,netdev=net0,file={dump}"]
+    return Console(cmd)
+
+
+def phase_tcp(sess, partner, seconds, timeout):
+    """The echo and the sink at once: the guest's numbers are the host's."""
+    start = len(sess.text())
+    sess.send(f"netstress echo {partner.host} {partner.echo_port} {PIECE} &")
+    sess.send(f"netstress sink {partner.host} {partner.sink_port} &")
+    try:
+        sent = while_watching(sess, start, lambda: partner.tcp_both_ways(seconds),
+                              seconds + 2 * timeout)
+    except Failure as e:
+        if "did not end in time" in str(e):
+            raise Failure(f"{e}; {console_state(sess, start)}")
+        raise
+    echo_bytes, pieces = read_count(sess, "echo", timeout, start)
+    sink_bytes, sink_crc = read_count(sess, "sink", timeout, start)
+    check(int(echo_bytes) == sent["echo_bytes"],
+          f"the guest echoed {echo_bytes} bytes, and {sent['echo_bytes']} went to it")
+    check(int(sink_bytes) == sent["sink_bytes"],
+          f"the sink took {sink_bytes} bytes, and {sent['sink_bytes']} went to it")
+    check(sink_crc == f"{sent['sink_crc']:08x}",
+          f"the sink summed {sink_crc}, and the host {sent['sink_crc']:08x}")
+    return (f"echo {sent['echo_bytes']} bytes, {sent['echo_bursts']} bursts lock-step, "
+            f"in {pieces} pieces; the sink took {sent['sink_bytes']} bytes whole")
+
+
+def phase_udp(sess, partner, count, timeout):
+    """Numbered records: none twice, none broken, none lost."""
+    start = len(sess.text())
+    sess.send(f"netstress udp {partner.host} {partner.udp_port} &")
+    sent = while_watching(sess, start, lambda: partner.udp_records(count), timeout)
+    good, again, broken, stray, lost = (int(x) for x in read_count(sess, "udp", timeout, start))
+    check(again == 0, f"{again} records came twice, of {sent}")
+    check(broken == 0, f"{broken} records came broken, of {sent}")
+    check(stray == 0, f"{stray} bytes came that belong to no record, of {sent} records")
+    check(lost == 0, f"{lost} records did not come, of {sent}")
+    check(good == sent, f"{good} records came, and {sent} went")
+    return f"{sent} records over UDP: none twice, none broken, none lost"
+
+
+def gateway_of(boot):
+    """Where the boot says the gateway of the network is, which under a NAT
+    is the host.  None when the boot names none."""
+    m = re.search(r"DHCP lease \S+/\S+ gw (\d+\.\d+\.\d+\.\d+)", boot)
+    return m.group(1) if m else None
+
+
+def phase_fanout(sess, partner, procs, records, timeout):
+    """Several processes on one socket at once: each record once, and whole."""
+    start = len(sess.text())
+    sess.send(f"netstress fanout {partner.host} {partner.fanout_port} {procs} {records} &")
+    got = while_watching(sess, start, lambda: partner.fanout(procs, records), timeout)
+    total, each, back = (int(x) for x in read_count(sess, "fanout", timeout, start))
+    check(got["broken"] == 0, f"{got['broken']} records came broken, of {got['want']}")
+    check(got["again"] == 0, f"{got['again']} records came twice, of {got['want']}")
+    check(got["good"] == got["want"], f"{got['good']} records came once, and {got['want']} went")
+    check(back == total == got["want"],
+          f"the guest had {back} of {total} back, and the host echoed {got['want']}")
+    return f"{each} processes sent {total} records on one socket: each came once, and whole"
+
+
+def phase_clients(sess, partner, procs, rounds, timeout):
+    """Several processes connecting at once, round after round."""
+    start = len(sess.text())
+    sess.send(f"netstress clients {partner.host} {partner.clients_port} {procs} {rounds} &")
+    came = while_watching(sess, start, lambda: partner.clients(procs, rounds), timeout)
+    did, each, failed, tried = (int(x) for x in read_count(sess, "clients", timeout, start))
+    check(failed == 0 and tried == procs * rounds,
+          f"{failed} of {tried} connections failed ({did} rounds of {each})")
+    check(came == tried, f"the host took {came} connections, and the guest made {tried}")
+    return f"{did} rounds of {each} connecting at once: {came} connections, each echoed its line"
+
+
+def run_on(sess, cpus, args):
+    """Every phase on a machine that is starting, and its poweroff.  True
+    when all held.  With no `host` given, the gateway of the boot is the
+    host."""
+    ok = True
+    try:
+        print(f"[net-stress] The machine starts, with {cpus} CPUs and a network...")
+        boot = sess.read_until([re.compile(r"malix:/# ")], timeout=40.0)
+        if cpus > 1:
+            check(f"[smp]  {cpus} CPUs online" in boot, f"not {cpus} CPUs online:\n{boot[-1500:]}")
+        check("[net]  virtio-net ready" in boot, f"no network:\n{boot[-1500:]}")
+        check("[net]  DHCP lease" in boot, f"no lease from the network's server:\n{boot[-1500:]}")
+        host = args.host or gateway_of(boot)
+        check(host is not None, f"the boot names no gateway, and none was given:\n{boot[-1500:]}")
+        print(f"[pass] {cpus} CPUs online, the network ready, the host at {host}")
+        partner = Partner(host, listen_on=args.listen_on, pace=args.pace, timeout=args.timeout)
+        partner.open()
+
+        phases = [
+            ("echo", "echo and sink at once",
+             lambda: phase_tcp(sess, partner, args.seconds, args.timeout)),
+            ("records", "records over UDP",
+             lambda: phase_udp(sess, partner, args.records, args.timeout)),
+            ("fanout", "processes on one socket",
+             lambda: phase_fanout(sess, partner, args.procs, args.fanout_records, args.timeout)),
+            ("clients", "processes connecting at once",
+             lambda: phase_clients(sess, partner, args.procs, args.rounds, args.timeout)),
+        ]
+        for key, name, run in phases:
+            if args.only and args.only != key:
+                continue
+            try:
+                print(f"[pass] {cpus} CPUs, {name}: {run()}")
+            except (Failure, OSError) as e:
+                ok = False
+                print(f"[fail] {cpus} CPUs, {name}: {e}", file=sys.stderr)
+                if args.diagnose:
+                    print(f"[console] ...{sess.text()[-1200:]}", file=sys.stderr)
+                if not args.diagnose:
+                    break
+
+        if ok or args.diagnose:
+            sess.send("poweroff")
+            rc = sess.wait_exit()
+            check(rc == 0, f"the machine left with {rc}")
+            check("[KERNEL PANIC]" not in sess.text(), "the kernel panicked")
+            print(f"[pass] {cpus} CPUs: clean poweroff")
+    finally:
+        sess.close()
+        partner.close()
+    return ok
+
+
+def run_once(kernel_elf, cpus, args):
+    """One boot of QEMU."""
+    sess = qemu(kernel_elf, cpus, dump=args.dump)
+    try:
+        return run_on(sess, cpus, args)
+    finally:
+        sess.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("kernel_elf")
+    ap.add_argument("--host", default="10.0.2.2", help="where the guest finds the host")
+    ap.add_argument("--listen-on", default="127.0.0.1", help="the address the servers of the host take")
+    ap.add_argument("--pace", type=float, default=1.0, help="what the sleeps are multiplied by")
+    ap.add_argument("--seconds", type=float, default=6.0, help="how long the echo goes")
+    ap.add_argument("--records", type=int, default=2000, help="how many records go over UDP")
+    ap.add_argument("--procs", type=int, default=4, help="how many processes share a socket or connect at once")
+    ap.add_argument("--fanout-records", type=int, default=250, help="how many records each of them sends")
+    ap.add_argument("--rounds", type=int, default=60, help="how many rounds of connections go")
+    ap.add_argument("--timeout", type=float, default=60.0, help="how long a wait may be")
+    ap.add_argument("--diagnose", action="store_true", help="go on after a phase that did not hold")
+    ap.add_argument("--only", choices=["echo", "records", "fanout", "clients"],
+                    help="one phase on its own")
+    ap.add_argument("--dump", help="write what crossed the network to this file, as tcpdump does")
+    ap.add_argument("--cpus", type=int, nargs="*", default=[2, 4], help="the boots to make")
+    args = ap.parse_args()
+
+    if not os.path.exists(args.kernel_elf):
+        print(f"error: kernel binary not found: {args.kernel_elf}", file=sys.stderr)
+        return 2
+
+    rc = 0
+    for cpus in args.cpus:
+        if not run_once(args.kernel_elf, cpus, args):
+            rc = 1
+            if not args.diagnose:
+                break
+    if rc == 0:
+        print("\nAll network stress tests passed!")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

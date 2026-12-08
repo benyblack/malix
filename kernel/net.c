@@ -7,11 +7,18 @@
 #include "pci.h"
 #include "poll.h"
 #include "proc.h"
+#include "smp.h"
 #include "spinlock.h"
 #include "timer.h"
 #include "virtio_net.h"
 
 static struct spinlock net_lock = SPINLOCK_INIT;
+
+/* True while the CPU this runs on holds net_lock: each way of taking it
+ * says which CPU did. */
+static bool net_lock_held_by_me(void) {
+    return net_lock.owner_cpu == (int)smp_cpu_id();
+}
 
 /* Default QEMU user-mode SLIRP IPv4 config (fallback when DHCP is unavailable) */
 #define NET_LOCAL_IP    IPV4_ADDR(10, 0, 2, 15)
@@ -205,14 +212,14 @@ static uint16_t         ephemeral_port = 49152;
 static uint32_t         tcp_isn = 0x10203040U;
 
 /* Pending DHCP replies (filled from RX path, consumed by the DHCP client) */
-static uint8_t  dhcp_rx_buf[384];
+/* A reply comes no smaller than a BOOTP packet, 548 bytes: servers pad it
+ * to that.  The buffer held 384, and every reply of QEMU's server was
+ * dropped over it, so each boot there waited out two timeouts and took the
+ * address of the fallback. */
+static uint8_t  dhcp_rx_buf[548];
 static uint32_t dhcp_rx_len;
 static int      dhcp_chan;
 static bool     dhcp_active;
-
-/* Set while a frame is being received, with net_lock held: an answer made
- * to it must not wait for an address (arp_resolve) */
-static bool     net_in_rx;
 
 static uint64_t net_now_ms(void) {
     uint64_t freq = 0, cnt = 0;
@@ -224,11 +231,16 @@ static uint64_t net_now_ms(void) {
     return timer_uptime_ms();
 }
 
-/* Ping wait state */
-static bool     ping_waiting;
-static uint16_t ping_expect_id;
-static uint16_t ping_expect_seq;
-static bool     ping_got_reply;
+/* The echo replies that came, the last PING_REPLIES of them: a ping waits
+ * for the one with its number, and the number is the ping's process.  One
+ * expectation for the whole machine would do for one ping at a time, and
+ * two at once took each other's reply for their own. */
+#define PING_REPLIES 8U
+static struct {
+    uint16_t id;
+    uint16_t seq;
+}              ping_replies[PING_REPLIES];
+static uint32_t ping_reply_n; /* how many came, all told */
 static int      ping_chan;
 static int      arp_chan;
 
@@ -299,6 +311,7 @@ static void arp_learn(uint32_t ip, const uint8_t mac[6]) {
     proc_wakeup(&arp_chan);
 }
 
+/* net_lock held */
 static bool arp_lookup(uint32_t ip, uint8_t mac_out[6]) {
     for (int i = 0; i < ARP_CACHE_CAP; i++) {
         if (arp_cache[i].valid && arp_cache[i].ip == ip) {
@@ -307,6 +320,19 @@ static bool arp_lookup(uint32_t ip, uint8_t mac_out[6]) {
         }
     }
     return false;
+}
+
+/* The cache is read with net_lock, which arp_learn writes it under: a
+ * thread on another CPU would read an entry half replaced, the address of
+ * one host over the hardware address of another. */
+static bool arp_find(uint32_t ip, uint8_t mac_out[6]) {
+    if (net_lock_held_by_me()) {
+        return arp_lookup(ip, mac_out);
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    bool found = arp_lookup(ip, mac_out);
+    spin_unlock_irqrestore(&net_lock, daif);
+    return found;
 }
 
 static void send_arp(uint16_t oper, uint32_t target_ip, const uint8_t target_mac[6]) {
@@ -339,7 +365,7 @@ static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
     }
 
     uint32_t hop_ip = ((dst_ip & net_netmask) == (my_ip & net_netmask)) ? dst_ip : net_gateway;
-    if (arp_lookup(hop_ip, mac_out)) {
+    if (arp_find(hop_ip, mac_out)) {
         return true;
     }
 
@@ -348,7 +374,7 @@ static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
      * frames under the lock it holds, for a tick that never comes to end
      * it.  The address is asked for and the answer is dropped: the next
      * packet finds the address, or asks again. */
-    if (net_in_rx) {
+    if (net_lock_held_by_me()) {
         send_arp(1, hop_ip, bcast);
         return false;
     }
@@ -358,7 +384,7 @@ static bool arp_resolve(uint32_t dst_ip, uint8_t mac_out[6]) {
         uint64_t deadline = timer_ticks() + 25; /* 250 ms */
         while (timer_ticks() < deadline) {
             virtio_net_poll();
-            if (arp_lookup(hop_ip, mac_out)) {
+            if (arp_find(hop_ip, mac_out)) {
                 return true;
             }
             if (proc_current()) {
@@ -374,6 +400,12 @@ static void handle_udp(uint32_t src_ip, const uint8_t *pkt, size_t len,
                        const struct ipv4_hdr *orig_ip);
 static void handle_icmp(uint32_t src_ip, const uint8_t *pkt, size_t len);
 
+/* Whether a packet to this address is dealt with here and now, and never
+ * reaches the wire: send_ipv4 hands it to the handlers itself */
+static bool send_stays_here(uint32_t dst_ip) {
+    return dst_ip == my_ip || dst_ip == IPV4_ADDR(127, 0, 0, 1);
+}
+
 static int send_ipv4(uint32_t dst_ip, uint8_t proto, const void *payload, size_t plen) {
     if (!virtio_net_present() || plen > 1480U) {
         return -EINVAL;
@@ -384,7 +416,7 @@ static int send_ipv4(uint32_t dst_ip, uint8_t proto, const void *payload, size_t
      * to 127.0.0.1 only accepts replies from 127.0.0.1).  The recursion
      * terminates: ACKs and echo replies elicit no further reply.  Callers
      * may hold net_lock; the handlers do not re-acquire it. */
-    if ((dst_ip == my_ip || dst_ip == IPV4_ADDR(127, 0, 0, 1)) &&
+    if (send_stays_here(dst_ip) &&
         (proto == IP_PROTO_TCP || proto == IP_PROTO_UDP || proto == IP_PROTO_ICMP)) {
         uint32_t src = (dst_ip == IPV4_ADDR(127, 0, 0, 1)) ? IPV4_ADDR(127, 0, 0, 1) : my_ip;
         if (proto == IP_PROTO_TCP) {
@@ -433,6 +465,27 @@ static int send_ipv4(uint32_t dst_ip, uint8_t proto, const void *payload, size_t
     return virtio_net_tx(frame, sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + plen);
 }
 
+/* What a thread sends goes with net_lock held, the way a frame in hand is
+ * answered: the handlers of the stack run under it, and when the other end
+ * is on this machine a send walks straight into them.  Nothing waits under
+ * the lock, so the address of the far end is had before it is taken: under
+ * the lock it could only be asked for, and the answer dropped. */
+static bool arp_ready(uint32_t dst_ip) {
+    uint8_t mac[6];
+    return send_stays_here(dst_ip) || arp_resolve(dst_ip, mac);
+}
+
+static int send_from_thread(uint32_t dst_ip, uint8_t proto, const void *payload, size_t plen) {
+    if (!arp_ready(dst_ip)) {
+        return -EIO;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    int rc = send_ipv4(dst_ip, proto, payload, plen);
+    spin_unlock_irqrestore(&net_lock, daif);
+    return rc;
+}
+
+/* net_lock held by the caller */
 static int tcp_send_seg(uint32_t dst_ip, uint16_t sport, uint16_t dport,
                         uint32_t seq, uint32_t ack, uint8_t flags,
                         const void *data, size_t len) {
@@ -457,6 +510,20 @@ static int tcp_send_seg(uint32_t dst_ip, uint16_t sport, uint16_t dport,
     size_t total = sizeof(struct tcp_hdr) + len;
     th->checksum = htons(transport_checksum(my_ip, dst_ip, IP_PROTO_TCP, seg, total));
     return send_ipv4(dst_ip, IP_PROTO_TCP, seg, total);
+}
+
+/* A thread's segment: the address had first, then the segment under
+ * net_lock (the note at arp_ready) */
+static int tcp_send_from_thread(uint32_t dst_ip, uint16_t sport, uint16_t dport,
+                                uint32_t seq, uint32_t ack, uint8_t flags,
+                                const void *data, size_t len) {
+    if (!arp_ready(dst_ip)) {
+        return -EIO;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    int rc = tcp_send_seg(dst_ip, sport, dport, seq, ack, flags, data, len);
+    spin_unlock_irqrestore(&net_lock, daif);
+    return rc;
 }
 
 static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
@@ -569,10 +636,10 @@ static void handle_icmp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
         rh->checksum = htons(checksum16(reply, len, 0));
         send_ipv4(src_ip, IP_PROTO_ICMP, reply, len);
     } else if (ih->type == 0 && ih->code == 0) {
-        if (ping_waiting && ntohs(ih->id) == ping_expect_id && ntohs(ih->seq) == ping_expect_seq) {
-            ping_got_reply = true;
-            proc_wakeup(&ping_chan);
-        }
+        ping_replies[ping_reply_n % PING_REPLIES].id  = ntohs(ih->id);
+        ping_replies[ping_reply_n % PING_REPLIES].seq = ntohs(ih->seq);
+        ping_reply_n++;
+        proc_wakeup(&ping_chan);
     } else if (ih->type == 3 && len >= 8U + 20U + sizeof(struct udp_hdr)) {
         /* Destination unreachable (port closed, usually): the datagram that
          * triggered it is quoted after the 8-byte header.  Report the error
@@ -790,19 +857,11 @@ static void handle_tcp(uint32_t src_ip, const uint8_t *pkt, size_t len) {
     }
 }
 
-/* The frame is dealt with: the lock is let go, and with it the mark that an
- * answer to the frame must not wait for an address */
-static void net_rx_done(uint64_t daif) {
-    net_in_rx = false;
-    spin_unlock_irqrestore(&net_lock, daif);
-}
-
 void net_rx_frame(const uint8_t *frame, size_t len) {
     if (len < sizeof(struct eth_hdr)) {
         return;
     }
     uint64_t daif = spin_lock_irqsave(&net_lock);
-    net_in_rx = true;
     const struct eth_hdr *eth = (const struct eth_hdr *)frame;
     uint16_t etype = ntohs(eth->ethertype);
     const uint8_t *payload = frame + sizeof(struct eth_hdr);
@@ -810,23 +869,23 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
 
     if (etype == ETH_TYPE_ARP) {
         handle_arp(payload, plen);
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     if (etype != ETH_TYPE_IPV4 || plen < sizeof(struct ipv4_hdr)) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
     const struct ipv4_hdr *ip = (const struct ipv4_hdr *)payload;
     uint32_t ihl = (uint32_t)(ip->ver_ihl & 0x0FU) * 4U;
     if ((ip->ver_ihl >> 4) != 4 || ihl < sizeof(struct ipv4_hdr) || ihl > plen) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
     uint16_t ip_len = ntohs(ip->total_len);
     if (ip_len < ihl || ip_len > plen) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
@@ -835,7 +894,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
     arp_learn(src_ip, eth->src);
 
     if (dst_ip != my_ip && dst_ip != 0xFFFFFFFFU && !dhcp_active) {
-        net_rx_done(daif);
+        spin_unlock_irqrestore(&net_lock, daif);
         return;
     }
 
@@ -850,7 +909,7 @@ void net_rx_frame(const uint8_t *frame, size_t len) {
         handle_udp(src_ip, l4, l4_len, ip);
     }
     net_reap_closed();
-    net_rx_done(daif);
+    spin_unlock_irqrestore(&net_lock, daif);
 }
 
 /* Parse a DHCP reply; returns the message type (0 on malformed/xid mismatch) */
@@ -1089,6 +1148,18 @@ void net_init(void) {
     }
 }
 
+/* Whether the reply with this number came since the `seen`-th reply:
+ * net_lock held */
+static bool ping_came(uint16_t id, uint16_t seq, uint32_t seen) {
+    uint32_t oldest = ping_reply_n > PING_REPLIES ? ping_reply_n - PING_REPLIES : 0;
+    for (uint32_t i = seen > oldest ? seen : oldest; i < ping_reply_n; i++) {
+        if (ping_replies[i % PING_REPLIES].id == id && ping_replies[i % PING_REPLIES].seq == seq) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out) {
     if (!virtio_net_present()) {
         return -EIO;
@@ -1099,41 +1170,45 @@ int net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out) {
     ih->type     = 8; /* Echo Request */
     ih->code     = 0;
     ih->checksum = 0;
-    ih->id       = htons(0x4D58U); /* "MX" */
+    /* The number of the ping is its process and its count: a reply is then
+     * the reply to one ping, whoever else is pinging */
+    struct proc *me = proc_current();
+    uint16_t id = (uint16_t)(me ? me->pid : 0);
+    ih->id       = htons(id);
     ih->seq      = htons(seq);
     for (int i = 0; i < 32; i++) {
         pkt[sizeof(struct icmp_hdr) + i] = (uint8_t)(0x41 + (i % 26));
     }
     ih->checksum = htons(checksum16(pkt, sizeof(pkt), 0));
 
-    ping_expect_id  = 0x4D58U;
-    ping_expect_seq = seq;
-    ping_got_reply  = false;
-    ping_waiting    = true;
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    uint32_t seen = ping_reply_n; /* the replies before this request are not its */
+    spin_unlock_irqrestore(&net_lock, daif);
 
     uint64_t t0 = timer_uptime_ms();
-    int rc = send_ipv4(dst_ip, IP_PROTO_ICMP, pkt, sizeof(pkt));
+    int rc = send_from_thread(dst_ip, IP_PROTO_ICMP, pkt, sizeof(pkt));
     if (rc < 0) {
-        ping_waiting = false;
         return rc;
     }
 
+    bool got = false;
     uint64_t deadline = timer_ticks() + 200; /* 2 s timeout */
-    while (!ping_got_reply && timer_ticks() < deadline) {
+    while (timer_ticks() < deadline) {
         virtio_net_poll();
-        if (ping_got_reply) {
+        daif = spin_lock_irqsave(&net_lock);
+        got = ping_came(id, seq, seen);
+        spin_unlock_irqrestore(&net_lock, daif);
+        if (got) {
             break;
         }
         struct proc *p = proc_current();
         if (p && sig_actionable_mask(p) != 0) {
-            ping_waiting = false;
             return -EINTR;
         }
         proc_sleep_ticks(1);
     }
 
-    ping_waiting = false;
-    if (!ping_got_reply) {
+    if (!got) {
         return -EAGAIN;
     }
     if (rtt_ms_out) {
@@ -1175,7 +1250,6 @@ void sock_close(struct socket *s) {
     if (!s) {
         return;
     }
-    bool send_fin = false;
     uint32_t rip = 0, snd_nxt = 0, rcv_nxt = 0;
     uint16_t lport = 0, rport = 0;
 
@@ -1186,7 +1260,6 @@ void sock_close(struct socket *s) {
     }
     if (s->type == SOCK_STREAM &&
         (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT)) {
-        send_fin = true;
         rip = s->remote_ip;
         lport = s->local_port;
         rport = s->remote_port;
@@ -1203,7 +1276,7 @@ void sock_close(struct socket *s) {
         s->state = (s->state == TCP_CLOSE_WAIT) ? TCP_TIME_WAIT : TCP_FIN_WAIT;
         s->rx_rpos = s->rx_wpos; /* unread data goes with the descriptor */
         spin_unlock_irqrestore(&net_lock, daif);
-        tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
+        tcp_send_from_thread(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
         return;
     }
     /* A listener takes its unanswered connections with it: they have no
@@ -1253,9 +1326,6 @@ void sock_close(struct socket *s) {
         proc_wakeup(orphans[i]);
     }
 
-    if (send_fin) {
-        tcp_send_seg(rip, lport, rport, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, NULL, 0);
-    }
     if (rx_buf) {
         kfree(rx_buf);
     }
@@ -1684,7 +1754,9 @@ int sock_netlink_bind(struct socket *s, uint32_t pid, uint32_t fallback_pid) {
     if (!s || s->type != SOCK_NETLINK) {
         return -ENOTSOCK;
     }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
     s->nl_pid = pid ? pid : fallback_pid;
+    spin_unlock_irqrestore(&net_lock, daif);
     return 0;
 }
 
@@ -1706,13 +1778,9 @@ int sock_shutdown(struct socket *s, int how) {
     return 0;
 }
 
-int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
-    if (!s || !s->used || dst_port == 0 || s->type == SOCK_NETLINK) {
-        return -EINVAL;
-    }
-    if (dst_ip == 0) {
-        dst_ip = IPV4_ADDR(127, 0, 0, 1); /* INADDR_ANY means "this host" */
-    }
+/* Gives a socket still in use a port of its own if it has none, and names
+ * the peer: net_lock held */
+static void connect_records_peer(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
     if (s->local_port == 0) {
         s->local_port = ephemeral_port++;
         if (ephemeral_port < 49152) ephemeral_port = 49152;
@@ -1720,11 +1788,41 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
     s->local_ip    = my_ip;
     s->remote_ip   = dst_ip;
     s->remote_port = dst_port;
+}
+
+int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
+    if (!s || !s->used || dst_port == 0 || s->type == SOCK_NETLINK) {
+        return -EINVAL;
+    }
+    if (dst_ip == 0) {
+        dst_ip = IPV4_ADDR(127, 0, 0, 1); /* INADDR_ANY means "this host" */
+    }
 
     if (s->type == SOCK_DGRAM) {
-        s->state = TCP_ESTABLISHED;
-        return 0;
+        uint64_t daif = spin_lock_irqsave(&net_lock);
+        int rc = -EINVAL;
+        if (s->used) {
+            connect_records_peer(s, dst_ip, dst_port);
+            s->state = TCP_ESTABLISHED;
+            rc = 0;
+        }
+        spin_unlock_irqrestore(&net_lock, daif);
+        return rc;
     }
+
+    /* The SYN goes under net_lock, the address had before: two processes
+     * connecting at once took the same port of the range set aside, and a
+     * loopback peer answers inside tcp_send_seg, and must find the socket
+     * waiting. */
+    if (!arp_ready(dst_ip)) {
+        return -EIO;
+    }
+    uint64_t daif = spin_lock_irqsave(&net_lock);
+    if (!s->used) {
+        spin_unlock_irqrestore(&net_lock, daif);
+        return -EINVAL;
+    }
+    connect_records_peer(s, dst_ip, dst_port);
 
     /* The SYN consumes a sequence number: advance before sending, since a
      * loopback peer answers synchronously inside tcp_send_seg() and would
@@ -1739,6 +1837,9 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
     int rc = tcp_send_seg(dst_ip, s->local_port, dst_port, iss, 0, TCP_SYN, NULL, 0);
     if (rc < 0) {
         s->state = TCP_CLOSED;
+    }
+    spin_unlock_irqrestore(&net_lock, daif);
+    if (rc < 0) {
         return rc;
     }
 
@@ -1755,11 +1856,13 @@ int sock_connect(struct socket *s, uint32_t dst_ip, uint16_t dst_port) {
         proc_sleep_ticks(1);
     }
 
-    if (s->state != TCP_ESTABLISHED) {
+    daif = spin_lock_irqsave(&net_lock);
+    bool established = (s->used && s->state == TCP_ESTABLISHED);
+    if (!established) {
         s->state = TCP_CLOSED;
-        return -EIO;
     }
-    return 0;
+    spin_unlock_irqrestore(&net_lock, daif);
+    return established ? 0 : -EIO;
 }
 
 ssize_t sock_send_nb(struct socket *s, const void *buf, size_t len) {
@@ -1825,37 +1928,56 @@ static ssize_t sock_send_internal(struct socket *s, const void *buf, size_t len,
         return netlink_send(s, buf, len);
     }
     if (s->type == SOCK_DGRAM) {
-        if (s->reset) {
-            s->reset = false;
+        uint64_t daif = spin_lock_irqsave(&net_lock);
+        uint16_t sport = s->local_port, dport = s->remote_port;
+        uint32_t dst = s->remote_ip;
+        bool refused = s->reset;
+        s->reset = false;
+        spin_unlock_irqrestore(&net_lock, daif);
+        if (refused) {
             return -ECONNREFUSED; /* ICMP port unreachable came back */
         }
         if (len > 1400U) len = 1400U;
         uint8_t pkt[sizeof(struct udp_hdr) + 1400U];
         struct udp_hdr *uh = (struct udp_hdr *)pkt;
-        uh->src_port = htons(s->local_port);
-        uh->dst_port = htons(s->remote_port);
+        uh->src_port = htons(sport);
+        uh->dst_port = htons(dport);
         uh->len      = htons((uint16_t)(sizeof(struct udp_hdr) + len));
         uh->checksum = 0;
         memcpy(pkt + sizeof(struct udp_hdr), buf, len);
-        int rc = send_ipv4(s->remote_ip, IP_PROTO_UDP, pkt, sizeof(struct udp_hdr) + len);
+        int rc = send_from_thread(dst, IP_PROTO_UDP, pkt, sizeof(struct udp_hdr) + len);
         return rc < 0 ? rc : (ssize_t)len;
     }
     if (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) {
         return -EPIPE;
     }
+    if (!arp_ready(s->remote_ip)) {
+        return -EIO;
+    }
 
+    /* Under the lock a segment takes its number, goes, and counts it.  Two
+     * processes sending on one socket at once used to take the same number,
+     * and their segments interleaved into one stream at the other end. */
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
         size_t chunk = len - sent;
         if (chunk > 1400U) chunk = 1400U;
+        uint64_t daif = spin_lock_irqsave(&net_lock);
+        if (!s->used || (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT)) {
+            spin_unlock_irqrestore(&net_lock, daif);
+            return sent > 0 ? (ssize_t)sent : -EPIPE;
+        }
         int rc = tcp_send_seg(s->remote_ip, s->local_port, s->remote_port,
                               s->snd_nxt, s->rcv_nxt, TCP_PSH | TCP_ACK,
                               p + sent, chunk);
+        if (rc == 0) {
+            s->snd_nxt += (uint32_t)chunk;
+        }
+        spin_unlock_irqrestore(&net_lock, daif);
         if (rc < 0) {
             return sent > 0 ? (ssize_t)sent : rc;
         }
-        s->snd_nxt += (uint32_t)chunk;
         sent += chunk;
     }
     return (ssize_t)sent;
@@ -1881,9 +2003,13 @@ static ssize_t sock_recv_internal(struct socket *s, void *buf, size_t len,
     for (;;) {
         if (s->type != SOCK_UNIX) {
             virtio_net_poll();
-            net_reap_closed();
         }
         uint64_t daif = spin_lock_irqsave(&net_lock);
+        if (s->type != SOCK_UNIX) {
+            /* Under the lock, as the receive path reaps: two CPUs retiring
+             * one socket at once would free its buffer twice */
+            net_reap_closed();
+        }
         if (!s->used) {
             spin_unlock_irqrestore(&net_lock, daif);
             return -EBADF;

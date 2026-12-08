@@ -4,6 +4,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "net.h"
+#include "spinlock.h"
 #include "virtio.h"
 
 #define VIRTIO_NET_F_MTU    (1UL << 3)
@@ -25,6 +26,20 @@ struct virtio_net_hdr_v1 {
     uint16_t num_buffers;
 } __attribute__((packed));
 
+/* Each queue is one CPU's at a time.  The interrupts of the devices come to
+ * CPU 0, whose handler polls the frames that came and acknowledges each
+ * segment of TCP in it; a thread on another CPU sends, or polls for what it
+ * waits for, at the same time, over the same descriptors and the same page.
+ * So each waits here for the one inside to be done, as the block driver does.
+ *
+ * The order of the three locks is this one's receive lock, then net_lock,
+ * then this one's transmit lock: a frame received is dealt with under
+ * net_lock, and what answers it is sent under the transmit lock.  Nothing
+ * takes an earlier one of them while it holds a later one, and so there is
+ * no circle.  So the queue of frames is never polled with net_lock held: the
+ * handler holds the receive lock while it waits for net_lock. */
+static struct spinlock net_rx_lock = SPINLOCK_INIT;
+static struct spinlock net_tx_lock = SPINLOCK_INIT;
 static struct virtio_dev *net_dev;
 static struct virtqueue   net_rxq;
 static struct virtqueue   net_txq;
@@ -62,6 +77,7 @@ void virtio_net_poll(void) {
     if (!net_ready) {
         return;
     }
+    uint64_t daif = spin_lock_irqsave(&net_rx_lock);
     uint16_t id = 0;
     uint32_t len = 0;
     uint32_t guard = 0;
@@ -77,6 +93,7 @@ void virtio_net_poll(void) {
             break;
         }
     }
+    spin_unlock_irqrestore(&net_rx_lock, daif);
 }
 
 static void net_irq_handler(void *ctx) {
@@ -154,6 +171,10 @@ int virtio_net_tx(const void *frame, size_t len) {
         return -EINVAL;
     }
 
+    /* Held to the end, the wait for the completion included: a completion
+     * that another CPU reaped would be waited for to the end of time */
+    uint64_t daif = spin_lock_irqsave(&net_tx_lock);
+
     /* Reap any completed TX descriptors */
     uint16_t id = 0;
     uint32_t ulen = 0;
@@ -166,6 +187,7 @@ int virtio_net_tx(const void *frame, size_t len) {
 
     int d = virtq_alloc_desc(&net_txq);
     if (d < 0) {
+        spin_unlock_irqrestore(&net_tx_lock, daif);
         return -EAGAIN;
     }
 
@@ -176,6 +198,7 @@ int virtio_net_tx(const void *frame, size_t len) {
 
     virtq_submit(net_dev, &net_txq, (uint16_t)d);
 
+    int rc = -EIO;
     uint64_t freq = net_read_cntfrq();
     if (freq > 0) {
         uint64_t timeout = freq / 2UL; /* 500 ms */
@@ -183,7 +206,8 @@ int virtio_net_tx(const void *frame, size_t len) {
         while ((net_read_cntpct() - start) < timeout) {
             if (virtq_poll_used(&net_txq, &id, &ulen)) {
                 virtq_free_chain(&net_txq, id);
-                return 0;
+                rc = 0;
+                goto done;
             }
             __asm__ volatile("yield" ::: "memory");
         }
@@ -191,12 +215,16 @@ int virtio_net_tx(const void *frame, size_t len) {
         for (uint32_t spin = 0; spin < 5000000U; spin++) {
             if (virtq_poll_used(&net_txq, &id, &ulen)) {
                 virtq_free_chain(&net_txq, id);
-                return 0;
+                rc = 0;
+                goto done;
             }
             __asm__ volatile("yield" ::: "memory");
         }
     }
 
     virtq_free_chain(&net_txq, (uint16_t)d);
-    return -EIO;
+
+done:
+    spin_unlock_irqrestore(&net_tx_lock, daif);
+    return rc;
 }

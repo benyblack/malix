@@ -229,9 +229,12 @@ void         proc_tick(void);
  * calling proc_wakeup, so the wakeup can never land between the condition
  * check and the sleep itself. */
 void         proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks);
-/* proc_lock discipline for sleep paths that must re-check state under the
- * scheduler lock: take/give MUST run with interrupts enabled (the swtch
- * handoff relies on intena to restore them). */
+/* proc_lock for the sleep paths that re-check state under the scheduler's
+ * lock: taken and let go with spin_lock and spin_unlock, the kinds that
+ * count the locks a CPU holds, never the raw or the irqsave kinds.  The
+ * count crosses the switch: a sleeper switches out holding the lock, the
+ * scheduler lets go of that count when the switch comes back to it, and
+ * the sleeper, resumed, lets go of the count the scheduler made. */
 void         proc_lock_take(void);
 void         proc_lock_give(void);
 /* Sleep on chan with the scheduler lock held (proc_lock_take); absolute
