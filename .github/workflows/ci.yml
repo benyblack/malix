@@ -6,6 +6,15 @@
 # arm64, because the image is built for the machine it runs on and the
 # toolchain the suites put on a disk is the container's own.  The native
 # suites, the test-vm ones, need a Mac, and are not run.
+#
+# The suites run as seven jobs at once, each on a runner of its own, and what
+# a job runs is a target of the Makefile: the rest, which is everything that
+# takes under two minutes a suite; the reference image built with
+# Debian's gcc; and the four packages of the software suite one at a time,
+# with what a build takes of the memory.  Those five builds take most of an
+# hour, all of it gcc building on the emulated machine, where a runner has no
+# hardware virtualization to offer; side by side a run is as long as its
+# longest job.  make test-all is the seven in a row.
 name: CI
 
 on:
@@ -19,33 +28,46 @@ permissions:
   contents: read
 
 # A run ends when a newer commit lands on its branch or in its pull request:
-# the suite is long, and one of a branch at a time is enough
+# one of a branch at a time is enough
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test-all:
-    name: make test-all
+  test:
+    name: make ${{ matrix.target }}
     runs-on: ubuntu-24.04-arm
-    # A run took 29 minutes on the runner the first time and 23 the second,
-    # and the same command 22 on an Apple Silicon Mac.  Three times the
-    # longer leaves room for a slower runner and a suite grown heavier, and
-    # is short of the six hours at which GitHub ends a job
-    timeout-minutes: 90
+    # The first run side by side took 21 minutes and a half, all of it its
+    # longest job, the image's build: 1194 seconds in make on the emulated
+    # machine.  Nearly three times that leaves room for a slower runner and
+    # a suite grown heavier, and is short of the six hours at which GitHub
+    # ends a job
+    timeout-minutes: 60
+    strategy:
+      # A job that fails says nothing of the others: each runs to its end
+      fail-fast: false
+      matrix:
+        target:
+          - test-quick
+          - test-gcc-build
+          - test-software-zlib
+          - test-software-lua
+          - test-software-tcc
+          - test-software-dash
+          - test-software-memory
     steps:
       - uses: actions/checkout@v7
         with:
           # Nothing here pushes, and the tree is mounted into the container
           persist-credentials: false
-      - name: make test-all
+      - name: make ${{ matrix.target }}
         run: |
           set -o pipefail
-          make test-all 2>&1 | tee "$RUNNER_TEMP/test-all.log"
+          make ${{ matrix.target }} 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: The log of the run
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: test-all-log
-          path: ${{ runner.temp }}/test-all.log
+          name: test-log-${{ matrix.target }}
+          path: ${{ runner.temp }}/test.log
           if-no-files-found: ignore

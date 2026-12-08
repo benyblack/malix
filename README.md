@@ -389,6 +389,7 @@ make test-reboot-host # Tier 4 a reboot asked of the host (reboot=host): the ker
 make test-toolchain # Tier 3 Debian's gcc, binutils, GNU make and coreutils build a program on Malix: the host's bytes
 make test-gcc-build # Tier 3 the reference image built on Malix with Debian's gcc: the host's bytes, and it boots
 make test-software # Tier 3 zlib, lua, tcc and dash built on Malix by their own build systems and run there
+make test-software-zlib # Tier 3 one package of that suite, as test-software-lua, -tcc, -dash and -memory do: CI's jobs
 make test-fdt       # Tier 4 FDT/DTB parser (virt, raspi4b, applevz)
 make test-image     # Tier 4 ARM64 Image header, EL1/EL2 boot, self-relocation
 make test-raspi4    # Tier 4 Raspberry Pi 4B 4-core QEMU boot (defaults + live DTB)
@@ -399,6 +400,7 @@ make test-vm-full   # Tier 4 native Apple Silicon VM with disk, network and GPU,
 make test-vm-net-stress # Tier 4 the network with traffic both ways at once on the native two-CPU VM
 make test-vm-install # Tier 4 Malix installs itself: make install puts the image it built on the disk, reboot boots it, in the same window
 
+make test-quick     # Every suite above that takes under two minutes: test-all without the two long ones
 make test-all       # Every suite above that runs in Docker; on an Apple Silicon Mac also test-vm, test-vm-full,
                     #   test-vm-selfhost and test-vm-install
 make clean-all      # Remove every build directory, the reference images' too
@@ -406,4 +408,4 @@ make clean-all      # Remove every build directory, the reference images' too
 
 `test-net`, `test-python` and `test-net-tcp` bind host ports (18080, 18000/18181/18182, 18197), so run them one at a time.
 
-On GitHub, every push builds Malix and runs every suite above that runs in Docker (`.github/workflows/ci.yml`): an arm64 runner builds the image from the `Dockerfile` and runs `make test-all` in it, on a clean checkout with no build directory of an earlier day in it.  The result is the check on the commit, and the badge at the top of this page is its last run on `main`.  A run took about half an hour there at the outside before the software suite joined it, most of that the one suite in which Debian's gcc builds Malix on Malix under emulation; the four packages of `make test-software`, built on Malix under emulation as well, take about twice as long as that one.  The native suites need a Mac and are not run there.
+On GitHub, every push builds Malix and runs every suite above that runs in Docker (`.github/workflows/ci.yml`): an arm64 runner builds the image from the `Dockerfile`, on a clean checkout with no build directory of an earlier day in it.  The result is the check on the commit, and the badge at the top of this page is its last run on `main`.  The suites run as seven jobs at once, on runners of their own, each a target of the Makefile: `make test-quick` is everything that takes under two minutes a suite, `make test-gcc-build` the image Debian's gcc builds on Malix, and `make test-software-zlib`, `-lua`, `-tcc`, `-dash` and `-memory` the software suite a package at a time; together they are `make test-all`.  Side by side a run took 21 minutes and a half on the runner, where the same suites in a row took 69: it is as long as its longest job, the image's build.  The five builds are gcc working on the emulated machine, where the runner has no hardware virtualization to offer.  The native suites need a Mac and are not run there.
