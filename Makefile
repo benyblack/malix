@@ -183,7 +183,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
-        mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick \
+        mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
 .SECONDARY:
@@ -299,10 +299,10 @@ test-software-zlib test-software-lua test-software-tcc test-software-dash test-s
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) $@
 
 # Every suite of make test-all but the two that are minutes of building
-# under emulation: the rest is a quarter of an hour, which a CI runs as one
-# job while those run in jobs of their own
-test-quick: docker-ensure
-	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-quick
+# under emulation; test-quick-core and test-quick-tools are its two halves,
+# which CI runs on runners of their own beside the heavy builds
+test-quick test-quick-core test-quick-tools: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) $@
 
 # A reboot asked of the host (reboot=host): the kernel says so on the
 # console and waits; with no host coming, the firmware's reset follows
@@ -671,16 +671,18 @@ test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
 # The suites of test-all, by what a run of them costs.  Everything but the
-# two that are minutes of building under emulation is the first, and is a
-# quarter of an hour.  CI (.github/workflows/ci.yml) runs the three as jobs on
-# machines of their own, and test-software a package at a time, so that a run
-# takes as long as its longest job, not the sum of them
-TEST_QUICK := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
-              test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals test-busybox test-mcc \
-              test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make \
-              test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-reboot-host \
-              test-fdt test-image test-raspi4 test-sdcard
+# two that are minutes of building under emulation is TEST_QUICK, split into
+# two balanced halves (TEST_QUICK_CORE and TEST_QUICK_TOOLS) so CI
+# (.github/workflows/ci.yml) runs eight jobs of similar length side by side
+TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
+                    test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals
+TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
+                    test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
+                    test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+TEST_QUICK       := $(TEST_QUICK_CORE) $(TEST_QUICK_TOOLS)
 
+test-quick-core: $(TEST_QUICK_CORE)
+test-quick-tools: $(TEST_QUICK_TOOLS)
 test-quick: $(TEST_QUICK)
 
 test-all: test-quick test-gcc-build test-software
