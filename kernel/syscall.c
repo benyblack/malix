@@ -81,10 +81,10 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
  * segment of TCP carries 1400 bytes.  The buffer is on the kernel stack,
  * which read and write enter at the top of.  Of its 32 KiB, the deepest a
  * read or a write went, over the suites with a pattern laid over each
- * stack at the entry of every use, was 20768 bytes: a send on a socket,
+ * stack at the entry of every use, was 20032 bytes: a send on a socket,
  * under python3.13, where the page sits on the network's own frames.  The
  * chains the page is not on went no deeper: connect's, the deepest of
- * them, at 18224. */
+ * them, at 18816. */
 #define IO_CHUNK 4096U
 
 /* Makes the pages of the program's memory at `uva` resident and writable,
