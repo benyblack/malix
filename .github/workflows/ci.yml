@@ -37,10 +37,11 @@ jobs:
   test:
     name: make ${{ matrix.target }}
     runs-on: ubuntu-24.04-arm
-    # The longest job is the image's build: its suite took 21 minutes on the
-    # runner, 1191 seconds of it in make on the emulated machine.  Nearly
-    # three times that leaves room for a slower runner and a suite grown
-    # heavier, and is short of the six hours at which GitHub ends a job
+    # The first run side by side took 21 minutes and a half, all of it its
+    # longest job, the image's build: 1194 seconds in make on the emulated
+    # machine.  Nearly three times that leaves room for a slower runner and
+    # a suite grown heavier, and is short of the six hours at which GitHub
+    # ends a job
     timeout-minutes: 60
     strategy:
       # A job that fails says nothing of the others: each runs to its end
