@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """The guest's TCP against a host whose behaviour is scripted.
 
-Only the far end can lose a segment on purpose, or hold its window shut.
-netwire.py is that far end: it answers DHCP and ARP, speaks TCP as the host
-does, and does what a scenario needs with the segments of one connection.
-Under QEMU only: natively the far end is the Mac's own stack.  One boot, and
-on it:
+Only the far end can lose a segment on purpose, hold its window shut, or
+send past the window.  netwire.py is that far end: it answers DHCP and ARP,
+speaks TCP as the host does, and does what a scenario needs with the
+segments of one connection.  Under QEMU only: natively the far end is the
+Mac's own stack.  One boot, and on it:
 
     a clean connection    a push of 64 KiB comes whole and once, in
                           segments of 1400 bytes; both ends close
+    a segment past the window
+                          the room the guest says it has is filled to 568
+                          bytes of it, and a whole segment goes past the
+                          edge: the guest keeps what its ring has room for
+                          and says so, and no more
     eight KiB             a send of 8 KiB is at most eight segments
 
 Runs inside the build container:  make test-net-tcp
@@ -18,7 +23,9 @@ Runs inside the build container:  make test-net-tcp
 import os
 import re
 import sys
+import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -65,6 +72,21 @@ def pushed(sess, port, nbytes, piece=None, timeout=60.0):
             return lines[0], time.monotonic() - t0
         time.sleep(0.02)
     raise stress.Failure(f"{timeout:.0f} s, and netstress said nothing of its push:\n"
+                         f"{sess.text(start)[-1500:]}")
+
+
+def drained(sess, port, extra="", timeout=60.0):
+    """The same of a drain, with what else netstress is told."""
+    start = len(sess.text())
+    sess.send(f"netstress drain {GATEWAY} {port}{extra}")
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    while time.monotonic() < deadline:
+        lines = stress.said_since(sess, start)
+        if lines:
+            return lines[0], time.monotonic() - t0
+        time.sleep(0.02)
+    raise stress.Failure(f"{timeout:.0f} s, and netstress said nothing of its drain:\n"
                          f"{sess.text(start)[-1500:]}")
 
 
@@ -119,6 +141,63 @@ def clean(sess, host, port):
     check(took < 10.0, f"the push and the close took {took:.2f} s")
 
 
+HOLD = 1500  # ms a reader holds the connection for: before its first read
+            # and after the last byte, as a program with other work does
+
+
+def held_download(sess, host, port, data, **what):
+    """A download to a reader that holds the connection for HOLD, with
+    `what` else given to netwire's download().  The connection, and the
+    guest's line about the download."""
+    def send_it():
+        try:
+            the_connection(host, port).download(data, **what)
+        except Exception as e:  # said by the caller's checks
+            host.unanswered.append(f"download: {type(e).__name__}: {e}")
+
+    sender = threading.Thread(target=send_it, daemon=True)
+    sender.start()
+    (mode, rest), took = drained(sess, port, f" 0 {HOLD}")
+    sender.join(60.0)
+    conn = host.listeners[port].conns[0] if host.listeners[port].conns else None
+    return conn, mode, rest
+
+
+def came_whole(host, name, mode, rest, data):
+    """The guest's line says the count and the sum of `data`, and the
+    host's download came to its end."""
+    want = zlib.crc32(data) & 0xFFFFFFFF
+    m = re.search(rf" (\d+) bytes crc ([0-9a-f]{{8}}) in \d+ ms$", rest) if mode == "drain" else None
+    check(m is not None and int(m.group(1)) == len(data) and m.group(2) == f"{want:08x}",
+          f"{name}: the guest drained{rest}")
+    stalled = "; ".join(u for u in host.unanswered if u.startswith("download"))
+    check(not stalled, f"the host's download came to its end ({stalled[-300:]})")
+
+
+def past_the_window(sess, host, port):
+    """A segment whole past the edge of the window: the host fills the room
+    the guest says it has to EDGE bytes of it, and sends a whole segment
+    more, as a sender gone by an older word on the room does.  The guest
+    keeps what its ring has room for and says that came, and no more; it
+    never says it has more room than its ring; what it did not keep comes
+    again, and the stream is whole."""
+    host.listen(port)
+    data = bytes((i * 31 + (i >> 9)) & 0xFF for i in range(PUSH))
+    conn, mode, rest = held_download(sess, host, port, data, past=True)
+    came_whole(host, "a segment past the window", mode, rest, data)
+    if conn is None or conn.past_kept is None:
+        room = conn.past_room if conn is not None else None
+        check(False, f"no segment went past the window: the guest said it had {room} room")
+        return
+    check(conn.past_kept == netwire.EDGE,
+          f"a segment past the window: the guest kept {conn.past_kept} of the {netwire.MSS} bytes, "
+          f"where it had room for {netwire.EDGE}")
+    check(conn.past_room == 0 and conn.widest <= 32768,
+          f"it said it had {conn.past_room} room after, and never said more than its ring's 32768 "
+          f"(the most it said: {conn.widest})")
+    closed_both_ways(conn)
+
+
 def eight_kib(sess, host, port):
     host.listen(port)
     (mode, rest), took = pushed(sess, port, 8192, piece=8192)
@@ -131,7 +210,7 @@ def eight_kib(sess, host, port):
 
 
 SCENARIOS = [
-    ("a clean connection", clean),    ("eight KiB in one send", eight_kib),]
+    ("a clean connection", clean),    ("a segment past the window", past_the_window),    ("eight KiB in one send", eight_kib),]
 
 
 def main() -> int:

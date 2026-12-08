@@ -691,11 +691,14 @@ static bool sock_rx_put_datagram(struct socket *s, uint32_t from_ip, uint16_t fr
 }
 
 /* Puts in the ring what fits of `len` bytes, and says how many that was:
- * the rest was not kept, and so must not be said to have come.  net_lock
+ * the rest was not kept, and so must not be said to have come.  What fits
+ * is counted from the room there was and from what this has kept so far:
+ * a segment may come whole past the edge of the window, on an older word
+ * on the room, and the ring takes of it no more than it has.  net_lock
  * held. */
 static size_t sock_rx_push(struct socket *s, const uint8_t *data, size_t len) {
     size_t kept = 0;
-    while (kept < len && s->rx_wpos - s->rx_rpos < s->rx_cap) {
+    while (kept < len && s->rx_wpos + (uint32_t)kept - s->rx_rpos < s->rx_cap) {
         s->rx_buf[(s->rx_wpos + (uint32_t)kept) & s->rx_mask] = data[kept];
         kept++;
     }

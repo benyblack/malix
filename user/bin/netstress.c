@@ -8,9 +8,12 @@
  *   udp  <host> <port>          check numbered records, four at a time, each
  *                               one datagram that goes back as one: four back
  *                               let the next four go
- *   drain <host> <port> [pause] read a download to the end of it, and sum
+ *   drain <host> <port> [pause] [hold]
+ *                               read a download to the end of it, and sum
  *                               it; with a pause, sleep so many ms every 64
- *                               reads: a reader slower than the wire
+ *                               reads: a reader slower than the wire; with
+ *                               a hold, that long away from the socket
+ *                               before the first read and after the last
  *   push <host> <port> <bytes> [piece]
  *                               send that many bytes as fast as the socket
  *                               takes them, in pieces of that size (1400 if
@@ -106,17 +109,23 @@ static int do_echo(uint32_t host, uint16_t port, uint32_t piece) {
 
 /* What comes is counted and summed to the end of the stream: the host
  * sends all it has and closes.  With a pause the reader is the slower of
- * the two, and nothing but the window keeps the bytes that wait for it. */
+ * the two, and nothing but the window keeps the bytes that wait for it.
+ * With a hold the program has other work: it leaves the socket alone that
+ * long when the data starts to come, and again once the last byte is in,
+ * before it closes. */
 #define DRAIN_READ 4096U
 #define DRAIN_PAUSE_EVERY 64U
 
-static int do_drain(uint32_t host, uint16_t port, uint32_t pause_ms) {
+static int do_drain(uint32_t host, uint16_t port, uint32_t pause_ms, uint32_t hold_ms) {
     static uint8_t buf[DRAIN_READ];
     int fd = connect_to(host, port, SOCK_STREAM);
     if (fd < 0) {
         return 1;
     }
     uint64_t t0 = uptime_ms();
+    if (hold_ms != 0U) {
+        msleep(hold_ms);
+    }
     uint64_t total = 0, reads = 0;
     uint32_t crc = 0xFFFFFFFFU;
     for (;;) {
@@ -136,9 +145,12 @@ static int do_drain(uint32_t host, uint16_t port, uint32_t pause_ms) {
             msleep(pause_ms);
         }
     }
-    close(fd);
     printf("netstress: drain %lu bytes crc %08x in %lu ms\n",
            total, crc ^ 0xFFFFFFFFU, uptime_ms() - t0);
+    if (hold_ms != 0U) {
+        msleep(hold_ms);
+    }
+    close(fd);
     return 0;
 }
 
@@ -568,7 +580,7 @@ int main(int argc, char **argv) {
         dprintf(STDERR_FILENO,
                 "usage: netstress echo <host> <port> <piece>\n"
                 "       netstress udp <host> <port>\n"
-                "       netstress drain <host> <port> [pause]\n"
+                "       netstress drain <host> <port> [pause] [hold]\n"
                 "       netstress push <host> <port> <bytes> [piece]\n"
                 "       netstress fanout <host> <port> <n> <records>\n"
                 "       netstress clients <host> <port> <n> <rounds>\n");
@@ -601,8 +613,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "udp") == 0 && argc == 4) {
         return do_udp(host, port);
     }
-    if (strcmp(argv[1], "drain") == 0 && (argc == 4 || argc == 5)) {
-        return do_drain(host, port, argc == 5 ? (uint32_t)atoi(argv[4]) : 0U);
+    if (strcmp(argv[1], "drain") == 0 && (argc == 4 || argc == 5 || argc == 6)) {
+        return do_drain(host, port, argc >= 5 ? (uint32_t)atoi(argv[4]) : 0U,
+                        argc == 6 ? (uint32_t)atoi(argv[5]) : 0U);
     }
     if (strcmp(argv[1], "push") == 0 && (argc == 5 || argc == 6)) {
         uint32_t bytes = (uint32_t)atoi(argv[4]);
