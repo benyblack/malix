@@ -420,14 +420,10 @@ static void tty_input_locked(struct tty *t, uint8_t c) {
     if (c == ti->c_cc[VEOF]) {
         if (t->line_len == 0) {
             t->eof_pending = true;
-            proc_wakeup(&t->rx_chan);
-            poll_wake();
             return;
         }
         /* partial line delivered without the EOF */
         line_deliver_locked(t);
-        proc_wakeup(&t->rx_chan);
-        poll_wake();
         return;
     }
     if (c == '\n' || (ti->c_cc[VEOL] != POSIX_VDISABLE && c == ti->c_cc[VEOL]) ||
@@ -439,8 +435,6 @@ static void tty_input_locked(struct tty *t, uint8_t c) {
             echo_byte_locked(t, c);
         }
         line_deliver_locked(t);
-        proc_wakeup(&t->rx_chan);
-        poll_wake();
         return;
     }
 
@@ -472,7 +466,7 @@ void tty_console_input(char c) {
     struct tty *t = tty_console();
     uint64_t daif = spin_lock_irqsave(&t->lock);
     tty_input_locked(t, (uint8_t)c);
-    bool got = inq_avail(t) != 0;
+    bool got = inq_avail(t) != 0 || t->eof_pending;
     spin_unlock_irqrestore(&t->lock, daif);
     if (got) {
         proc_wakeup(&t->rx_chan);
@@ -516,6 +510,7 @@ int tty_slave_open(struct tty *t) {
 
 void tty_master_close(struct tty *t) {
     pid_t hung_session = 0;
+    bool wake_all = false;
     uint64_t daif = spin_lock_irqsave(&t->lock);
     if (t->master_open > 0) {
         t->master_open--;
@@ -530,33 +525,40 @@ void tty_master_close(struct tty *t) {
         t->fg_pgrp = 0;
         t->in_r = t->in_w; /* discard pending input */
         t->line_len = 0;
-        proc_wakeup(&t->rx_chan);
-        proc_wakeup(&t->tx_chan); /* blocked slave writers fail with EIO */
-        poll_wake();
+        wake_all = true;
     }
     if (t->master_open == 0 && t->slave_open == 0) {
         t->used = false;
     }
     spin_unlock_irqrestore(&t->lock, daif);
+    if (wake_all) {
+        proc_wakeup(&t->rx_chan);
+        proc_wakeup(&t->tx_chan); /* blocked slave writers fail with EIO */
+        poll_wake();
+    }
     if (hung_session > 0) {
         proc_hangup_session(hung_session);
     }
 }
 
 void tty_slave_close(struct tty *t) {
+    bool wake_tx = false;
     uint64_t daif = spin_lock_irqsave(&t->lock);
     if (t->slave_open > 0) {
         t->slave_open--;
     }
     if (t->slave_open == 0 && t->is_pty) {
         t->hup_master = true;
-        proc_wakeup(&t->tx_chan);
-        poll_wake();
+        wake_tx = true;
     }
     if (t->master_open == 0 && t->slave_open == 0) {
         t->used = false;
     }
     spin_unlock_irqrestore(&t->lock, daif);
+    if (wake_tx) {
+        proc_wakeup(&t->tx_chan);
+        poll_wake();
+    }
 }
 
 /* --- slave read: line discipline delivery + VMIN/VTIME --- */
