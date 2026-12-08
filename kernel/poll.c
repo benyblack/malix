@@ -157,6 +157,13 @@ int poll_block(uint64_t deadline_tick, uint64_t *gen0_inout) {
         proc_lock_give();
         return 0;
     }
+    /* A signal to be taken ends the wait before it begins: one that came
+     * while the caller scanned, or that a mask swapped in for the wait lets
+     * through, as pselect's does */
+    if (sig_actionable_mask(p) != 0) {
+        proc_lock_give();
+        return -EINTR;
+    }
     proc_sleep_registered(&poll_chan, deadline_tick);
     proc_lock_give();
     /* The caller re-scans; only EINTR is reported specially. */
@@ -186,6 +193,9 @@ int poll_wait(struct proc *p, struct pollfd *pfds, int nfds, uint64_t deadline_t
         }
         if (ready > 0) {
             return ready;
+        }
+        if (sig_actionable_mask(p) != 0) {
+            return -EINTR;
         }
         if (deadline_tick != 0 && timer_ticks() >= deadline_tick) {
             return 0;

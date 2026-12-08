@@ -270,6 +270,23 @@ uint64_t     sig_actionable_mask(struct proc *p);
 bool         proc_sigpipe_default(struct proc *p);
 /* Change the blocked set: how = 0 BLOCK, 1 UNBLOCK, 2 SETMASK */
 void         sig_set_blocked(struct proc *p, uint64_t mask, int how);
+/* A sigset_t as Linux lays it out keeps signal 1 in bit 0 and signal 64 in
+ * bit 63; the kernel keeps signal n in bit n, and NSIG leaves none for the
+ * 64th.  The Linux ABI shifts a mask at its edge, coming in and going out:
+ * through sigprocmask, sigaction, sigpending, sigsuspend and the waits that
+ * take a mask, and through the frame a handler's sigreturn reads it from */
+static inline uint64_t sig_mask_from_linux(uint64_t linux_mask) {
+    return linux_mask << 1;
+}
+static inline uint64_t sig_mask_to_linux(uint64_t mask) {
+    return mask >> 1;
+}
+/* End a wait that was given a mask in place of the process's.  Ended by a
+ * signal, the mask given stays until the signal is taken at the return to
+ * EL0: the handler runs under it, and its frame keeps the mask of before for
+ * sigreturn to put back, as for sigsuspend.  Ended otherwise, the mask of
+ * before is put back here */
+void         sig_wait_end(struct proc *p, uint64_t saved_blocked, bool interrupted);
 /* Close every fd with FD_CLOEXEC set; returns how many were closed */
 int          proc_close_cloexec_fds(struct proc *p);
 int          proc_alloc_fd(struct file *f);
