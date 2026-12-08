@@ -35,11 +35,11 @@ jobs:
   test:
     name: make ${{ matrix.target }}
     runs-on: ubuntu-24.04-arm
-    # The first run side by side took 21 minutes and a half, all of it its
-    # longest job, the image's build: 1194 seconds in make on the emulated
-    # machine.  Nearly three times that leaves room for a slower runner and
-    # a suite grown heavier, and is short of the six hours at which GitHub
-    # ends a job
+    # Eight jobs side by side with three guest CPUs and make -j3 took 11
+    # minutes and a quarter on the runner (612 seconds for dash, 530 for the
+    # image's build, down from 1194 on one CPU).  An hour leaves ample room
+    # for a slower runner or a heavier suite and stays well short of GitHub's
+    # six-hour job ceiling
     timeout-minutes: 60
     strategy:
       # A job that fails says nothing of the others: each runs to its end
