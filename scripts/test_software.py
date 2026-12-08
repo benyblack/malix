@@ -27,6 +27,7 @@ Under emulation the four builds take about twenty-five minutes.
 
 Runs inside the build container:  make test-software
   or directly:  python3 scripts/test_software.py <build/malix.elf> [zlib lua tcc dash memory]
+A package, or the memory, on a machine of its own:  make test-software-zlib, -lua, -tcc, -dash, -memory
 """
 
 import os
@@ -134,6 +135,11 @@ def main() -> int:
         return 2
     kernel_elf = os.path.abspath(sys.argv[1])
     wanted = sys.argv[2:] or ["zlib", "lua", "tcc", "dash", "memory"]
+    unknown = [n for n in wanted if n not in TARBALLS and n != "memory"]
+    if unknown:
+        # a name that is nothing of this suite would come to a run of nothing, passing
+        print("%s: not a package of this suite: %s" % (sys.argv[0], " ".join(unknown)), file=sys.stderr)
+        return 2
     parts = dt.compiler()
     if parts is None:
         print("test-software: the build container has no toolchain of this machine's own "
@@ -174,8 +180,8 @@ def main() -> int:
         if "memory" in wanted:
             tree.append((os.path.join(SCRIPTS, "memory.sh"), "build-memory.sh"))
             tree.append((os.path.join(SCRIPTS, "oom.c"), "oom.c"))
-        print("[test-software] Staging the disk: the toolchain and %d tarballs..."
-              % len(names), flush=True)
+        print("[test-software] Staging the disk: the toolchain and %d tarball%s..."
+              % (len(names), "" if len(names) == 1 else "s"), flush=True)
         dt.make_disk(disk_img, parts, tree=tree, size_mib=1024)
 
         # The image has no time of its own in it, and its clock reads 1970
@@ -248,7 +254,14 @@ def main() -> int:
                 assert data, "the %s of %s on the disk is empty" % (out, name)
             compare(name, got, host[name])
 
-        print("\nOther software builds on Malix with Debian's gcc: all tests passed!")
+        # what ran: the whole of it, or the part this run was asked for
+        if all(n in wanted for n in ("zlib", "lua", "tcc", "dash", "memory")):
+            print("\nOther software builds on Malix with Debian's gcc: all tests passed!")
+        else:
+            part = [n for n in ("zlib", "lua", "tcc", "dash") if n in names]
+            if "memory" in wanted:
+                part.append("the memory a build may take")
+            print("\n%s: all tests passed!" % ", ".join(part))
         return 0
     finally:
         if sess:

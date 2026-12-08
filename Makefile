@@ -179,10 +179,11 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         selfhost selfhost-stage test-gcc-kernel \
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
-        test-software \
+        test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
+        test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
-        mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
+        mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
 .SECONDARY:
@@ -288,9 +289,20 @@ test-gcc-build: docker-ensure
 
 # Other software built on Malix with Debian's gcc: zlib, lua, tcc and dash,
 # each by its own build system, to what the build host's tools build and run.
-# The four builds take about half an hour under emulation
+# The four builds take about half an hour under emulation, one after another
 test-software: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-software
+
+# One package of them, or only what a build takes of the memory: the four
+# take as long apart as together, so a CI runs them on machines of their own
+test-software-zlib test-software-lua test-software-tcc test-software-dash test-software-memory: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) $@
+
+# Every suite of make test-all but the two that are minutes of building
+# under emulation: the rest is a quarter of an hour, which a CI runs as one
+# job while those run in jobs of their own
+test-quick: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-quick
 
 # A reboot asked of the host (reboot=host): the kernel says so on the
 # console and waits; with no host coming, the firmware's reset follows
@@ -649,7 +661,20 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-software test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+# The suites of test-all, by what a run of them costs.  Everything but the
+# two that are minutes of building under emulation is the first, and is a
+# quarter of an hour.  CI (.github/workflows/ci.yml) runs the three as jobs on
+# machines of their own, and test-software a package at a time, so that a run
+# takes as long as its longest job, not the sum of them
+TEST_QUICK := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
+              test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc \
+              test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make \
+              test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-reboot-host \
+              test-fdt test-image test-raspi4 test-sdcard
+
+test-quick: $(TEST_QUICK)
+
+test-all: test-quick test-gcc-build test-software
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -843,6 +868,11 @@ test-gcc-build: $(KERNEL_ELF)
 # memory a build may take
 test-software: $(KERNEL_ELF)
 	python3 scripts/test_software.py $(KERNEL_ELF)
+
+# One package of them, or only the memory a build takes: make test-software-zlib,
+# test-software-lua, test-software-tcc, test-software-dash, test-software-memory
+test-software-zlib test-software-lua test-software-tcc test-software-dash test-software-memory: $(KERNEL_ELF)
+	python3 scripts/test_software.py $(KERNEL_ELF) $(patsubst test-software-%,%,$@)
 
 # --- Kernel ---
 
