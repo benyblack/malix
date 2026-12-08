@@ -181,7 +181,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
-        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick \
         test-make test-tools test-selfhost-build test-selfhost-tools \
@@ -353,6 +353,9 @@ test-usb: build
 
 test-poll-sock: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-poll-sock
+
+test-signals: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-signals
 
 test-smp: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-smp
@@ -551,6 +554,12 @@ test-usb: $(KERNEL_ELF)
 test-poll-sock: $(KERNEL_ELF)
 	python3 scripts/test_poll_sock.py $(KERNEL_ELF)
 
+# Linux signal masks and waits (rt_sigprocmask, rt_sigaction sa_mask,
+# rt_sigpending, sigsuspend, pselect6, ppoll, epoll_pwait, nanosleep and
+# SIGSTOP/SIGCONT) and GNU make -j4's pipe job server, on 1 and 2 CPUs
+test-signals: $(KERNEL_ELF)
+	python3 scripts/test_signals.py $(KERNEL_ELF)
+
 test-smp: $(KERNEL_ELF)
 	python3 scripts/test_smp.py $(KERNEL_ELF)
 
@@ -667,7 +676,7 @@ test-sdcard: sdcard
 # machines of their own, and test-software a package at a time, so that a run
 # takes as long as its longest job, not the sum of them
 TEST_QUICK := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
-              test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc \
+              test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals test-busybox test-mcc \
               test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make \
               test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-reboot-host \
               test-fdt test-image test-raspi4 test-sdcard
@@ -835,7 +844,7 @@ $(KERNEL_IMG): selfhost $(SELFHOST_IMG)
 # test-mcc and test-bootstrap read the payload of the default image and are
 # not among them.
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
-                test-apps test-usb test-poll-sock test-busybox test-dyn test-python test-image
+                test-apps test-usb test-poll-sock test-signals test-busybox test-dyn test-python test-image
 
 test-gcc-kernel:
 	$(MAKE) KERNEL_ELF=$(GCC_ELF) KERNEL_IMG=$(GCC_IMG) $(KERNEL_TESTS)
