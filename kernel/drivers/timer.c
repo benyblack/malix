@@ -3,6 +3,7 @@
 #include "board.h"
 #include "gic.h"
 #include "input.h"
+#include "net.h"
 #include "proc.h"
 #include "kprintf.h"
 #include "kstring.h"
@@ -138,6 +139,7 @@ void timer_handle_irq(void) {
         g_ticks += 1 + missed;
         uart_poll_rx();
         input_tick(); /* poll-driven input devices (USB) */
+        net_tick();   /* what a socket sent and has not heard of goes again */
     }
     write_cntp_cval(next);
     proc_tick();

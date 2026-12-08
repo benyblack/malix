@@ -1,7 +1,7 @@
 #include "ulibc.h"
 
 static int copy_fd(int fd) {
-    char buf[256];
+    static char buf[4096]; /* a page: what one read brings through the kernel */
     ssize_t n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
         if (write(STDOUT_FILENO, buf, (size_t)n) < 0) {

@@ -6,11 +6,18 @@ The driver's transmit and receive are reached from the interrupt handler of
 CPU 0 and from threads on any other CPU.  This suite boots with two CPUs and
 a network and runs netstress against a partner on the host:
 
-  1. an echo and a sink at once: the guest sends pieces back as fast as it can
-     while the host's segments keep arriving, and each of those is answered
-     from the handler of CPU 0;
-  2. numbered records over UDP, four at a time, where a record that comes
-     twice or broken can only be the receive queue taken by two CPUs at once;
+  1. an echo at full speed, two downloads and a push, all at once: the
+     host sends what the guest's window takes and the guest sends it back
+     while the host's segments keep arriving, each answered from the
+     handler of CPU 0; the host sends 4 MiB as fast as the guest's window
+     lets it, to a reader at full speed, and 2 MiB to one that pauses every
+     64 reads; and the guest pushes 8 MiB to the host, a byte where each
+     byte belongs;
+  2. numbered records over UDP, four at a time, each one datagram that
+     must come back as one datagram, the same; a record that comes twice or
+     broken can only be the receive queue taken by two CPUs at once, and
+     one that comes cut, or two in one, is a socket that is not keeping
+     datagrams whole;
   3. four processes sending on one socket at once, a round at a time: every
      record must come once, and whole, which takes the numbers of the
      socket's segments to be handed out by one CPU at a time;
@@ -19,10 +26,16 @@ a network and runs netstress against a partner on the host:
 
 and then all of it again on four CPUs.
 
-The exchange keeps inside what the stack gives (a socket holds 8 KiB, and
-nothing is retransmitted): the echo is in lock step, a burst goes when the
-last one came back, and the sink and the records go no further than the
-guest's word that they were taken.
+The echo asks for no care: the host sends as much as the guest's window
+takes and every byte must come back as it went, in the order it went.
+The downloads go as fast as the guest's window allows, and the window is
+the room the socket has: before it was, a download of 2 MiB left 8192
+bytes of itself in the guest and the stream ended as if nothing were
+missing.  Before the guest kept what it sent until it was acknowledged,
+the echo was in lock step, a burst going when the last one came back, for
+a piece lost on the way was lost for good.  The records over UDP go no
+further than the guest's word that they were taken: a datagram is not
+sent again.
 
     python3 scripts/test_net_stress.py <build/malix.elf> [--seconds 6]
            [--records 2000] [--procs 4] [--fanout-records 100] [--rounds 150]
@@ -51,16 +64,16 @@ REC_HDR = struct.Struct("<IIHHI")
 SEQ_END = 0xFFFFFFFF
 
 # A record of the fanout: the magic, who sends, its number, the length of
-# the payload, the payload's sum.  One segment of the socket (a write of a
-# socket goes 256 bytes at a time), so that what several processes send at
-# once interleaves by the record, never in one.
+# the payload, the payload's sum.  One write, so one segment of the socket
+# (a write of a socket is a segment of its own up to 1400 bytes), so that
+# what several processes send at once interleaves by the record, never in one.
 FAN_MAGIC = 0x314E4146
 FAN_HDR = struct.Struct("<IIIII")
 FAN_RECORD = 256
 
-# The guest sends the echo back in pieces of this many bytes.  A read of a
-# socket gives 256 bytes at a time, so a chunk is two pieces.
-PIECE = 128
+# The guest sends the echo back in pieces of this many bytes: a page, what
+# one read of a socket brings.
+PIECE = 4096
 
 
 class Failure(Exception):
@@ -86,11 +99,11 @@ class Partner:
     QEMU's user network that is the gateway, and on the native machine the
     gateway of its NAT, where the servers listen on every address."""
 
-    ECHO_BURST = 4 * 1400  # what a burst of the echo holds
-    SINK_SEGMENT = 200
-    SINK_BURST = 8  # segments a burst of the sink holds
-    SINK_CREDIT = 2048  # the guest's byte back is for this many bytes taken
-    SINK_LIMIT = 4096  # what may be with the guest before the next byte back
+    ECHO_SEND = 64 * 1024  # what the host puts on the echo's connection at a time
+    PUSH_BYTES = 8 << 20  # what the guest pushes at the host
+    DRAIN_BYTES = 4 << 20  # what a download to a reader at full speed holds
+    DRAIN_SLOW_BYTES = 2 << 20  # and one to a reader that pauses
+    DRAIN_PAUSE = 10  # for how many ms, every 64 reads
 
     def __init__(self, host, listen_on="127.0.0.1", pace=1.0, timeout=60.0):
         self.host = host
@@ -111,10 +124,14 @@ class Partner:
     def open(self):
         """The servers, before the guest is told to connect."""
         self.echo_srv = self._listen()
-        self.sink_srv = self._listen()
+        self.drain_srv = self._listen()
+        self.drain_slow_srv = self._listen()
+        self.push_srv = self._listen()
         self.udp_srv = self._listen(socket.SOCK_DGRAM)
         self.echo_port = self.echo_srv.getsockname()[1]
-        self.sink_port = self.sink_srv.getsockname()[1]
+        self.drain_port = self.drain_srv.getsockname()[1]
+        self.drain_slow_port = self.drain_slow_srv.getsockname()[1]
+        self.push_port = self.push_srv.getsockname()[1]
         self.udp_port = self.udp_srv.getsockname()[1]
         self.fanout_srv = self._listen()
         self.clients_srv = self._listen()
@@ -124,8 +141,9 @@ class Partner:
     def close_tcp(self):
         """The exchange's connections and servers: what a thread may be
         waiting on."""
-        for name in ("echo_conn", "sink_conn", "fanout_conn",
-                     "echo_srv", "sink_srv", "fanout_srv", "clients_srv"):
+        for name in ("echo_conn", "drain_conn", "drain_slow_conn", "push_conn", "fanout_conn",
+                     "echo_srv", "drain_srv", "drain_slow_srv", "push_srv", "fanout_srv",
+                     "clients_srv"):
             s = getattr(self, name, None)
             if s is not None:
                 try:
@@ -135,7 +153,8 @@ class Partner:
 
     def close(self):
         self.close_tcp()
-        for name in ("echo_srv", "sink_srv", "udp_srv", "fanout_srv", "clients_srv"):
+        for name in ("echo_srv", "drain_srv", "drain_slow_srv", "push_srv", "udp_srv",
+                     "fanout_srv", "clients_srv"):
             s = getattr(self, name, None)
             if s is not None:
                 try:
@@ -144,13 +163,18 @@ class Partner:
                     pass
 
     def tcp_both_ways(self, seconds):
-        """The echo in lock step for `seconds`, the sink sending until the
-        echo is done.  Returns what went over to the guest."""
+        """The echo in lock step for `seconds`, and two downloads, each going
+        until the guest has read it whole.  Returns what went to the guest."""
         self.stop = threading.Event()
         self.sent = {}
         threads = [
-            threading.Thread(target=self._sink, daemon=True),
+            threading.Thread(target=self._drain, args=("drain_srv", self.DRAIN_BYTES, "drain"),
+                             daemon=True),
+            threading.Thread(target=self._drain,
+                             args=("drain_slow_srv", self.DRAIN_SLOW_BYTES, "drain_slow"),
+                             daemon=True),
             threading.Thread(target=self._echo, args=(seconds,), daemon=True),
+            threading.Thread(target=self._push, daemon=True),
         ]
         for t in threads:
             t.start()
@@ -162,124 +186,167 @@ class Partner:
             self.close_tcp()
             for t in threads:
                 t.join(timeout=5.0)
-            why = str(self.errors[0]) if self.errors else "the echo or the sink is still waiting"
+            why = str(self.errors[0]) if self.errors else "the echo or a download is still waiting"
             raise Failure(f"the exchange did not end in time: {why}")
         if self.errors:
             raise self.errors[0]
         return dict(self.sent)
 
     def _echo(self, seconds):
+        """The echo at full speed: the host sends as much as the guest's
+        window takes and goes on sending as the guest gives room, for
+        `seconds`, and every byte that comes back must be the one that went,
+        in the order it went.  It is the guest's window that holds the host
+        back, and nothing else."""
         try:
             conn, _ = self.echo_srv.accept()
             self.echo_conn = conn
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(self.timeout)
-            pattern = random.Random(0x4543484F).randbytes(1 << 16)
-            pos, sent, bursts = 0, 0, 0
+            pattern = random.Random(0x4543484F).randbytes(1 << 20)
+            sent = [0]
             deadline = time.monotonic() + seconds
-            while time.monotonic() < deadline:
-                data, pos = take(pattern, pos, self.ECHO_BURST)
-                conn.sendall(data)
-                sent += len(data)
-                got = bytearray()
-                while len(got) < len(data):
-                    try:
-                        chunk = conn.recv(len(data) - len(got))
-                    except socket.timeout:
-                        raise Failure(
-                            f"nothing came back of burst {bursts} for {self.timeout:.0f} s, "
-                            f"{len(data) - len(got)} of its {len(data)} bytes still to come, "
-                            f"after {sent} bytes in {bursts} bursts")
-                    if not chunk:
-                        raise Failure(
-                            f"the echo closed with {len(data) - len(got)} of the {len(data)} bytes "
-                            f"of burst {bursts} still to come, after {sent} bytes")
-                    got += chunk
-                if bytes(got) != data:
-                    i = next(k for k in range(len(data)) if got[k] != data[k])
-                    raise Failure(
-                        f"burst {bursts} came back other than it went: byte {i} of {len(data)} is "
-                        f"{got[i]:#04x}, not {data[i]:#04x}, after {sent} bytes")
-                bursts += 1
+
+            def feed():
+                pos = 0
+                try:
+                    while time.monotonic() < deadline:
+                        data, pos = take(pattern, pos, self.ECHO_SEND)
+                        conn.sendall(data)  # waits when the guest's window is full
+                        sent[0] += len(data)
+                except OSError as e:
+                    self.errors.append(Failure(f"the echo's sending: {e}"))
+
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            got = 0
+            while feeder.is_alive() or got < sent[0]:
+                chunk = conn.recv(1 << 18)
+                if not chunk:
+                    raise Failure(f"the echo closed with {sent[0] - got} bytes still to come")
+                at = got % len(pattern)
+                expect = pattern[at:at + len(chunk)]
+                if len(expect) < len(chunk):
+                    expect += pattern[:len(chunk) - len(expect)]
+                if chunk != expect:
+                    i = next(k for k in range(len(chunk)) if chunk[k] != expect[k])
+                    raise Failure(f"the echo came back other than it went: byte {got + i} is "
+                                  f"{chunk[i]:#04x}, not {expect[i]:#04x}, after {got} bytes")
+                got += len(chunk)
+            self.sent["echo_bytes"] = got
             conn.shutdown(socket.SHUT_WR)
+            # The guest closes once it has sent the end back
             while conn.recv(65536):
                 pass
-            self.sent["echo_bytes"] = sent
-            self.sent["echo_bursts"] = bursts
         except (OSError, Failure) as e:
             self.errors.append(Failure(f"the echo: {e}"))
         finally:
             self.stop.set()
-
-    def _sink(self):
+    def _drain(self, server, nbytes, name):
+        """A download of `nbytes`, as fast as the guest's window lets it, to
+        the end of the stream: the guest reads it and sums it."""
         try:
-            conn, _ = self.sink_srv.accept()
-            self.sink_conn = conn
+            conn, _ = getattr(self, server).accept()
+            self.__dict__[name + "_conn"] = conn
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(self.timeout)
-            pattern = random.Random(0x53494E4B).randbytes(1 << 16)
-            pos, sent, crc, outstanding = 0, 0, 0, 0
-            while not self.stop.is_set():
-                for _ in range(self.SINK_BURST):
-                    # a socket of the guest holds 8 KiB and drops over that:
-                    # so no more goes than it may hold before a byte comes
-                    # back saying some was taken
-                    while outstanding > self.SINK_LIMIT:
-                        try:
-                            tick = conn.recv(1)
-                        except socket.timeout:
-                            raise Failure(f"no byte back from the sink for {self.timeout:.0f} s, "
-                                          f"{outstanding} bytes with it, after {sent} bytes")
-                        if not tick:
-                            raise Failure(f"the sink closed with {outstanding} bytes with it, "
-                                          f"after {sent} bytes")
-                        outstanding -= self.SINK_CREDIT
-                    data, pos = take(pattern, pos, self.SINK_SEGMENT)
-                    conn.sendall(data)
-                    crc = zlib.crc32(data, crc)
-                    sent += len(data)
-                    outstanding += len(data)
-                self.stop.wait(0.002 * self.pace)
-            if self.errors:
-                return  # the echo's is the failure to report
+            pattern = random.Random(0x44524149).randbytes(1 << 16)
+            sent, crc = 0, 0
+            while sent < nbytes:
+                data = pattern[:min(len(pattern), nbytes - sent)]
+                conn.sendall(data)
+                crc = zlib.crc32(data, crc)
+                sent += len(data)
             conn.shutdown(socket.SHUT_WR)
+            # The guest closes once it has read the end
             while conn.recv(65536):
                 pass
-            self.sent["sink_bytes"] = sent
-            self.sent["sink_crc"] = crc
+            self.sent[name + "_bytes"] = sent
+            self.sent[name + "_crc"] = crc & 0xFFFFFFFF
         except (OSError, Failure) as e:
-            self.errors.append(Failure(f"the sink: {e}"))
+            self.errors.append(Failure(f"the download {name}: {e}"))
 
-    UDP_BURST = 4  # records that go before the guest's word back
+    def _push(self):
+        """The guest pushes PUSH_BYTES as fast as the socket takes them: each
+        byte must be the function of its place that netstress sends, and
+        the guest's count must be the host's."""
+        name = "push"
+        try:
+            conn, _ = self.push_srv.accept()
+            self.push_conn = conn
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(self.timeout)
+            # push_byte(off) in netstress.c: (off * 7 + (off >> 8)) & 0xFF,
+            # which comes round every 65536 bytes: five rounds of it cover
+            # a read of any size the socket hands over (a quarter of a MiB
+            # is asked for, and a fast machine gives it)
+            expect = bytes(((i * 7 + (i >> 8)) & 0xFF) for i in range(65536)) * 5
+            got = 0
+            t0 = time.monotonic()
+            while True:
+                chunk = conn.recv(1 << 18)
+                if not chunk:
+                    break
+                at = got % len(expect)
+                want = expect[at:at + len(chunk)]
+                if len(want) < len(chunk):
+                    want += expect[:len(chunk) - len(want)]
+                if chunk != want:
+                    i = next(k for k in range(len(chunk)) if chunk[k] != want[k])
+                    raise Failure(f"the push came other than it went: byte {got + i} is "
+                                  f"{chunk[i]:#04x}, not {want[i]:#04x}")
+                got += len(chunk)
+            self.sent["push_bytes"] = got
+            self.sent["push_ms"] = (time.monotonic() - t0) * 1000.0
+        except (OSError, Failure) as e:
+            self.errors.append(Failure(f"the push: {e}"))
+
+    UDP_BURST = 4  # records that go before their echoes must come back
 
     def udp_records(self, count):
-        """`count` numbered records, four at a time, and then the end.  A
-        socket of the guest holds 8 KiB and drops over that, so the next four
-        go when a datagram back says the last four were taken."""
+        """`count` numbered records, four at a time, and then the end.  Each
+        goes as one datagram and must come back as one, the same: a socket
+        that cut it, or glued it to its neighbour, is caught here.  The next
+        four go when the last four came back."""
         srv = self.udp_srv
         srv.settimeout(self.timeout)
         hello, peer = srv.recvfrom(16)
         if hello != b"\x01":
             raise Failure(f"the guest's first datagram is {hello!r}, not its hello")
         pattern = random.Random(0x55445021).randbytes(1 << 12)
-        bursts = 0
-        for seq in range(count):
-            payload, _ = take(pattern, (seq * 613) % 3072, 600 + (seq % 3) * 100)
-            srv.sendto(REC_HDR.pack(REC_MAGIC, seq, len(payload), 0, zlib.crc32(payload)) + payload, peer)
-            if seq % self.UDP_BURST == self.UDP_BURST - 1:
+        gone = 0
+        while gone < count:
+            batch = []
+            for seq in range(gone, min(gone + self.UDP_BURST, count)):
+                payload, _ = take(pattern, (seq * 613) % 3072, 600 + (seq % 3) * 100)
+                batch.append(REC_HDR.pack(REC_MAGIC, seq, len(payload), 0, zlib.crc32(payload))
+                             + payload)
+            for rec in batch:
+                srv.sendto(rec, peer)
+            waiting = list(batch)
+            while waiting:
                 try:
-                    word, _ = srv.recvfrom(16)
+                    back, who = srv.recvfrom(4096)
                 except socket.timeout:
-                    raise Failure(f"no word back after burst {bursts} for {self.timeout:.0f} s, "
-                                  f"{seq + 1} records gone")
-                if word != b"\x03":
-                    raise Failure(f"the guest's datagram back is {word!r}, after {seq + 1} records")
-                bursts += 1
-        srv.sendto(REC_HDR.pack(REC_MAGIC, SEQ_END, 0, 0, 0), peer)
+                    raise Failure(f"no echo back for {self.timeout:.0f} s, {len(waiting)} of a "
+                                  f"burst of {len(batch)} still to come, after {gone} records")
+                if who != peer:
+                    raise Failure(f"an echo came from {who}, and the records went to {peer}")
+                if back not in waiting:
+                    raise Failure(f"an echo came {len(back)} bytes long, other than it went, "
+                                  f"after {gone} records")
+                waiting.remove(back)
+            gone += len(batch)
+        end = REC_HDR.pack(REC_MAGIC, SEQ_END, 0, 0, 0)
+        srv.sendto(end, peer)
         try:
+            back, _ = srv.recvfrom(4096)
             bye, _ = srv.recvfrom(16)
         except socket.timeout:
-            raise Failure(f"the guest did not end its count of {count} records in {self.timeout:.0f} s")
+            raise Failure(f"the guest did not end its count of {count} records in "
+                          f"{self.timeout:.0f} s")
+        if back != end:
+            raise Failure(f"the end of the records came back {back!r}, other than it went")
         if bye != b"\x02":
             raise Failure(f"the guest's last datagram is {bye!r}, not its goodbye")
         return count
@@ -436,7 +503,8 @@ class Console:
 SAID = re.compile(r"netstress: ([a-z]+)([^\r\n]*)")
 COUNT = {
     "echo": re.compile(r" (\d+) bytes in (\d+) pieces$"),
-    "sink": re.compile(r" (\d+) bytes crc ([0-9a-f]{8})$"),
+    "push": re.compile(r" (\d+) bytes in (\d+) ms$"),
+    "drain": re.compile(r" (\d+) bytes crc ([0-9a-f]{8}) in (\d+) ms$"),
     "udp": re.compile(r" (\d+) records, (\d+) again, (\d+) broken, (\d+) stray, (\d+) lost$"),
     "fanout": re.compile(r" (\d+) records by (\d+) processes, (\d+) came back$"),
     "clients": re.compile(r" (\d+) rounds of (\d+): (\d+) failed of (\d+)$"),
@@ -507,22 +575,32 @@ def while_watching(sess, start, work, timeout):
     return outcome["result"]
 
 
-def read_count(sess, mode, timeout, start):
-    """The counts of netstress's line for `mode`, from the console."""
+def read_counts(sess, mode, how_many, timeout, start):
+    """The counts of the first `how_many` lines of netstress's `mode`, in
+    the order they came."""
     deadline = time.monotonic() + timeout
     while True:
+        found = []
         for said_mode, rest in said_since(sess, start):
             if said_mode != mode:
                 continue
             m = COUNT[mode].search(rest)
-            if m:
-                return m.groups()
-            raise Failure(f"netstress {mode}{rest}")
+            if not m:
+                raise Failure(f"netstress {mode}{rest}")
+            found.append(m.groups())
+        if len(found) >= how_many:
+            return found[:how_many]
         if "[KERNEL PANIC]" in sess.text(start):
             raise Failure("the kernel panicked:\n" + sess.text(start)[-1500:])
         if time.monotonic() > deadline:
-            raise Failure(f"no count from netstress {mode} in {timeout:.0f} s:\n{sess.text(start)[-1500:]}")
+            raise Failure(f"{how_many} counts from netstress {mode} in {timeout:.0f} s, "
+                          f"and {len(found)} came:\n{sess.text(start)[-1500:]}")
         time.sleep(0.05)
+
+
+def read_count(sess, mode, timeout, start):
+    """The counts of netstress's first line for `mode`, from the console."""
+    return read_counts(sess, mode, 1, timeout, start)[0]
 
 
 def qemu(kernel_elf, ncpus, dump=None):
@@ -547,10 +625,13 @@ def qemu(kernel_elf, ncpus, dump=None):
 
 
 def phase_tcp(sess, partner, seconds, timeout):
-    """The echo and the sink at once: the guest's numbers are the host's."""
+    """The echo, two downloads and a push at once: the guest's numbers are
+    the host's."""
     start = len(sess.text())
     sess.send(f"netstress echo {partner.host} {partner.echo_port} {PIECE} &")
-    sess.send(f"netstress sink {partner.host} {partner.sink_port} &")
+    sess.send(f"netstress drain {partner.host} {partner.drain_port} &")
+    sess.send(f"netstress drain {partner.host} {partner.drain_slow_port} {Partner.DRAIN_PAUSE} &")
+    sess.send(f"netstress push {partner.host} {partner.push_port} {Partner.PUSH_BYTES} &")
     try:
         sent = while_watching(sess, start, lambda: partner.tcp_both_ways(seconds),
                               seconds + 2 * timeout)
@@ -559,15 +640,21 @@ def phase_tcp(sess, partner, seconds, timeout):
             raise Failure(f"{e}; {console_state(sess, start)}")
         raise
     echo_bytes, pieces = read_count(sess, "echo", timeout, start)
-    sink_bytes, sink_crc = read_count(sess, "sink", timeout, start)
+    drains = read_counts(sess, "drain", 2, timeout, start)
     check(int(echo_bytes) == sent["echo_bytes"],
           f"the guest echoed {echo_bytes} bytes, and {sent['echo_bytes']} went to it")
-    check(int(sink_bytes) == sent["sink_bytes"],
-          f"the sink took {sink_bytes} bytes, and {sent['sink_bytes']} went to it")
-    check(sink_crc == f"{sent['sink_crc']:08x}",
-          f"the sink summed {sink_crc}, and the host {sent['sink_crc']:08x}")
-    return (f"echo {sent['echo_bytes']} bytes, {sent['echo_bursts']} bursts lock-step, "
-            f"in {pieces} pieces; the sink took {sent['sink_bytes']} bytes whole")
+    for name, reader in (("drain", "a reader at full speed"), ("drain_slow", "a reader that pauses")):
+        want = (str(sent[name + "_bytes"]), f"{sent[name + '_crc']:08x}")
+        check(any(line[:2] == want for line in drains),
+              f"a download of {want[0]} bytes to {reader} summed {want[1]}, and the guest said {drains}")
+    pushed, push_ms = read_count(sess, "push", timeout, start)
+    check(int(pushed) == sent["push_bytes"] == Partner.PUSH_BYTES,
+          f"the guest pushed {pushed} bytes, and {sent['push_bytes']} came to the host, each where it belongs")
+    rate = sent["echo_bytes"] / max(seconds, 0.001) / 1e6
+    return (f"echo {sent['echo_bytes']} bytes back at {rate:.1f} MB/s in {pieces} pieces; "
+            f"downloads of {sent['drain_bytes']} bytes to a reader at full speed and of "
+            f"{sent['drain_slow_bytes']} to one that pauses came whole; a push of "
+            f"{sent['push_bytes']} bytes came right, in {push_ms} ms")
 
 
 def phase_udp(sess, partner, count, timeout):
@@ -636,7 +723,7 @@ def run_on(sess, cpus, args):
         partner.open()
 
         phases = [
-            ("echo", "echo and sink at once",
+            ("echo", "an echo at full speed, two downloads and a push at once",
              lambda: phase_tcp(sess, partner, args.seconds, args.timeout)),
             ("records", "records over UDP",
              lambda: phase_udp(sess, partner, args.records, args.timeout)),

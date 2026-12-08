@@ -4,10 +4,11 @@
 /* socktest: exercises the readiness and terminal surface a Malix desktop
  * needs -- poll() (pipes, ptys), named AF_UNIX sockets (bind_path /
  * connect_path, accept, blocking send), fcntl on those sockets
- * (O_NONBLOCK, descriptor flags, F_DUPFD) and the tty ioctls -- plus
- * /proc/cmdline.  One [pass] line per check; exits non-zero on any
- * failure so test scripts and self-hosting runs notice.  Written in the
- * C subset of the project's own compiler (declarations at block top). */
+ * (O_NONBLOCK, descriptor flags, F_DUPFD), the tty ioctls and what one
+ * read and one write carry through the kernel -- plus /proc/cmdline.  One
+ * [pass] line per check; exits non-zero on any failure so test scripts and
+ * self-hosting runs notice.  Written in the C subset of the project's own
+ * compiler (declarations at block top). */
 
 static int failures;
 
@@ -646,6 +647,155 @@ static void test_proc_cmdline(void) {
     }
 }
 
+/* --- what one read and one write carry through the kernel --- */
+
+/* A page at a time: one read takes a whole page out of a pipe.  And a read
+ * into a buffer that runs off its last page says so before it takes
+ * anything, so that the bytes it asked for are still there after. */
+static void test_page_at_a_time(void) {
+    static char expected[4096];
+    static char buf[8192];
+    char *pages;
+    int fds[2];
+    size_t i;
+    ssize_t n, total;
+    for (i = 0; i < sizeof(expected); i++) {
+        expected[i] = (char)(i * 13U + (i >> 8));
+    }
+    if (pipe(fds) < 0) {
+        fail("read: pipe() failed");
+        return;
+    }
+    if (write(fds[1], expected, sizeof(expected)) != (ssize_t)sizeof(expected)) {
+        fail("read: a page would not go into a pipe");
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    n = read(fds[0], buf, sizeof(buf));
+    if (n == (ssize_t)sizeof(expected) && memcmp(buf, expected, sizeof(expected)) == 0) {
+        ok("read: one read takes a page (4096 bytes) out of a pipe");
+    } else {
+        printf("[fail] read: one read took %ld bytes of the page that was in the pipe\n", (long)n);
+        failures++;
+    }
+    close(fds[0]);
+    close(fds[1]);
+
+    pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (pages == MAP_FAILED || munmap(pages + 4096, 4096) != 0) {
+        fail("read: two pages, the second taken away, were not to be had");
+        return;
+    }
+    if (pipe(fds) < 0) {
+        fail("read: pipe() failed");
+        return;
+    }
+    if (write(fds[1], expected, sizeof(expected)) != (ssize_t)sizeof(expected)) {
+        fail("read: a page would not go into a pipe");
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    /* No writer left: what is in the pipe is all there is, and the end of
+     * it says so */
+    close(fds[1]);
+    /* The last 100 bytes of the first page, then 100 that are nowhere */
+    n = read(fds[0], pages + 4096 - 100, 200);
+    if (n == -EFAULT) {
+        ok("read: a buffer that runs off its last page says EFAULT");
+    } else {
+        printf("[fail] read: a buffer that runs off its last page gave %ld, not EFAULT\n", (long)n);
+        failures++;
+    }
+    total = 0;
+    while (total < (ssize_t)sizeof(expected)) {
+        n = read(fds[0], buf + total, sizeof(expected) - (size_t)total);
+        if (n <= 0) {
+            break;
+        }
+        total += n;
+    }
+    if (total == (ssize_t)sizeof(expected) && memcmp(buf, expected, sizeof(expected)) == 0) {
+        ok("read: the bytes a failed read asked for are still in the pipe");
+    } else {
+        printf("[fail] read: %ld of the 4096 bytes were left in the pipe after a read that said"
+              " EFAULT\n",
+              (long)total);
+        failures++;
+    }
+    close(fds[0]);
+    munmap(pages, 4096);
+}
+
+/* A file of 4 MiB, written and read back a page at a time: whole, and in
+ * how long. */
+static void test_file_at_a_time(void) {
+    static char buf[4096];
+    int fd;
+    size_t i;
+    uint32_t off, sum, want;
+    ssize_t n, total;
+    uint64_t t0, t1, t2, t3;
+    const uint32_t size = 4U << 20;
+    fd = open_mode("/tmp/socktest.page", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fail("file: /tmp/socktest.page would not open for writing");
+        return;
+    }
+    t0 = uptime_ms();
+    for (off = 0; off < size; off += (uint32_t)sizeof(buf)) {
+        for (i = 0; i < sizeof(buf); i++) {
+            buf[i] = (char)(off + (uint32_t)i);
+        }
+        if (write(fd, buf, sizeof(buf)) != (ssize_t)sizeof(buf)) {
+            fail("file: a page did not go into the file");
+            close(fd);
+            return;
+        }
+    }
+    t1 = uptime_ms();
+    close(fd);
+    fd = open("/tmp/socktest.page", O_RDONLY);
+    if (fd < 0) {
+        fail("file: /tmp/socktest.page would not open for reading");
+        return;
+    }
+    t2 = uptime_ms();
+    sum = 0;
+    total = 0;
+    for (;;) {
+        n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            fail("file: a read of the file failed");
+            close(fd);
+            return;
+        }
+        if (n == 0) {
+            break;
+        }
+        for (i = 0; i < (size_t)n; i++) {
+            sum += (uint8_t)buf[i];
+        }
+        total += n;
+    }
+    t3 = uptime_ms();
+    close(fd);
+    unlink("/tmp/socktest.page");
+    want = 0;
+    for (off = 0; off < size; off++) {
+        want += (uint8_t)off;
+    }
+    if (total != (ssize_t)size || sum != want) {
+        printf("[fail] file: %ld bytes came back of %u, summed %u and not %u\n", (long)total,
+               size, sum, want);
+        failures++;
+        return;
+    }
+    printf("[pass] file: 4 MiB written in %lu ms and read in %lu ms, whole\n",
+           (unsigned long)(t1 - t0), (unsigned long)(t3 - t2));
+}
+
 int main(void) {
     test_poll_pipe();
     test_poll_pty_master();
@@ -653,6 +803,8 @@ int main(void) {
     test_blocking_send();
     test_fcntl();
     test_tty_ioctls();
+    test_page_at_a_time();
+    test_file_at_a_time();
     test_proc_cmdline();
 
     if (failures == 0) {

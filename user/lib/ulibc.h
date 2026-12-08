@@ -100,6 +100,11 @@ int          bind_path(int fd, const char *path);
 int          connect_path(int fd, const char *path);
 ssize_t      send(int fd, const void *buf, size_t len);
 ssize_t      recv(int fd, void *buf, size_t len);
+/* A datagram to an address, and one from wherever it came, with who sent
+ * it.  sendto goes to the peer connect named when ip is 0; a send over
+ * 1400 bytes says -EMSGSIZE and goes nowhere. */
+ssize_t      sendto(int fd, const void *buf, size_t len, uint32_t ip, uint16_t port);
+ssize_t      recvfrom(int fd, void *buf, size_t len, uint32_t *ip, uint16_t *port);
 int          net_ping(uint32_t ip, uint16_t seq);
 bool         parse_ipv4(const char *s, uint32_t *out);
 

@@ -4,11 +4,21 @@
  * the other end of everything, and the numbers printed here are compared
  * with the host's own.
  *
- *   echo <host> <port> <piece>  send back what comes, in pieces of <piece>
- *   sink <host> <port>          count what comes, and sum it; a byte goes
- *                               back for every 2 KiB taken
- *   udp  <host> <port>          check a stream of numbered records, four at
- *                               a time: a datagram back lets the next four go
+ *   echo <host> <port> <piece>  send back what comes, in pieces of <piece>,
+ *                               as fast as the socket takes them
+ *   udp  <host> <port>          check numbered records, four at a time, each
+ *                               one datagram that goes back as one: four back
+ *                               let the next four go
+ *   drain <host> <port> [pause] [hold]
+ *                               read a download to the end of it, and sum
+ *                               it; with a pause, sleep so many ms every 64
+ *                               reads: a reader slower than the wire; with
+ *                               a hold, that long away from the socket
+ *                               before the first read and after the last
+ *   push <host> <port> <bytes> [piece]
+ *                               send that many bytes as fast as the socket
+ *                               takes them, in pieces of that size (1400 if
+ *                               none is given), and say how long that took
  *   fanout <host> <port> <n> <records>
  *                               n processes send records on one socket at
  *                               once, a round at a time: each record must
@@ -18,7 +28,7 @@
  *                               round after round, and each is echoed a line
  */
 
-#define RECV_MAX 8192U /* what a socket holds at the most */
+#define RECV_MAX 8192U
 
 /* CRC-32 as zlib computes it: a sum both sides take of the same bytes */
 static uint32_t crc_table[256];
@@ -98,23 +108,31 @@ static int do_echo(uint32_t host, uint16_t port, uint32_t piece) {
     return 0;
 }
 
-/* A byte goes back for every SINK_CREDIT bytes taken.  A socket holds what
- * it holds, and what comes over that is dropped: so the host sends no more
- * than a few of these before a byte says they were taken. */
-#define SINK_CREDIT 2048U
+/* What comes is counted and summed to the end of the stream: the host
+ * sends all it has and closes.  With a pause the reader is the slower of
+ * the two, and nothing but the window keeps the bytes that wait for it.
+ * With a hold the program has other work: it leaves the socket alone that
+ * long when the data starts to come, and again once the last byte is in,
+ * before it closes. */
+#define DRAIN_READ 4096U
+#define DRAIN_PAUSE_EVERY 64U
 
-static int do_sink(uint32_t host, uint16_t port) {
-    static uint8_t buf[RECV_MAX];
+static int do_drain(uint32_t host, uint16_t port, uint32_t pause_ms, uint32_t hold_ms) {
+    static uint8_t buf[DRAIN_READ];
     int fd = connect_to(host, port, SOCK_STREAM);
     if (fd < 0) {
         return 1;
     }
-    uint64_t total = 0, credited = 0;
+    uint64_t t0 = uptime_ms();
+    if (hold_ms != 0U) {
+        msleep(hold_ms);
+    }
+    uint64_t total = 0, reads = 0;
     uint32_t crc = 0xFFFFFFFFU;
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf));
         if (n < 0) {
-            printf("netstress: sink: recv failed (%ld) after %lu bytes\n", (long)n, total);
+            printf("netstress: drain: recv failed (%ld) after %lu bytes\n", (long)n, total);
             close(fd);
             return 1;
         }
@@ -123,30 +141,28 @@ static int do_sink(uint32_t host, uint16_t port) {
         }
         crc = crc_feed(crc, buf, (size_t)n);
         total += (uint64_t)n;
-        while (total - credited >= SINK_CREDIT) {
-            uint8_t tick = 1;
-            if (send(fd, &tick, 1) != 1) {
-                printf("netstress: sink: a byte back did not go, after %lu bytes\n", total);
-                close(fd);
-                return 1;
-            }
-            credited += SINK_CREDIT;
+        reads++;
+        if (pause_ms != 0U && reads % DRAIN_PAUSE_EVERY == 0U) {
+            msleep(pause_ms);
         }
     }
+    printf("netstress: drain %lu bytes crc %08x in %lu ms\n",
+           total, crc ^ 0xFFFFFFFFU, uptime_ms() - t0);
+    if (hold_ms != 0U) {
+        msleep(hold_ms);
+    }
     close(fd);
-    printf("netstress: sink %lu bytes crc %08x\n", total, crc ^ 0xFFFFFFFFU);
     return 0;
 }
 
-/* A record is 16 bytes of head and a payload: the magic, the number, the
- * length of the payload, two bytes of nothing, and the payload's sum.  The
- * last record has no payload and the number that no other record has.  The
- * socket gives a stream of bytes, not datagrams, so a record is found by its
- * magic: bytes that are not the start of one came from a record cut short.
+/* A record is one datagram: 16 bytes of head (the magic, the number, the
+ * length of the payload, two bytes of nothing, and the payload's sum) and
+ * the payload.  The last record has no payload and the number that no
+ * other record has.  What comes whole goes back as it came, in one
+ * datagram, and the host holds the next four until four came back.
  *
- * The socket holds 8 KiB and drops over that, as a stream socket does: the
- * host sends four records and waits for a datagram back, which goes for
- * every four taken. */
+ * A datagram that is not one whole record, or that did not come from where
+ * the records come from, is a stray one. */
 
 #define REC_MAGIC 0x53545231U
 #define REC_HDR   16U
@@ -163,7 +179,7 @@ static uint32_t ld16(const uint8_t *p) {
 }
 
 static int do_udp(uint32_t host, uint16_t port) {
-    static uint8_t buf[4U * RECV_MAX];
+    static uint8_t buf[REC_HDR + REC_MAX];
     int fd = connect_to(host, port, SOCK_DGRAM);
     if (fd < 0) {
         return 1;
@@ -177,75 +193,53 @@ static int do_udp(uint32_t host, uint16_t port) {
         return 1;
     }
 
-    size_t have = 0;
     uint64_t good = 0, again = 0, broken = 0, stray = 0, lost = 0;
     uint32_t last = 0;
-    uint32_t taken = 0; /* records since the last word back */
     bool have_last = false;
     bool done = false;
     while (!done) {
-        ssize_t n = recv(fd, buf + have, sizeof(buf) - have);
+        uint32_t from_ip = 0;
+        uint16_t from_port = 0;
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), &from_ip, &from_port);
         if (n <= 0) {
             printf("netstress: udp: recv gave %ld after %lu records\n", (long)n, good);
             close(fd);
             return 1;
         }
-        have += (size_t)n;
-
-        size_t pos = 0;
-        while (have - pos >= REC_HDR) {
-            if (ld32(buf + pos) != REC_MAGIC) {
-                pos++;
-                stray++;
-                continue;
-            }
-            uint32_t seq = ld32(buf + pos + 4);
-            uint32_t len = ld16(buf + pos + 8);
-            uint32_t sum = ld32(buf + pos + 12);
-            if (len > REC_MAX || (seq == SEQ_END && len != 0)) {
-                pos += 4;
-                broken++;
-                continue;
-            }
-            if (have - pos < REC_HDR + len) {
-                break; /* the rest of the record is still to come */
-            }
-            if (seq == SEQ_END) {
-                done = true;
-            } else if (crc_of(buf + pos + REC_HDR, len) != sum) {
-                broken++;
-            } else {
-                good++;
-                if (have_last) {
-                    if (seq <= last) {
-                        again++;
-                    } else if (seq - last > 1U) {
-                        lost += seq - last - 1U;
-                    }
-                }
-                last = seq;
-                have_last = true;
-            }
-            pos += REC_HDR + len;
-            taken++;
-            if (taken == UDP_BURST) {
-                /* Four taken: the next four may come */
-                uint8_t go = 3;
-                if (send(fd, &go, 1) != 1) {
-                    printf("netstress: udp: a word back did not go, after %lu records\n", good);
-                    close(fd);
-                    return 1;
-                }
-                taken = 0;
-            }
+        if (from_ip != host || from_port != port || n < (ssize_t)REC_HDR) {
+            stray++;
+            continue;
         }
-        memmove(buf, buf + pos, have - pos);
-        have -= pos;
-        if (have == sizeof(buf)) {
-            /* A full buffer and not one record in it: the stream is not
-             * what was sent.  It is dropped, and counted. */
-            stray += have;
-            have = 0;
+        uint32_t seq = ld32(buf + 4);
+        uint32_t len = ld16(buf + 8);
+        uint32_t sum = ld32(buf + 12);
+        if (ld32(buf) != REC_MAGIC || len > REC_MAX || (seq == SEQ_END && len != 0U) ||
+            (uint32_t)n != REC_HDR + len) {
+            stray++; /* cut, or two in one, or not a record */
+            continue;
+        }
+        if (seq == SEQ_END) {
+            done = true;
+        } else if (crc_of(buf + REC_HDR, len) != sum) {
+            broken++;
+        } else {
+            good++;
+            if (have_last) {
+                if (seq <= last) {
+                    again++;
+                } else if (seq - last > 1U) {
+                    lost += seq - last - 1U;
+                }
+            }
+            last = seq;
+            have_last = true;
+        }
+        /* What came whole goes back whole: one datagram */
+        if (send(fd, buf, (size_t)n) != n) {
+            printf("netstress: udp: a record of %ld bytes did not go back, after %lu records\n",
+                   (long)n, good);
+            close(fd);
+            return 1;
         }
     }
 
@@ -254,6 +248,50 @@ static int do_udp(uint32_t host, uint16_t port) {
     close(fd);
     printf("netstress: udp %lu records, %lu again, %lu broken, %lu stray, %lu lost\n",
            good, again, broken, stray, lost);
+    return 0;
+}
+
+/* Each byte of a push is a function of its place, so that the other end
+ * can tell what came from what did not, and whether it came in order.  A
+ * push goes in pieces of the size given, 1400 bytes if none is. */
+#define PUSH_PIECE 1400U
+#define PUSH_MAX   65536U
+
+static uint8_t push_byte(uint32_t off) {
+    return (uint8_t)(off * 7U + (off >> 8));
+}
+
+static int do_push(uint32_t host, uint16_t port, uint32_t bytes, uint32_t piece) {
+    static uint8_t buf[PUSH_MAX];
+    if (piece == 0U || piece > sizeof(buf)) {
+        piece = PUSH_PIECE;
+    }
+    int fd = connect_to(host, port, SOCK_STREAM);
+    if (fd < 0) {
+        return 1;
+    }
+    uint64_t t0 = uptime_ms();
+    uint32_t sent = 0;
+    while (sent < bytes) {
+        size_t n = bytes - sent;
+        if (n > piece) {
+            n = piece;
+        }
+        for (size_t i = 0; i < n; i++) {
+            buf[i] = push_byte(sent + (uint32_t)i);
+        }
+        ssize_t s = send(fd, buf, n);
+        if (s <= 0) {
+            printf("netstress: push: send said %ld after %lu bytes, in %lu ms\n",
+                   (long)s, (uint64_t)sent, uptime_ms() - t0);
+            close(fd);
+            return 1;
+        }
+        sent += (uint32_t)s;
+    }
+    uint64_t ms = uptime_ms() - t0;
+    close(fd);
+    printf("netstress: push %lu bytes in %lu ms\n", (uint64_t)sent, ms);
     return 0;
 }
 
@@ -284,8 +322,8 @@ static size_t put_uint(char *buf, uint32_t v) {
 
 /* A record of the fanout: 20 bytes of head (the magic, who sends, its
  * number, the length of the payload, the payload's sum) and its payload.
- * A write reaches the socket 256 bytes at a time, and each of those is a
- * segment of its own: so a record is 256 bytes, one segment, and what
+ * A write of a socket is a segment of its own up to 1400 bytes: so a
+ * record is 256 bytes, written in one write, one segment, and what
  * several processes send at once interleaves by the record.  Each must
  * come once, and whole. */
 
@@ -542,8 +580,9 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         dprintf(STDERR_FILENO,
                 "usage: netstress echo <host> <port> <piece>\n"
-                "       netstress sink <host> <port>\n"
                 "       netstress udp <host> <port>\n"
+                "       netstress drain <host> <port> [pause] [hold]\n"
+                "       netstress push <host> <port> <bytes> [piece]\n"
                 "       netstress fanout <host> <port> <n> <records>\n"
                 "       netstress clients <host> <port> <n> <rounds>\n");
         return 2;
@@ -566,17 +605,26 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "echo") == 0 && argc == 5) {
         uint32_t piece = (uint32_t)atoi(argv[4]);
-        if (piece == 0 || piece > 1400U) {
-            dprintf(STDERR_FILENO, "netstress: a piece is 1 to 1400 bytes\n");
+        if (piece == 0 || piece > RECV_MAX) {
+            dprintf(STDERR_FILENO, "netstress: a piece is 1 to 8192 bytes\n");
             return 2;
         }
         return do_echo(host, port, piece);
     }
-    if (strcmp(argv[1], "sink") == 0 && argc == 4) {
-        return do_sink(host, port);
-    }
     if (strcmp(argv[1], "udp") == 0 && argc == 4) {
         return do_udp(host, port);
+    }
+    if (strcmp(argv[1], "drain") == 0 && (argc == 4 || argc == 5 || argc == 6)) {
+        return do_drain(host, port, argc >= 5 ? (uint32_t)atoi(argv[4]) : 0U,
+                        argc == 6 ? (uint32_t)atoi(argv[5]) : 0U);
+    }
+    if (strcmp(argv[1], "push") == 0 && (argc == 5 || argc == 6)) {
+        uint32_t bytes = (uint32_t)atoi(argv[4]);
+        if (bytes == 0U) {
+            dprintf(STDERR_FILENO, "netstress: a push is of some bytes\n");
+            return 2;
+        }
+        return do_push(host, port, bytes, argc == 6 ? (uint32_t)atoi(argv[5]) : 0U);
     }
     if ((strcmp(argv[1], "fanout") == 0 || strcmp(argv[1], "clients") == 0) && argc == 6) {
         uint32_t procs = (uint32_t)atoi(argv[4]);

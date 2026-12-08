@@ -292,6 +292,17 @@ ssize_t recv(int fd, void *buf, size_t len) {
     return (ssize_t)__malix_syscall(SYS_RECV, (uint64_t)fd, (uint64_t)(uintptr_t)buf, (uint64_t)len, 0);
 }
 
+ssize_t sendto(int fd, const void *buf, size_t len, uint32_t ip, uint16_t port) {
+    return (ssize_t)__malix_syscall(SYS_SENDTO, (uint64_t)fd, (uint64_t)(uintptr_t)buf,
+                                    (uint64_t)len, (uint64_t)ip, (uint64_t)port);
+}
+
+ssize_t recvfrom(int fd, void *buf, size_t len, uint32_t *ip, uint16_t *port) {
+    return (ssize_t)__malix_syscall(SYS_RECVFROM, (uint64_t)fd, (uint64_t)(uintptr_t)buf,
+                                    (uint64_t)len, (uint64_t)(uintptr_t)ip,
+                                    (uint64_t)(uintptr_t)port);
+}
+
 int net_ping(uint32_t ip, uint16_t seq) {
     return (int)__malix_syscall(SYS_PING, (uint64_t)ip, (uint64_t)seq, 0, 0);
 }

@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
 
     dprintf(fd, "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", path, argv[1]);
 
-    char buf[512];
+    static char buf[4096]; /* a page: what one recv brings through the kernel */
     ssize_t n;
     while ((n = recv(fd, buf, sizeof(buf))) > 0) {
         write(STDOUT_FILENO, buf, (size_t)n);

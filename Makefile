@@ -180,7 +180,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software \
-        test test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all \
         test-make test-tools test-selfhost-build test-selfhost-tools \
@@ -320,6 +320,9 @@ test-net-unbound: build
 
 test-net-stress: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net-stress
+
+test-net-tcp: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-net-tcp
 
 test-gpu: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-gpu
@@ -505,6 +508,13 @@ test-net-unbound: $(KERNEL_ELF)
 test-net-stress: $(KERNEL_ELF)
 	python3 scripts/test_net_stress.py $(KERNEL_ELF)
 
+# The sender of the guest's TCP against a host whose behaviour is scripted
+# (scripts/netwire.py is the other end of the wire): a segment, an answer, a
+# FIN or a SYN lost on the way, a window shut and opened, a segment or a FIN
+# sent twice, a segment past the window, a peer gone silent
+test-net-tcp: $(KERNEL_ELF)
+	python3 scripts/test_net_tcp.py $(KERNEL_ELF)
+
 test-gpu: $(KERNEL_ELF)
 	python3 scripts/test_gpu.py $(KERNEL_ELF)
 
@@ -639,7 +649,7 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
-test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-software test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+test-all: test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools test-selfhost test-toolchain test-gcc-build test-software test-reboot-host test-fdt test-image test-raspi4 test-sdcard
 
 $(DISK_IMG):
 	@mkdir -p $(dir $@)
@@ -799,7 +809,7 @@ $(KERNEL_IMG): selfhost $(SELFHOST_IMG)
 # tree: what tells a fault of the kernel's from one of the compiler's code.
 # test-mcc and test-bootstrap read the payload of the default image and are
 # not among them.
-KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-gpu test-desktop test-desktop-smp \
+KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-busybox test-dyn test-python test-image
 
 test-gcc-kernel:

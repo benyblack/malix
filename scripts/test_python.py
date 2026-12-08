@@ -157,6 +157,47 @@ assert r.returncode == 0
 print("subprocess-ok")
 """
 
+UDP_PY = """import socket
+# Datagrams to the host and back, each one, and whole, with the address of
+# who sent each one
+HOST = ("10.0.2.2", 18182)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(30)
+for n in (1, 100, 1000, 1400):
+    data = bytes((n + i) & 0xFF for i in range(n))
+    s.sendto(data, HOST)
+    back, who = s.recvfrom(2048)
+    assert back == data, (n, len(back))
+    assert who == HOST, who
+# Two sent one after the other come back as two, each whole: a socket
+# gives datagrams, not what happened to be in it when read
+a, b = b"first", bytes(range(200))
+s.sendto(a, HOST)
+s.sendto(b, HOST)
+got = [s.recvfrom(2048) for _ in range(2)]
+assert [g[0] for g in got] == [a, b], got
+assert [g[1] for g in got] == [HOST, HOST], got
+me = s.getsockname()
+assert me[1] != 0, me
+# One datagram too many bytes: nowhere, and it says so
+try:
+    s.sendto(b"x" * 1401, HOST)
+    raise AssertionError("a datagram of 1401 bytes went")
+except OSError as e:
+    assert e.errno == 90, e.errno
+# Connected to nobody: a plain send has nowhere to go
+try:
+    s.send(b"x")
+    raise AssertionError("a send to nowhere went")
+except OSError as e:
+    assert e.errno == 89, e.errno
+s.connect(HOST)
+assert s.getpeername() == HOST, s.getpeername()
+s.send(b"connected")
+assert s.recv(2048) == b"connected"
+print("udp-ok", me[1])
+"""
+
 PTY_PY = """import os, pty
 m, s = pty.openpty()
 os.write(s, b"pty-roundtrip\\n")
@@ -186,7 +227,7 @@ def image_source_stamp() -> str:
             pass
     # The test programs are baked into the image too
     for body in (THREADS_PY, JSON_PY, IO_PY, OUTBOUND_PY, INBOUND_PY, SUBPROC_PY,
-                 STRESS_PY, PTY_PY):
+                 STRESS_PY, PTY_PY, UDP_PY):
         h.update(body.encode())
     return h.hexdigest()[:16]
 
@@ -228,7 +269,7 @@ def build_python_disk(disk_path: str) -> None:
                            ("t_io.py", IO_PY), ("t_outbound.py", OUTBOUND_PY),
                            ("t_inbound.py", INBOUND_PY), ("t_subproc.py", SUBPROC_PY),
                            ("t_stress.py", STRESS_PY),
-                           ("t_pty_roundtrip.py", PTY_PY)):
+                           ("t_pty_roundtrip.py", PTY_PY), ("t_udp.py", UDP_PY)):
             with open(os.path.join(tmp, "py_tests", name), "w") as f:
                 f.write(body)
 
@@ -392,6 +433,36 @@ class HostHttpServer:
         self.httpd.server_close()
 
 
+class UdpEcho:
+    """Answers each datagram of the guest with itself, and notes how long
+    each one was."""
+
+    def __init__(self, port: int) -> None:
+        import socket
+        import threading
+        self.sizes = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.settimeout(1.0)
+        self.running = True
+
+        def serve():
+            while self.running:
+                try:
+                    data, who = self.sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                self.sizes.append(len(data))
+                self.sock.sendto(data, who)
+        threading.Thread(target=serve, daemon=True).start()
+
+    def stop(self) -> None:
+        self.running = False
+        self.sock.close()
+
+
 def fetch_host_forwarded(path: str) -> bytes:
     """Fetch http://127.0.0.1:18000<path> from the host side (QEMU hostfwd)."""
     import urllib.request
@@ -489,6 +560,16 @@ def main() -> int:
         # background job gets no second one
         vm.read_quiet(quiet_s=2.0, max_s=10.0)
         print("[pass] 5b. inbound http.server (guest fetch + host via hostfwd)")
+
+        # 5c. datagrams: sendto, recvfrom with the address, getpeername and
+        #     getsockname; each datagram one on the wire, in both directions
+        udp_echo = UdpEcho(18182)
+        vm.run_cmd(f"{PY} -B /disk/py_tests/t_udp.py", ["udp-ok"], timeout=300.0)
+        udp_echo.stop()
+        # 1, 100, 1000 and 1400; then "first" and 200 bytes; then "connected"
+        assert udp_echo.sizes == [1, 100, 1000, 1400, 5, 200, 9], udp_echo.sizes
+        print("[pass] 5c. UDP datagrams whole with their addresses (sendto, recvfrom, "
+              "getpeername)")
 
         # 6. subprocess (posix_spawn/vfork clone path)
         vm.run_cmd(f"{PY} -B /disk/py_tests/t_subproc.py", ["subprocess-ok"],

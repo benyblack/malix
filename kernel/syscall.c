@@ -76,6 +76,49 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
     return 0;
 }
 
+/* What one read and one write carry through the kernel at a time: a page.
+ * The cache of a file is made of pages, a pipe takes a page whole, and a
+ * segment of TCP carries 1400 bytes.  The buffer is on the kernel stack,
+ * which read and write enter at the top of.  Of its 32 KiB, the deepest a
+ * read or a write went, over the suites with a pattern laid over each
+ * stack at the entry of every use, was 20032 bytes: a send on a socket,
+ * under python3.13, where the page sits on the network's own frames.  The
+ * chains the page is not on went no deeper: connect's, the deepest of
+ * them, at 18816. */
+#define IO_CHUNK 4096U
+
+/* Makes the pages of the program's memory at `uva` resident and writable,
+ * as copy_to_user would make them, and copies nothing.  A read takes from
+ * a pipe, a socket or a device what it then hands to copy_to_user: asked
+ * first, this makes the copy one that cannot fail. */
+int user_range_ready(struct proc *p, uint64_t uva, size_t len) {
+    bool is_cur = (p == proc_current());
+    size_t done = 0;
+    while (done < len) {
+        if (is_cur) {
+            vm_ensure_mapped(p, uva + done, true);
+        }
+        uint64_t pa = mmu_lookup_pa_write(p->mm->pagetable, uva + done);
+        if (!pa) {
+            if (is_cur && vm_handle_fault(p, uva + done, true, false) == 0) {
+                pa = mmu_lookup_pa_write(p->mm->pagetable, uva + done);
+            }
+            if (!pa) {
+                return -EFAULT;
+            }
+        }
+        done += PAGE_SIZE - ((uva + done) & (PAGE_SIZE - 1UL));
+    }
+    return 0;
+}
+
+/* Whether what a read takes from this file is gone from the file once it
+ * is taken: a pipe, a socket, a device.  A file's bytes stay where they
+ * are, and the offset is all that a failed copy costs. */
+static bool read_consumes(const struct file *f) {
+    return f->type == FT_PIPE || f->type == FT_SOCK || f->type == FT_DEV || f->type == FT_TTY;
+}
+
 int copy_str_from_user(struct proc *p, char *kdst, uint64_t uva, size_t max_len) {
     bool is_cur = (p == proc_current());
     for (size_t i = 0; i < max_len; i++) {
@@ -159,18 +202,25 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
     if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
         return -EBADF;
     }
+    struct file *f = proc_get_file(p, fd);
     if (count == 0) {
         return 0;
     }
 
-    char kbuf[256];
+    char kbuf[IO_CHUNK];
+    bool consumes = read_consumes(f);
     ssize_t total = 0;
     while ((size_t)total < count) {
         size_t chunk = count - (size_t)total;
         if (chunk > sizeof(kbuf)) {
             chunk = sizeof(kbuf);
         }
-        ssize_t n = fs_read(proc_get_file(p, fd), kbuf, chunk);
+        /* What this read takes, it cannot put back: the program's buffer is
+         * made good for it before anything is taken */
+        if (consumes && user_range_ready(p, buf_va + (uint64_t)total, chunk) < 0) {
+            return total > 0 ? total : -EFAULT;
+        }
+        ssize_t n = fs_read(f, kbuf, chunk);
         if (n < 0) {
             return total > 0 ? total : n;
         }
@@ -181,9 +231,9 @@ int64_t sys_read(struct proc *p, int fd, uint64_t buf_va, size_t count) {
             return -EFAULT;
         }
         total += n;
-        /* Interactive console, pipe, or socket returns as soon as data is available */
-        if (proc_get_file(p, fd)->type == FT_DEV || proc_get_file(p, fd)->type == FT_PIPE ||
-            proc_get_file(p, fd)->type == FT_SOCK || (size_t)n < chunk) {
+        /* Console, pipe, or socket returns as soon as data is available */
+        if (f->type == FT_DEV || f->type == FT_PIPE ||
+            f->type == FT_SOCK || (size_t)n < chunk) {
             break;
         }
     }
@@ -198,7 +248,7 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         return 0;
     }
 
-    char kbuf[256];
+    char kbuf[IO_CHUNK];
     ssize_t total = 0;
     while ((size_t)total < count) {
         size_t chunk = count - (size_t)total;
@@ -218,6 +268,92 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         }
     }
     return total;
+}
+
+/* A datagram to `ip:port`, or to the peer connect named when `ip` is 0:
+ * what SYS_SENDTO and the Linux ABI's sendto come to.  A datagram is no
+ * longer than the buffer, so it is one copy from the program. */
+int64_t sys_sendto(struct proc *p, int fd, uint64_t buf_va, size_t count,
+                   uint32_t ip, uint16_t port) {
+    struct file *f = (fd < 0 || fd >= NOFILE) ? NULL : proc_get_file(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type != FT_SOCK) {
+        return -ENOTSOCK;
+    }
+    if (sock_get_type(f->sock) != SOCK_DGRAM) {
+        return sys_write(p, fd, buf_va, count); /* a stream sends where it is connected */
+    }
+    if (count > UDP_MAX_PAYLOAD) {
+        return -EMSGSIZE;
+    }
+    char kbuf[UDP_MAX_PAYLOAD]; /* no datagram is longer, and the stack is the kernel's tightest thing */
+    if (count > 0 && copy_from_user(p, kbuf, buf_va, count) < 0) {
+        return -EFAULT;
+    }
+    return fs_sendto(f, kbuf, count, ip, port);
+}
+
+/* One datagram out, with who sent it in `ip` and `port` when they are
+ * given.  They are the kernel's to fill: the ABI of Malix hands the two to
+ * the program as they are, and the Linux ABI dresses them as a sockaddr. */
+int64_t sys_recvfrom(struct proc *p, int fd, uint64_t buf_va, size_t count,
+                     uint32_t *ip, uint16_t *port) {
+    struct file *f = (fd < 0 || fd >= NOFILE) ? NULL : proc_get_file(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type != FT_SOCK) {
+        return -ENOTSOCK;
+    }
+    if (sock_get_type(f->sock) != SOCK_DGRAM) {
+        return sys_read(p, fd, buf_va, count);
+    }
+    if (count == 0) {
+        return 0;
+    }
+    if (count > UDP_MAX_PAYLOAD) {
+        count = UDP_MAX_PAYLOAD; /* no datagram is longer */
+    }
+    if (user_range_ready(p, buf_va, count) < 0) {
+        return -EFAULT;
+    }
+    char kbuf[UDP_MAX_PAYLOAD];
+    uint32_t from_ip = 0;
+    uint16_t from_port = 0;
+    ssize_t n = fs_recvfrom(f, kbuf, count, &from_ip, &from_port);
+    if (n < 0) {
+        return n;
+    }
+    if (copy_to_user(p, buf_va, kbuf, (size_t)n) < 0) {
+        return -EFAULT;
+    }
+    if (ip) {
+        *ip = from_ip;
+    }
+    if (port) {
+        *port = from_port;
+    }
+    return n;
+}
+
+/* Malix's ABI: the address and the port go to the program as two words */
+static int64_t sys_recvfrom_abi(struct proc *p, int fd, uint64_t buf_va, size_t count,
+                                uint64_t ip_va, uint64_t port_va) {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    int64_t n = sys_recvfrom(p, fd, buf_va, count, &ip, &port);
+    if (n < 0) {
+        return n;
+    }
+    if (ip_va != 0 && copy_to_user(p, ip_va, &ip, sizeof(ip)) < 0) {
+        return -EFAULT;
+    }
+    if (port_va != 0 && copy_to_user(p, port_va, &port, sizeof(port)) < 0) {
+        return -EFAULT;
+    }
+    return n;
 }
 
 /* Lazy brk: only adjusts the brk cursor and the heap VMA; pages materialize
@@ -981,6 +1117,14 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = (rc < 0) ? rc : (int64_t)rtt;
         break;
     }
+
+    case SYS_SENDTO:
+        ret = sys_sendto(p, (int)a0, a1, (size_t)a2, (uint32_t)a3, (uint16_t)a4);
+        break;
+
+    case SYS_RECVFROM:
+        ret = sys_recvfrom_abi(p, (int)a0, a1, (size_t)a2, a3, a4);
+        break;
 
     case SYS_REBOOT:
         if (a0 == MALIX_REBOOT_POWEROFF || a0 == MALIX_REBOOT_RESTART) {
