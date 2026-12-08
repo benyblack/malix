@@ -26,6 +26,10 @@ void    net_init(void);
 void    net_rx_frame(const uint8_t *frame, size_t len);
 int     net_ping(uint32_t dst_ip, uint16_t seq, uint32_t *rtt_ms_out);
 bool    net_has_link(void);
+/* The stack's share of the clock's tick, from the timer's interrupt on the
+ * first CPU: what a socket sent and has not heard of goes again, and the
+ * slots the programs let go of come back in their time */
+void    net_tick(void);
 
 /* Socket operations */
 struct socket *sock_create(int domain, int type, int proto);
