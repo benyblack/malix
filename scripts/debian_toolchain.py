@@ -200,7 +200,7 @@ def run(cmd, cwd=None):
 
 class QemuDiskSession:
     def __init__(self, kernel_elf: str, disk_img: str, mem_mb: int = 512,
-                 cmdline: str = "") -> None:
+                 cmdline: str = "", ncpus: int = 1) -> None:
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -208,7 +208,7 @@ class QemuDiskSession:
             "-M", "virt,gic-version=2",
             "-cpu", "cortex-a53",
             "-m", "%dM" % mem_mb,
-            "-smp", "1",
+            "-smp", str(ncpus),
             "-nic", "none",
             "-nographic",
             "-monitor", "none",

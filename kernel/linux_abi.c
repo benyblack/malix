@@ -41,6 +41,7 @@
 #define LNR_FCNTL           25
 #define LNR_IOCTL           29
 #define LNR_FLOCK           32
+#define LNR_MKNODAT         33
 #define LNR_MKDIRAT         34
 #define LNR_UNLINKAT        35
 #define LNR_SYMLINKAT       36
@@ -641,22 +642,27 @@ static int64_t do_nanosleep(struct proc *p, uint64_t req_va, uint64_t rem_va) {
                   (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
     uint64_t ticks = ns_to_ticks(ns);
     uint64_t start = timer_ticks();
-    if (ticks > 0) {
-        proc_sleep_ticks(ticks);
-    }
-    if (sig_actionable_mask(p) != 0) {
-        /* Interrupted: report the remaining time if a rem buffer was given */
-        if (rem_va) {
-            uint64_t tick_ns = 1000000000UL / TIMER_HZ;
-            uint64_t slept = (timer_ticks() - start) * tick_ns;
-            struct linux_timespec rem;
-            rem.tv_sec  = (int64_t)((ns - slept) / 1000000000UL);
-            rem.tv_nsec = (int64_t)((ns - slept) % 1000000000UL);
-            copy_to_user(p, rem_va, &rem, sizeof(rem));
+    uint64_t deadline_tick = ticks > 0 ? start + ticks : 0;
+    for (;;) {
+        if (sig_actionable_mask(p) != 0) {
+            /* Interrupted: report the remaining time if a rem buffer was given */
+            if (rem_va) {
+                uint64_t tick_ns = 1000000000UL / TIMER_HZ;
+                uint64_t slept = (timer_ticks() - start) * tick_ns;
+                uint64_t left_ns = slept < ns ? ns - slept : 0;
+                struct linux_timespec rem;
+                rem.tv_sec  = (int64_t)(left_ns / 1000000000UL);
+                rem.tv_nsec = (int64_t)(left_ns % 1000000000UL);
+                copy_to_user(p, rem_va, &rem, sizeof(rem));
+            }
+            return -EINTR;
         }
-        return -EINTR;
+        int64_t left = deadline_tick != 0 ? (int64_t)(deadline_tick - timer_ticks()) : 0;
+        if (left <= 0) {
+            return 0;
+        }
+        proc_sleep_ticks((uint64_t)left);
     }
-    return 0;
 }
 
 static int64_t do_clock_nanosleep(struct proc *p, uint64_t clk, uint64_t flags,
@@ -701,19 +707,25 @@ static int64_t do_clock_nanosleep(struct proc *p, uint64_t clk, uint64_t flags,
                    (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
     }
     uint64_t ticks = ns_to_ticks(delta_ns);
-    if (ticks > 0) {
-        proc_sleep_ticks(ticks);
-    }
-    if (sig_actionable_mask(p) != 0) {
-        /* ABSTIME sleeps report time left; relative report remaining (0 for
-         * simplicity since the coarse tick already elapsed) */
-        if (rem_va && !(flags & TIMER_ABSTIME)) {
-            struct linux_timespec rem = { 0, 0 };
-            copy_to_user(p, rem_va, &rem, sizeof(rem));
+    /* The whole of it is slept unless a signal is to be taken: woken with
+     * nothing to take, the rest is slept */
+    uint64_t deadline_tick = ticks > 0 ? timer_ticks() + ticks : 0;
+    for (;;) {
+        if (sig_actionable_mask(p) != 0) {
+            /* ABSTIME sleeps report time left; relative report remaining (0 for
+             * simplicity since the coarse tick already elapsed) */
+            if (rem_va && !(flags & TIMER_ABSTIME)) {
+                struct linux_timespec rem = { 0, 0 };
+                copy_to_user(p, rem_va, &rem, sizeof(rem));
+            }
+            return -EINTR;
         }
-        return -EINTR;
+        int64_t left = deadline_tick != 0 ? (int64_t)(deadline_tick - timer_ticks()) : 0;
+        if (left <= 0) {
+            return 0;
+        }
+        proc_sleep_ticks((uint64_t)left);
     }
-    return 0;
 }
 
 
@@ -1463,7 +1475,7 @@ static int64_t do_epoll_pwait(struct proc *p, int epfd,
             return -EFAULT;
         }
         saved_blocked = p->sig_blocked;
-        sig_set_blocked(p, newmask, SIG_SETMASK);
+        sig_set_blocked(p, sig_mask_from_linux(newmask), SIG_SETMASK);
         swapped = true;
     }
 mask_done:;
@@ -1496,6 +1508,10 @@ mask_done:;
             rc = count;
             break;
         }
+        if (sig_actionable_mask(p) != 0) {
+            rc = -EINTR;
+            break;
+        }
         if (deadline_tick != UINT64_MAX && timer_ticks() >= deadline_tick) {
             rc = 0;
             break;
@@ -1517,7 +1533,7 @@ mask_done:;
     }
     kfree(evbuf);
     if (swapped) {
-        sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+        sig_wait_end(p, saved_blocked, rc == -EINTR);
     }
     return rc;
 }
@@ -2224,10 +2240,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_PIDFD_OPEN:
     case LNR_IO_URING_SETUP:
     case LNR_COPY_FILE_RANGE:
+    case LNR_MKNODAT:
         ret = -ENOSYS; /* known-unimplemented: fail quietly (glibc/python
                         * fall back without a kernel log; cp begins each
                         * file with copy_file_range and copies it by read
-                        * and write when that is declined) */
+                        * and write when that is declined; GNU make -j tries
+                        * mkfifo first and falls back to a pipe job server) */
         break;
 
     case LNR_FCHOWNAT:
@@ -2337,12 +2355,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 break;
             }
             saved_blocked = p->sig_blocked;
-            sig_set_blocked(p, newmask, SIG_SETMASK);
+            sig_set_blocked(p, sig_mask_from_linux(newmask), SIG_SETMASK);
             swapped = true;
         }
         ret = poll_wait(p, (struct pollfd *)pfds, scan, deadline);
         if (swapped) {
-            sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+            sig_wait_end(p, saved_blocked, ret == -EINTR);
         }
         if (scan > 0) {
             copy_to_user(p, a0, pfds, (size_t)scan * sizeof(struct linux_pollfd));
@@ -2405,7 +2423,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                     break;
                 }
                 saved_blocked = p->sig_blocked;
-                sig_set_blocked(p, newmask, SIG_SETMASK);
+                sig_set_blocked(p, sig_mask_from_linux(newmask), SIG_SETMASK);
                 swapped = true;
             }
         }
@@ -2416,7 +2434,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = poll_wait(p, (struct pollfd *)pfds, 0, deadline);
         }
         if (swapped) {
-            sig_set_blocked(p, saved_blocked, SIG_SETMASK);
+            sig_wait_end(p, saved_blocked, ret == -EINTR);
         }
         /* Map ready events back into the fd_sets (a hangup or error makes a
          * fd both readable and writable, as select(2) does) */
@@ -2649,7 +2667,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             old_sa.sa_handler  = p->sighand->sig_handlers[sig];
             old_sa.sa_flags    = p->sighand->sig_act_flags[sig];
             old_sa.sa_restorer = NULL;
-            old_sa.sa_mask     = p->sighand->sig_sa_mask[sig];
+            old_sa.sa_mask     = sig_mask_to_linux(p->sighand->sig_sa_mask[sig]);
             if (copy_to_user(p, a2, &old_sa, sizeof(old_sa)) < 0) {
                 ret = -EFAULT;
                 break;
@@ -2666,7 +2684,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
              * reported back, so a program restoring a saved action cannot
              * resurrect a stale restorer pointer). */
             p->sighand->sig_act_flags[sig] = new_sa.sa_flags & ~(uint64_t)SA_RESTORER;
-            p->sighand->sig_sa_mask[sig]   = new_sa.sa_mask;
+            p->sighand->sig_sa_mask[sig]   = sig_mask_from_linux(new_sa.sa_mask);
         }
         ret = 0;
         break;
@@ -2678,7 +2696,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         if (a2 != 0) {
-            uint64_t old = p->sig_blocked;
+            uint64_t old = sig_mask_to_linux(p->sig_blocked);
             if (copy_to_user(p, a2, &old, sizeof(old)) < 0) {
                 ret = -EFAULT;
                 break;
@@ -2694,7 +2712,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 ret = -EINVAL;
                 break;
             }
-            sig_set_blocked(p, newmask, (int)a0);
+            sig_set_blocked(p, sig_mask_from_linux(newmask), (int)a0);
         }
         ret = 0;
         break;
@@ -2706,7 +2724,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         /* Pending = thread-directed + process-directed (unfiltered) */
-        uint64_t mask = p->sig_pending | p->leader->sig_pending_grp;
+        uint64_t mask = sig_mask_to_linux(p->sig_pending | p->leader->sig_pending_grp);
         ret = copy_to_user(p, a0, &mask, sizeof(mask)) < 0 ? -EFAULT : 0;
         break;
     }
@@ -2722,12 +2740,14 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         uint64_t saved = p->sig_blocked;
-        sig_set_blocked(p, newmask, SIG_SETMASK);
+        sig_set_blocked(p, sig_mask_from_linux(newmask), SIG_SETMASK);
         p->sig_suspend_saved = saved;
         p->sig_in_sigsuspend = true;
+        proc_lock_take();
         while (sig_actionable_mask(p) == 0) {
-            proc_sleep(p);
+            proc_sleep_registered(p, 0);
         }
+        proc_lock_give();
         /* The mask given stays until the signal is taken at the return to
          * EL0: the handler runs under it, and its frame keeps the mask of
          * before for sigreturn, as Linux has it.  Restored here, the signal

@@ -523,12 +523,71 @@ static int test_diskverify(void) {
     return 0;
 }
 
+/* Concurrent ext2 truncate/unlink vs cold demand-page mmap fills on SMP:
+ * tests that pagecache_get_page does not hold pc_lock across ext2_fill_page
+ * (which inverted ext2_io_lock -> pc_lock in ext2_truncate/ext2_unlink). */
+static int test_disksmp(void) {
+    struct malix_stat st;
+    if (stat("/disk/big.bin", &st) != 0 || st.size < 65536) {
+        printf("FAIL: disksmp stat /disk/big.bin\n");
+        return 1;
+    }
+    size_t map_len = (size_t)(st.size & ~(uint64_t)(PAGE_SIZE - 1));
+    pid_t p1 = fork();
+    if (p1 == 0) {
+        for (int r = 0; r < 80; r++) {
+            int fd = open("/disk/trunc_smp.tmp", O_CREAT | O_WRONLY | O_TRUNC);
+            if (fd < 0) {
+                exit(2);
+            }
+            write(fd, "x", 1);
+            close(fd);
+            unlink("/disk/trunc_smp.tmp");
+        }
+        exit(0);
+    }
+    pid_t p2 = fork();
+    if (p2 == 0) {
+        int fd = open("/disk/big.bin", O_RDONLY);
+        if (fd < 0) {
+            exit(3);
+        }
+        uint8_t *m = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) {
+            close(fd);
+            exit(4);
+        }
+        volatile uint32_t sum = 0;
+        for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+            sum += m[off];
+        }
+        (void)sum;
+        munmap(m, map_len);
+        close(fd);
+        exit(0);
+    }
+    int st1 = -1, st2 = -1;
+    if (waitpid(p1, &st1, 0) != p1 || st1 != 0) {
+        printf("FAIL: disksmp trunc child st=%d\n", st1);
+        return 1;
+    }
+    if (waitpid(p2, &st2, 0) != p2 || st2 != 0) {
+        printf("FAIL: disksmp mmap child st=%d\n", st2);
+        return 1;
+    }
+    puts("[t2test] PASS disksmp");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "diskmap") == 0) {
         return test_diskmap();
     }
     if (argc >= 2 && strcmp(argv[1], "diskverify") == 0) {
         return test_diskverify();
+    }
+    if (argc >= 2 && strcmp(argv[1], "disksmp") == 0) {
+        return test_disksmp();
     }
 
     if (test_demand_mmap() != 0) return 1;

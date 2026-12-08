@@ -11,7 +11,7 @@ cd zlib-1.4
 echo "== configure"
 sh ./configure > configure.out 2>&1 || { cat configure.out; exit 1; }
 echo "== make"
-$MK > make.log 2>&1 || { tail -30 make.log; exit 1; }
+$MKJ > make.log 2>&1 || { tail -30 make.log; exit 1; }
 echo "compiled: $(grep -c ' -c ' make.log)"
 ls -l libz.so libz.so.1 | awk '{print $(NF-2), $(NF-1), $NF}'
 echo "== make test"

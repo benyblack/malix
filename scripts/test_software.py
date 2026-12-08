@@ -23,7 +23,8 @@ Then the memory a build may take: one that touches nearly all of it gives it
 back, and one that asks for more than there is is killed without taking the
 kernel down.
 
-Under emulation the four builds take about twenty-five minutes.
+The guest has three CPUs, and each package's make builds three jobs at a
+time.
 
 Runs inside the build container:  make test-software
   or directly:  python3 scripts/test_software.py <build/malix.elf> [zlib lua tcc dash memory]
@@ -188,7 +189,7 @@ def main() -> int:
         # unless the command line names an epoch: configure refuses to build
         # in a clock behind the files of the package, so the host's time is
         # given as the loader gives it
-        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024,
+        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024, ncpus=3,
                                   cmdline="epoch=%d" % int(time.time()))
         print("[test-software] Booting Malix with the toolchain and the sources on the disk...",
               flush=True)

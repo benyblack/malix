@@ -1224,8 +1224,8 @@ static int ext2_unlink_l(struct vfs_mount *mnt, const char *relpath) {
 }
 
 /* Page-cache fill callback: read one 4 KiB page of file data (blocks beyond
- * EOF / holes are zero-filled).  Called with pc_lock held by the page cache,
- * so only ext2_io_lock is acquired here. */
+ * EOF / holes are zero-filled).  Called with no page-cache lock held, so
+ * ext2_io_lock is acquired here without inverting against pc_lock. */
 static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
                           void *page_va) {
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;

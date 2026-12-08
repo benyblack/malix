@@ -41,6 +41,7 @@ static struct pc_backing pc_backings[4];
 static struct pc_page  **pc_owner;         /* frame index -> owning pc_page */
 static size_t            pc_owner_frames;
 static uint64_t          pc_last_flush_ms;
+static uint64_t          pc_inval_gen;     /* bumped on invalidate so unlocked fills retry */
 
 void pagecache_init(void) {
     spin_init(&pc_lock);
@@ -48,6 +49,7 @@ void pagecache_init(void) {
     pc_all = NULL;
     pc_pages = 0;
     pc_last_flush_ms = timer_uptime_ms();
+    pc_inval_gen = 0;
     /* A frame's index runs over all of the RAM the kernel manages, from its
      * own image to the last page, and the table is read for one: it has a
      * place for every frame.  Sized by the free pages, it ended short of
@@ -144,54 +146,68 @@ static void remove_locked(struct pc_page *p) {
     kfree(p);
 }
 
-static int fill_locked(struct pc_page *p) {
-    struct pc_backing *bk = backing_of_locked(p->key.mount);
-    if (!bk || !bk->fill) {
-        memset(p->page, 0, PAGE_SIZE); /* ramfs: absent page == zeros */
-        return 0;
-    }
-    /* Device I/O with pc_lock held: a fill is short (one virtio-blk poll) and
-     * keeping the lock prevents two CPUs from racing to fill the same page. */
-    return bk->fill(p->key.mount, p->key.ino, p->pgidx, p->page);
-}
-
 void *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create) {
-    uint64_t daif = spin_lock_irqsave(&pc_lock);
-    struct pc_page *p = find_locked(key, pgidx);
-    if (p) {
-        p->refcnt++;
+    for (;;) {
+        uint64_t daif = spin_lock_irqsave(&pc_lock);
+        struct pc_page *p = find_locked(key, pgidx);
+        if (p) {
+            p->refcnt++;
+            spin_unlock_irqrestore(&pc_lock, daif);
+            return p->page;
+        }
+        if (!create) {
+            spin_unlock_irqrestore(&pc_lock, daif);
+            return NULL;
+        }
+        struct pc_backing *bk = backing_of_locked(key.mount);
+        pc_fill_fn fill = bk ? bk->fill : NULL;
+        uint64_t gen = pc_inval_gen;
+        spin_unlock_irqrestore(&pc_lock, daif);
+
+        /* Run fill with pc_lock released so pc_lock stays a leaf lock below
+         * filesystem locks: ext2_truncate and ext2_unlink invalidate under
+         * ext2_io_lock, and holding pc_lock across ext2_fill_page inverted
+         * that order and deadlocked on SMP. */
+        void *page = palloc_zero();
+        if (!page) {
+            return NULL;
+        }
+        p = (struct pc_page *)kzalloc(sizeof(*p));
+        if (!p) {
+            pfree(page);
+            return NULL;
+        }
+        if (fill && fill(key.mount, key.ino, pgidx, page) < 0) {
+            pfree(page);
+            kfree(p);
+            return NULL;
+        }
+
+        daif = spin_lock_irqsave(&pc_lock);
+        struct pc_page *existing = find_locked(key, pgidx);
+        if (existing) {
+            existing->refcnt++;
+            spin_unlock_irqrestore(&pc_lock, daif);
+            pfree(page);
+            kfree(p);
+            return existing->page;
+        }
+        if (fill && pc_inval_gen != gen) {
+            /* A truncate or unlink invalidated pages while we read from disk:
+             * discard what may be stale data and refill. */
+            spin_unlock_irqrestore(&pc_lock, daif);
+            pfree(page);
+            kfree(p);
+            continue;
+        }
+        p->key    = key;
+        p->pgidx  = pgidx;
+        p->page   = page;
+        p->refcnt = 2; /* cache reference + caller reference */
+        insert_locked(p);
         spin_unlock_irqrestore(&pc_lock, daif);
         return p->page;
     }
-    if (!create) {
-        spin_unlock_irqrestore(&pc_lock, daif);
-        return NULL;
-    }
-    void *page = palloc_zero();
-    if (!page) {
-        spin_unlock_irqrestore(&pc_lock, daif);
-        return NULL;
-    }
-    p = (struct pc_page *)kzalloc(sizeof(*p));
-    if (!p) {
-        spin_unlock_irqrestore(&pc_lock, daif);
-        pfree(page);
-        return NULL;
-    }
-    p->key    = key;
-    p->pgidx  = pgidx;
-    p->page   = page;
-    p->refcnt = 1;
-    if (fill_locked(p) < 0) {
-        spin_unlock_irqrestore(&pc_lock, daif);
-        pfree(page);
-        kfree(p);
-        return NULL;
-    }
-    insert_locked(p);
-    p->refcnt++; /* caller reference */
-    spin_unlock_irqrestore(&pc_lock, daif);
-    return p->page;
 }
 
 static struct pc_page *lookup_by_va_locked(void *page_va) {
@@ -347,6 +363,7 @@ int pagecache_flush_all(void) {
 
 void pagecache_invalidate(struct pc_key key) {
     uint64_t daif = spin_lock_irqsave(&pc_lock);
+    pc_inval_gen++;
     struct pc_page *p = pc_all;
     while (p) {
         struct pc_page *next = p->all_next;
@@ -387,6 +404,9 @@ void pagecache_maybe_flush(void) {
     uint64_t now = timer_uptime_ms();
     uint64_t daif = spin_lock_irqsave(&pc_lock);
     bool due = (now - pc_last_flush_ms) >= 2000UL;
+    if (due) {
+        pc_last_flush_ms = now;
+    }
     spin_unlock_irqrestore(&pc_lock, daif);
     if (due) {
         pagecache_flush_all();

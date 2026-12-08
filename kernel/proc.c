@@ -655,6 +655,21 @@ static struct sighand *group_sighand_locked(struct proc *leader) {
     return NULL;
 }
 
+/* Bring a thread back from its wait to take SIG, if it is waiting and SIG is
+ * one it would take now.  One for which SIG is blocked keeps sleeping: woken,
+ * it would come back from its wait to find nothing to take.  Says whether it
+ * was woken.  proc_lock held */
+static bool proc_wake_for_signal_locked(struct proc *t, int sig) {
+    if (t->state != PSTATE_SLEEPING ||
+        (sig_actionable_mask(t) & (1ULL << (uint32_t)sig)) == 0) {
+        return false;
+    }
+    t->sleep_chan = NULL;
+    t->wake_tick = 0;
+    t->state = PSTATE_RUNNABLE;
+    return true;
+}
+
 /* Set a process-directed signal on the group: stays pending until a thread
  * that does not block it takes it at trap-return */
 static void group_signal_locked(struct proc *leader, int sig, bool *woke_out) {
@@ -662,14 +677,9 @@ static void group_signal_locked(struct proc *leader, int sig, bool *woke_out) {
     if (!sh || sh->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
         leader->sig_pending_grp |= (1ULL << (uint32_t)sig);
     }
-    /* Wake the threads so one of them picks it up promptly */
+    /* The threads that would take it now come back from their waits to find it */
     for (struct proc *t = leader; t; t = t->gnext) {
-        if (t->state == PSTATE_SLEEPING) {
-            t->sleep_chan = NULL;
-            t->wake_tick = 0;
-            t->state = PSTATE_RUNNABLE;
-            *woke_out = true;
-        }
+        *woke_out |= proc_wake_for_signal_locked(t, sig);
     }
 }
 
@@ -689,7 +699,8 @@ static void group_continue_locked(struct proc *leader, bool *woke_out) {
     /* Only a group that was stopped reports a continue; the parent's
      * waitpid(WCONTINUED) sleepers are woken like for a stop. */
     leader->continued = was_stopped;
-    leader->sig_pending_grp &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU));
+    leader->sig_pending_grp &= ~((1ULL << SIGTSTP) | (1ULL << SIGTTIN) | (1ULL << SIGTTOU) |
+                                 (1ULL << SIGSTOP));
     leader->group_stop_sig = 0; /* whole-group stop superseded */
     if (was_stopped) {
         for (int i = 0; i < NPROC; i++) {
@@ -888,11 +899,8 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
         if (sig == SIGCONT && t->state == PSTATE_STOPPED) {
             t->state = PSTATE_RUNNABLE;
             woke = true;
-        } else if (t->state == PSTATE_SLEEPING) {
-            t->sleep_chan = NULL;
-            t->wake_tick = 0;
-            t->state = PSTATE_RUNNABLE;
-            woke = true;
+        } else {
+            woke |= proc_wake_for_signal_locked(t, sig);
         }
         spin_unlock_irqrestore(&proc_lock, daif);
         if (woke) {
@@ -1479,6 +1487,15 @@ static void sigsuspend_end(struct proc *p) {
     }
 }
 
+void sig_wait_end(struct proc *p, uint64_t saved_blocked, bool interrupted) {
+    if (interrupted) {
+        p->sig_suspend_saved = saved_blocked;
+        p->sig_in_sigsuspend = true;
+    } else {
+        sig_set_blocked(p, saved_blocked, 2);
+    }
+}
+
 /* True when SIGPIPE (or another signal) still has the default disposition
  * and is not blocked, i.e. an occurrence must kill the process */
 bool proc_sigpipe_default(struct proc *p) {
@@ -1539,9 +1556,11 @@ static void proc_stop_self(int sig) {
                 !(psh->sig_act_flags[SIGCHLD] & SA_NOCLDSTOP)) {
                 q->sig_pending_grp |= (1ULL << SIGCHLD);
             }
-            /* Wake any waiting thread of the parent group */
+            /* Wake any waiting thread of the parent group, and each thread of
+             * it that would take SIGCHLD from another wait */
             for (struct proc *t = q; t; t = t->gnext) {
                 woke |= proc_wakeup_locked(t);
+                woke |= proc_wake_for_signal_locked(t, SIGCHLD);
             }
             break;
         }
@@ -1696,7 +1715,7 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     uint64_t deliver_mask = p->sig_blocked | p->sighand->sig_sa_mask[sig] |
                             (flags & SA_NODEFER ? 0 : (1ULL << (uint32_t)sig));
     sig_set_blocked(p, deliver_mask, 2);
-    frame->uc.uc_sigmask[0] = saved_mask;
+    frame->uc.uc_sigmask[0] = sig_mask_to_linux(saved_mask);
     frame->uc.uc_sigmask[1] = 0;
 
     /* retcode: rt_sigreturn trampoline kept inside the frame for layout
@@ -1922,7 +1941,7 @@ int proc_sigreturn(struct trap_frame *tf) {
         saved.sp_el0  = frame.uc.uc_mcontext.sp;
         saved.elr_el1 = frame.uc.uc_mcontext.pc;
         saved.spsr_el1 = frame.uc.uc_mcontext.pstate;
-        sig_set_blocked(p, frame.uc.uc_sigmask[0], 2);
+        sig_set_blocked(p, sig_mask_from_linux(frame.uc.uc_sigmask[0]), 2);
         /* Preserve safe EL0t mode bits (clear privileged/DAIF bits) */
         saved.spsr_el1 &= 0xF0000000UL;
         *tf = saved;
@@ -2144,9 +2163,12 @@ static void thread_exit_impl(int code) {
                     q->sig_pending_grp |= (1ULL << SIGCHLD);
                 }
                 if (!auto_reap) {
-                    /* Wake any waiting thread of the parent group */
+                    /* Wake any waiting thread of the parent group, and each
+                     * thread of it that would take SIGCHLD from another wait,
+                     * as make's job server takes it from pselect */
                     for (struct proc *t = q; t; t = t->gnext) {
                         woke |= proc_wakeup_locked(t);
+                        woke |= proc_wake_for_signal_locked(t, SIGCHLD);
                     }
                 }
                 break;

@@ -10,7 +10,7 @@ tar xf "$TARBALL_PATH"
 cp "$(dirname "$0")/lua-test.lua" /tmp/lua-test.lua
 cd lua-5.4.9
 echo "== make linux"
-$MK linux > make.log 2>&1 || { tail -30 make.log; exit 1; }
+$MKJ linux > make.log 2>&1 || { tail -30 make.log; exit 1; }
 echo "compiled: $(grep -c ' -c ' make.log)"
 echo "== make test"
 $MK test

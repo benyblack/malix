@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""Linux signal masks and waits on Malix, and GNU make's -j job server.
+
+Compiles a small C program against Debian's glibc on the build host and stages
+it on a minimal ext2 disk beside GNU make, dash, sleep and libc.so.6.  On a
+booted Malix (once on 1 CPU, once on 2 CPUs), the program checks:
+
+  1. rt_sigprocmask / rt_sigaction sa_mask / rt_sigpending bit alignment
+     (Linux sigset_t keeps signal 1 in bit 0, the kernel keeps signal n in
+     bit n)
+  2. Blocked signals stay pending without firing; nanosleep and usleep sleep
+     their full time when a blocked signal arrives
+  3. pselect with a mask swap: child gone before the wait (with timeout and
+     with zero timeout), ready fd with a pending signal, child exiting during
+     the wait (finite timeout and no timeout), mask restored after the wait
+  4. ppoll and epoll_pwait with a mask swap and no timeout
+  5. sigsuspend woken by a child's exit, including a tight fork/exit loop
+  6. kill/unblock delivery and a stopped child waking pselect via SIGCHLD
+  7. GNU make -j4 with 12 overlapping jobs exercising the pipe job server
+
+Runs inside the build container:  make test-signals
+  or directly:  python3 scripts/test_signals.py <build/malix.elf>
+"""
+
+import os
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tty
+
+import debian_toolchain as dt
+
+
+SIGTEST_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t chld_calls;
+static volatile sig_atomic_t usr1_calls;
+static volatile sig_atomic_t handler_saw_chld;
+static volatile sig_atomic_t handler_saw_usr1;
+static volatile double handler_at;
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void on_chld(int sig) {
+    sigset_t m;
+    (void)sig;
+    handler_at = now();
+    sigprocmask(SIG_SETMASK, NULL, &m);
+    handler_saw_chld = sigismember(&m, SIGCHLD) == 1;
+    handler_saw_usr1 = sigismember(&m, SIGUSR1) == 1;
+    chld_calls++;
+}
+
+static void on_usr1(int sig) {
+    (void)sig;
+    usr1_calls++;
+}
+
+static int is_blocked(int sig) {
+    sigset_t m;
+    if (sigprocmask(SIG_SETMASK, NULL, &m) != 0)
+        return -1;
+    return sigismember(&m, sig) == 1;
+}
+
+static int is_pending(int sig) {
+    sigset_t m;
+    if (sigpending(&m) != 0)
+        return -1;
+    return sigismember(&m, sig) == 1;
+}
+
+static int failures;
+
+static void check(const char *name, int ok) {
+    if (ok) {
+        printf("[pass] %s\n", name);
+    } else {
+        failures++;
+        printf("[fail] %s\n", name);
+    }
+    fflush(stdout);
+}
+
+int main(void) {
+    sigset_t set, old, empty;
+    struct sigaction sa, oldsa;
+    int p[2], r, status;
+    pid_t pid;
+    fd_set rfds;
+    struct timespec ts;
+    double t0, dt_s;
+
+    if (pipe(p) != 0) {
+        perror("pipe");
+        return 1;
+    }
+
+    /* 1. Mask alignment: sigprocmask and sigaction sa_mask */
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    r = sigprocmask(SIG_BLOCK, &set, &old);
+    check("sigprocmask blocks exact requested bits without shifting neighbours",
+          r == 0 &&
+          sigismember(&old, SIGCHLD) == 0 &&
+          is_blocked(SIGCHLD) == 1 && is_blocked(SIGUSR1) == 1 && is_blocked(SIGUSR2) == 1 &&
+          is_blocked(SIGCHLD - 1) == 0 && is_blocked(SIGCHLD + 1) == 0 &&
+          is_blocked(SIGUSR1 - 1) == 0 && is_blocked(SIGUSR1 + 1) == 0);
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    r = sigprocmask(SIG_UNBLOCK, &set, NULL);
+    check("sigprocmask SIG_UNBLOCK clears only the requested signal",
+          r == 0 && is_blocked(SIGUSR2) == 0 &&
+          is_blocked(SIGCHLD) == 1 && is_blocked(SIGUSR1) == 1);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_chld;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGUSR1);
+    r = sigaction(SIGCHLD, &sa, NULL);
+    memset(&oldsa, 0, sizeof oldsa);
+    int r2 = sigaction(SIGCHLD, NULL, &oldsa);
+    check("sigaction sa_mask round-trips on the exact signal bit",
+          r == 0 && r2 == 0 &&
+          sigismember(&oldsa.sa_mask, SIGUSR1) == 1 &&
+          sigismember(&oldsa.sa_mask, SIGUSR1 - 1) == 0 &&
+          sigismember(&oldsa.sa_mask, SIGUSR1 + 1) == 0);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+
+    /* Unblock SIGUSR1 now so sa_mask during SIGCHLD is genuinely observable */
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+
+    /* 2. Blocked SIGCHLD stays pending; sleeps are not cut short by it */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0)
+        _exit(0);
+    t0 = now();
+    usleep(200000);
+    dt_s = now() - t0;
+    check("blocked SIGCHLD does not run its handler and stays pending",
+          chld_calls == 0 && is_pending(SIGCHLD) == 1);
+    check("clock_nanosleep (usleep) sleeps full duration when a blocked signal arrives",
+          dt_s >= 0.18);
+
+    /* Also test raw SYS_nanosleep (LNR_NANOSLEEP) with a blocked signal arriving */
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    pid_t p2 = fork();
+    if (p2 == 0) {
+        usleep(50000);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    ts.tv_sec = 0;
+    ts.tv_nsec = 200000000;
+    t0 = now();
+    r = (int)syscall(SYS_nanosleep, &ts, NULL);
+    dt_s = now() - t0;
+    waitpid(p2, &status, 0);
+    check("nanosleep sleeps full duration when a blocked signal arrives",
+          r == 0 && dt_s >= 0.18 && usr1_calls == 0 && is_pending(SIGUSR1) == 1);
+
+    /* Unblock SIGUSR1: pending signal must deliver at once */
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    check("unblocking a pending signal delivers it immediately",
+          usr1_calls == 1 && is_pending(SIGUSR1) == 0);
+
+    /* 3a. pselect with mask swap when SIGCHLD is already pending */
+    sigemptyset(&empty);
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    ts.tv_sec = 3;
+    ts.tv_nsec = 0;
+    t0 = now();
+    errno = 0;
+    chld_calls = 0;
+    handler_saw_chld = 0;
+    handler_saw_usr1 = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty);
+    dt_s = now() - t0;
+    check("pselect returns EINTR immediately for an already-pending signal",
+          r == -1 && errno == EINTR && dt_s < 0.5 && chld_calls == 1);
+    check("handler runs with signal and sa_mask blocked, and sigreturn restores pre-wait mask",
+          handler_saw_chld == 1 && handler_saw_usr1 == 1 &&
+          is_blocked(SIGCHLD) == 1 && is_blocked(SIGUSR1) == 0);
+    waitpid(pid, &status, 0);
+
+    /* 3b. pselect with zero timeout and pending signal */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0)
+        _exit(0);
+    usleep(100000);
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    errno = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty);
+    check("pselect with zero timeout delivers a pending signal under swapped mask",
+          r == -1 && errno == EINTR && chld_calls == 1 && is_blocked(SIGCHLD) == 1);
+    waitpid(pid, &status, 0);
+
+    /* 3c. pselect with a ready fd and pending signal: reports fd, leaves signal pending */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0)
+        _exit(0);
+    usleep(100000);
+    char b = 'x';
+    if (write(p[1], &b, 1) != 1)
+        return 1;
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    ts.tv_sec = 1;
+    ts.tv_nsec = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty);
+    check("pselect with a ready fd returns ready count and restores mask",
+          r == 1 && FD_ISSET(p[0], &rfds) && chld_calls == 0 &&
+          is_blocked(SIGCHLD) == 1 && is_pending(SIGCHLD) == 1);
+    if (read(p[0], &b, 1) != 1)
+        return 1;
+    /* Drain that pending SIGCHLD via pselect */
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    ts.tv_sec = 1;
+    ts.tv_nsec = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty);
+    waitpid(pid, &status, 0);
+
+    /* 3d. pselect woken mid-wait by child exit (finite timeout) */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(200000);
+        _exit(0);
+    }
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    ts.tv_sec = 5;
+    ts.tv_nsec = 0;
+    t0 = now();
+    errno = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty);
+    dt_s = now() - t0;
+    check("pselect with finite timeout wakes promptly on child exit",
+          r == -1 && errno == EINTR && chld_calls == 1 &&
+          dt_s >= 0.15 && dt_s < 1.5 && is_blocked(SIGCHLD) == 1);
+    waitpid(pid, &status, 0);
+
+    /* 3e. pselect with no timeout (GNU make job server path) */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(200000);
+        _exit(0);
+    }
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    t0 = now();
+    errno = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, NULL, &empty);
+    dt_s = now() - t0;
+    check("pselect with no timeout wakes promptly on child exit",
+          r == -1 && errno == EINTR && chld_calls == 1 &&
+          dt_s >= 0.15 && dt_s < 1.5 && is_blocked(SIGCHLD) == 1);
+    waitpid(pid, &status, 0);
+
+    /* 4a. ppoll with mask swap and no timeout */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(200000);
+        _exit(0);
+    }
+    struct pollfd pfd = { .fd = p[0], .events = POLLIN, .revents = 0 };
+    t0 = now();
+    errno = 0;
+    r = ppoll(&pfd, 1, NULL, &empty);
+    dt_s = now() - t0;
+    check("ppoll with no timeout wakes promptly on child exit",
+          r == -1 && errno == EINTR && chld_calls == 1 &&
+          dt_s >= 0.15 && dt_s < 1.5 && is_blocked(SIGCHLD) == 1);
+    waitpid(pid, &status, 0);
+
+    /* 4b. epoll_pwait with mask swap and no timeout */
+    int ep = epoll_create1(0);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = p[0] };
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(200000);
+        _exit(0);
+    }
+    struct epoll_event out_ev;
+    t0 = now();
+    errno = 0;
+    r = epoll_pwait(ep, &out_ev, 1, -1, &empty);
+    dt_s = now() - t0;
+    check("epoll_pwait with no timeout wakes promptly on child exit",
+          r == -1 && errno == EINTR && chld_calls == 1 &&
+          dt_s >= 0.15 && dt_s < 1.5 && is_blocked(SIGCHLD) == 1);
+    waitpid(pid, &status, 0);
+    close(ep);
+
+    /* 5. sigsuspend woken by child exit, including a tight SMP race loop */
+    int susp_ok = 1;
+    for (int i = 0; i < 16; i++) {
+        chld_calls = 0;
+        pid = fork();
+        if (pid == 0) {
+            if (i == 0)
+                usleep(150000);
+            _exit(0);
+        }
+        errno = 0;
+        r = sigsuspend(&empty);
+        if (r != -1 || errno != EINTR || chld_calls != 1 || is_blocked(SIGCHLD) != 1)
+            susp_ok = 0;
+        waitpid(pid, &status, 0);
+    }
+    check("sigsuspend wakes reliably across 16 fork/exit rounds and restores mask",
+          susp_ok == 1);
+
+    /* 6. Child stop (SIGSTOP) wakes parent waiting in pselect */
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(150000);
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    t0 = now();
+    errno = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, NULL, &empty);
+    dt_s = now() - t0;
+    int stop_status = 0;
+    int wp = waitpid(pid, &stop_status, WUNTRACED);
+    kill(pid, SIGCONT);
+    waitpid(pid, &status, 0);
+    check("stopped child wakes parent pselect via SIGCHLD",
+          r == -1 && errno == EINTR && chld_calls == 1 &&
+          dt_s >= 0.10 && dt_s < 1.5 && wp == pid && WIFSTOPPED(stop_status));
+
+    close(p[0]);
+    close(p[1]);
+    printf("== %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures == 0 ? 0 : 1;
+}
+"""
+
+JOB_MAKEFILE = """\
+SHELL := /disk/bin/sh
+JOBS := j01 j02 j03 j04 j05 j06 j07 j08 j09 j10 j11 j12
+
+all: $(JOBS)
+
+j%:
+\t@/disk/bin/sleep 0.15
+\t@echo $@ > /tmp/job-$@
+"""
+
+
+def build_disk(disk_path: str, sigtest_bin: str) -> None:
+    """Minimal 32 MiB ext2 disk: sigtest, GNU make, dash, sleep and libc."""
+    with tempfile.TemporaryDirectory(prefix="malix-sigdisk-") as root:
+        for d in ("bin", "usr/bin", "lib/aarch64-linux-gnu", "jobtest"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        shutil.copy2(sigtest_bin, os.path.join(root, "bin/sigtest"))
+        os.chmod(os.path.join(root, "bin/sigtest"), 0o755)
+        shutil.copy2("/bin/dash", os.path.join(root, "bin/sh"))
+        shutil.copy2("/bin/sleep", os.path.join(root, "bin/sleep"))
+        shutil.copy2("/usr/bin/make", os.path.join(root, "usr/bin/make"))
+        libc = os.path.realpath("/lib/aarch64-linux-gnu/libc.so.6")
+        shutil.copy2(libc, os.path.join(root, "lib/aarch64-linux-gnu/libc.so.6"))
+        mk_path = os.path.join(root, "jobtest/Makefile")
+        with open(mk_path, "w") as f:
+            f.write(JOB_MAKEFILE)
+        os.utime(mk_path, (0, 0))
+        run_path = os.path.join(root, "jobtest/run.sh")
+        with open(run_path, "w") as f:
+            f.write(
+                "#!/disk/bin/sh\n"
+                "/disk/usr/bin/make -C /disk/jobtest -j4\n"
+                "rc=$?\n"
+                "n=0\n"
+                "for f in /tmp/job-j*; do [ -f \"$f\" ] && n=$((n+1)); done\n"
+                "echo MKRC=$rc COUNT=$n\n"
+            )
+        os.chmod(run_path, 0o755)
+        os.utime(run_path, (0, 0))
+
+        subprocess.run(["dd", "if=/dev/zero", f"of={disk_path}", "bs=1M",
+                        "count=32", "status=none"], check=True)
+        subprocess.run(["mke2fs", "-t", "ext2", "-b", "4096", "-d", root,
+                        "-O", "^dir_index", "-F", "-q", disk_path], check=True)
+
+
+class QemuSession:
+    def __init__(self, kernel_elf: str, disk_path: str, ncpus: int = 1) -> None:
+        self.master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        cmd = [
+            "qemu-system-aarch64",
+            "-M", "virt,gic-version=2",
+            "-cpu", "cortex-a53",
+            "-m", "256M",
+            "-smp", str(ncpus),
+            "-nic", "none",
+            "-nographic",
+            "-monitor", "none",
+            "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
+            "-device", "virtio-blk-device,drive=hd0",
+            "-kernel", kernel_elf,
+        ]
+        self.proc = subprocess.Popen(
+            cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True
+        )
+        os.close(slave_fd)
+        self.transcript: list[str] = []
+
+    def read_until(self, marker: str, timeout: float = 30.0) -> str:
+        buf = ""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            rlist, _, _ = select.select([self.master_fd], [], [], min(remaining, 0.2))
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                buf += text
+                self.transcript.append(text)
+                if marker in buf:
+                    return buf
+            elif self.proc.poll() is not None:
+                break
+        raise RuntimeError(f"Timeout waiting for {marker!r}.\n--- Output ---\n{buf[-3000:]}")
+
+    def run(self, cmd: str, timeout: float = 30.0) -> str:
+        os.write(self.master_fd, (cmd + "\n").encode())
+        return self.read_until("malix:/# ", timeout=timeout)
+
+    def poweroff(self) -> None:
+        os.write(self.master_fd, b"poweroff\n")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                return
+            rlist, _, _ = select.select([self.master_fd], [], [], 0.2)
+            if rlist:
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                    if chunk:
+                        self.transcript.append(chunk.decode("utf-8", errors="replace"))
+                except OSError:
+                    time.sleep(0.05)
+        self.proc.kill()
+        raise RuntimeError("QEMU did not exit after poweroff")
+
+    def said(self) -> str:
+        return "".join(self.transcript)
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        os.close(self.master_fd)
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"usage: {sys.argv[0]} <build/malix.elf>", file=sys.stderr)
+        return 2
+    kernel_elf = os.path.abspath(sys.argv[1])
+    if dt.compiler() is None:
+        print("test-signals: the build container has no native gcc/libc6-dev "
+              "(cross-architecture container); nothing to test")
+        return 0
+
+    workdir = tempfile.mkdtemp(prefix="malix-test-signals-")
+    try:
+        src = os.path.join(workdir, "sigtest.c")
+        exe = os.path.join(workdir, "sigtest")
+        disk = os.path.join(workdir, "signals.img")
+        with open(src, "w") as f:
+            f.write(SIGTEST_C)
+        code, out, err = dt.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", src, "-o", exe])
+        assert code == 0, f"failed to compile sigtest:\n{out}{err}"
+        build_disk(disk, exe)
+
+        for ncpus in (1, 2):
+            vm = QemuSession(kernel_elf, disk, ncpus=ncpus)
+            try:
+                boot = vm.read_until("malix:/# ", timeout=30.0)
+                assert "[ext2]" in boot, boot
+                print(f"[pass] smp={ncpus}: boot with signal test disk")
+
+                out = vm.run("/disk/bin/sigtest", timeout=30.0)
+                clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)
+                for line in clean.splitlines():
+                    s = line.strip()
+                    if s.startswith("[pass] ") or s.startswith("[fail] "):
+                        print(f"{s[:7]}smp={ncpus}: {s[7:]}")
+                assert "== PASS (0 failures)" in clean, f"sigtest failed (smp={ncpus}):\n{clean}"
+                assert "unhandled syscall" not in vm.said(), (
+                    f"unhandled syscall during sigtest (smp={ncpus}):\n{vm.said()[-2000:]}"
+                )
+
+                t0 = time.monotonic()
+                mk = vm.run("/disk/bin/sh /disk/jobtest/run.sh", timeout=20.0)
+                mk_s = time.monotonic() - t0
+                assert "MKRC=0 COUNT=12" in mk, f"make -j4 failed (smp={ncpus}):\n{mk}"
+                print(f"[pass] smp={ncpus}: GNU make -j4 ran 12 overlapping jobs in {mk_s:.2f}s")
+
+                vm.poweroff()
+                log = vm.said()
+                assert "unhandled syscall" not in log, (
+                    f"unhandled Linux syscall:\n{log[-2000:]}"
+                )
+                assert "PANIC" not in log and "KERNEL PANIC" not in log, log[-2000:]
+                print(f"[pass] smp={ncpus}: clean poweroff with no unhandled syscalls")
+            finally:
+                vm.close()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print("test-signals: all tests passed!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
