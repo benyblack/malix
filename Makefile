@@ -508,8 +508,10 @@ test-net-unbound: $(KERNEL_ELF)
 test-net-stress: $(KERNEL_ELF)
 	python3 scripts/test_net_stress.py $(KERNEL_ELF)
 
-# The guest's TCP against a host whose behaviour is scripted
-# (scripts/netwire.py is the other end of the wire)
+# The sender of the guest's TCP against a host whose behaviour is scripted
+# (scripts/netwire.py is the other end of the wire): a segment, an answer, a
+# FIN or a SYN lost on the way, a window shut and opened, a segment or a FIN
+# sent twice, a segment past the window, a peer gone silent
 test-net-tcp: $(KERNEL_ELF)
 	python3 scripts/test_net_tcp.py $(KERNEL_ELF)
 

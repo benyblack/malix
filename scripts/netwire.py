@@ -291,7 +291,8 @@ class Connection:
         self.right_edge = None  # the number the guest may send up to, as last told
         self.segments = []  # (time, number, length) of each data segment
         self.lost = []  # (time, number, length) of what the policy lost
-        self.again = 0  # segments that came again, or behind what came
+        self.again = 0  # segments that came again, with nothing new in them
+        self.again_log = []  # (time, number, length) of each of those
         self.acks_in = []  # (time, the number) of each acknowledgement of ours
         self.windows = []  # (time, the room) the guest said it had with each
         self.widest = 0  # the most room the guest ever said it had
@@ -353,25 +354,29 @@ class Connection:
         return count
 
     def _take(self, seq, data):
-        """Keeps what is new in `data` at the number `seq`, in order as far
-        as it goes.  Says how many bytes were new."""
+        """Keeps what is new in `data` at the number `seq`: in order, as
+        far as it goes, and what is ahead of its turn until what goes
+        before it has come, as a receiver that can keeps it.  Says how many
+        bytes were new to this host, in order or ahead; 0 of a segment
+        that came again.  What is new takes room, in order or ahead."""
         end = (seq + len(data)) % M32
         if seq_before(end, self.rcv_nxt) or end == self.rcv_nxt:
             return 0
         if seq_before(seq, self.rcv_nxt):
             data = data[(self.rcv_nxt - seq) % M32:]
             seq = self.rcv_nxt
-        if len(data) > len(self.ahead.get(seq, b"")):
+        have = self.ahead.get(seq, b"")
+        fresh = 0
+        if len(data) > len(have):
+            fresh = len(data) - len(have)
             self.ahead[seq] = data
-        new = 0
         while self.rcv_nxt in self.ahead:
             piece = self.ahead.pop(self.rcv_nxt)
             self.stream += piece
-            new += len(piece)
             self.total += len(piece)
             self.rcv_nxt = (self.rcv_nxt + len(piece)) % M32
-        self.room = max(0, self.room - new)
-        return new
+        self.room = max(0, self.room - fresh)
+        return fresh
 
     def on_segment(self, seg):
         now = time.monotonic()
@@ -420,6 +425,7 @@ class Connection:
                 self.lost.append((now, seg.seq, seg.length))
             elif self._take(seg.seq, seg.data) == 0:
                 self.again += 1
+                self.again_log.append((now, seg.seq, seg.length))
             if self.policy.reads_at_once:
                 self.room = self.policy.window  # a program that reads as it comes
         if seg.fin:
