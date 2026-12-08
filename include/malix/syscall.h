@@ -66,6 +66,12 @@
 #define SYS_CHMOD        61
 #define SYS_UTIME        62
 
+/* A datagram to an address, and one from wherever it came, with the address
+ * of who sent it: (fd, buf, len, ip, port), the address and the port each
+ * one word */
+#define SYS_SENDTO        63
+#define SYS_RECVFROM      64
+
 /* poll(): wait on several file descriptors at once */
 #define POLLIN      0x0001U
 #define POLLPRI     0x0002U

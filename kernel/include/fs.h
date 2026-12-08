@@ -142,6 +142,8 @@ struct file  *fs_file_dup(struct file *f);
 void          fs_close(struct file *f);
 ssize_t       fs_read(struct file *f, void *buf, size_t count);
 ssize_t       fs_write(struct file *f, const void *buf, size_t count);
+ssize_t       fs_recvfrom(struct file *f, void *buf, size_t count, uint32_t *ip, uint16_t *port);
+ssize_t       fs_sendto(struct file *f, const void *buf, size_t count, uint32_t ip, uint16_t port);
 int           fs_ioctl(struct file *f, uint32_t req, uint64_t arg);
 
 int           fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st);

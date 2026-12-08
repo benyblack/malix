@@ -91,7 +91,7 @@ int copy_to_user(struct proc *p, uint64_t uva, const void *ksrc, size_t len) {
  * as copy_to_user would make them, and copies nothing.  A read takes from
  * a pipe, a socket or a device what it then hands to copy_to_user: asked
  * first, this makes the copy one that cannot fail. */
-static int user_range_ready(struct proc *p, uint64_t uva, size_t len) {
+int user_range_ready(struct proc *p, uint64_t uva, size_t len) {
     bool is_cur = (p == proc_current());
     size_t done = 0;
     while (done < len) {
@@ -268,6 +268,92 @@ int64_t sys_write(struct proc *p, int fd, uint64_t buf_va, size_t count) {
         }
     }
     return total;
+}
+
+/* A datagram to `ip:port`, or to the peer connect named when `ip` is 0:
+ * what SYS_SENDTO and the Linux ABI's sendto come to.  A datagram is no
+ * longer than the buffer, so it is one copy from the program. */
+int64_t sys_sendto(struct proc *p, int fd, uint64_t buf_va, size_t count,
+                   uint32_t ip, uint16_t port) {
+    struct file *f = (fd < 0 || fd >= NOFILE) ? NULL : proc_get_file(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type != FT_SOCK) {
+        return -ENOTSOCK;
+    }
+    if (sock_get_type(f->sock) != SOCK_DGRAM) {
+        return sys_write(p, fd, buf_va, count); /* a stream sends where it is connected */
+    }
+    if (count > UDP_MAX_PAYLOAD) {
+        return -EMSGSIZE;
+    }
+    char kbuf[UDP_MAX_PAYLOAD]; /* no datagram is longer, and the stack is the kernel's tightest thing */
+    if (count > 0 && copy_from_user(p, kbuf, buf_va, count) < 0) {
+        return -EFAULT;
+    }
+    return fs_sendto(f, kbuf, count, ip, port);
+}
+
+/* One datagram out, with who sent it in `ip` and `port` when they are
+ * given.  They are the kernel's to fill: the ABI of Malix hands the two to
+ * the program as they are, and the Linux ABI dresses them as a sockaddr. */
+int64_t sys_recvfrom(struct proc *p, int fd, uint64_t buf_va, size_t count,
+                     uint32_t *ip, uint16_t *port) {
+    struct file *f = (fd < 0 || fd >= NOFILE) ? NULL : proc_get_file(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type != FT_SOCK) {
+        return -ENOTSOCK;
+    }
+    if (sock_get_type(f->sock) != SOCK_DGRAM) {
+        return sys_read(p, fd, buf_va, count);
+    }
+    if (count == 0) {
+        return 0;
+    }
+    if (count > UDP_MAX_PAYLOAD) {
+        count = UDP_MAX_PAYLOAD; /* no datagram is longer */
+    }
+    if (user_range_ready(p, buf_va, count) < 0) {
+        return -EFAULT;
+    }
+    char kbuf[UDP_MAX_PAYLOAD];
+    uint32_t from_ip = 0;
+    uint16_t from_port = 0;
+    ssize_t n = fs_recvfrom(f, kbuf, count, &from_ip, &from_port);
+    if (n < 0) {
+        return n;
+    }
+    if (copy_to_user(p, buf_va, kbuf, (size_t)n) < 0) {
+        return -EFAULT;
+    }
+    if (ip) {
+        *ip = from_ip;
+    }
+    if (port) {
+        *port = from_port;
+    }
+    return n;
+}
+
+/* Malix's ABI: the address and the port go to the program as two words */
+static int64_t sys_recvfrom_abi(struct proc *p, int fd, uint64_t buf_va, size_t count,
+                                uint64_t ip_va, uint64_t port_va) {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    int64_t n = sys_recvfrom(p, fd, buf_va, count, &ip, &port);
+    if (n < 0) {
+        return n;
+    }
+    if (ip_va != 0 && copy_to_user(p, ip_va, &ip, sizeof(ip)) < 0) {
+        return -EFAULT;
+    }
+    if (port_va != 0 && copy_to_user(p, port_va, &port, sizeof(port)) < 0) {
+        return -EFAULT;
+    }
+    return n;
 }
 
 /* Lazy brk: only adjusts the brk cursor and the heap VMA; pages materialize
@@ -1031,6 +1117,14 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = (rc < 0) ? rc : (int64_t)rtt;
         break;
     }
+
+    case SYS_SENDTO:
+        ret = sys_sendto(p, (int)a0, a1, (size_t)a2, (uint32_t)a3, (uint16_t)a4);
+        break;
+
+    case SYS_RECVFROM:
+        ret = sys_recvfrom_abi(p, (int)a0, a1, (size_t)a2, a3, a4);
+        break;
 
     case SYS_REBOOT:
         if (a0 == MALIX_REBOOT_POWEROFF || a0 == MALIX_REBOOT_RESTART) {

@@ -1635,6 +1635,34 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
     return -EISDIR;
 }
 
+/* A datagram with its address: what sendto and recvfrom come to.  On a
+ * stream socket both are what read and write are. */
+ssize_t fs_recvfrom(struct file *f, void *buf, size_t count, uint32_t *ip, uint16_t *port) {
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type != FT_SOCK) {
+        return -ENOTSOCK;
+    }
+    if ((f->flags & O_ACCMODE) == O_WRONLY) {
+        return -EBADF;
+    }
+    return sock_recvfrom(f->sock, buf, count, ip, port, (f->flags & O_NONBLOCK) != 0);
+}
+
+ssize_t fs_sendto(struct file *f, const void *buf, size_t count, uint32_t ip, uint16_t port) {
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->type != FT_SOCK) {
+        return -ENOTSOCK;
+    }
+    if ((f->flags & O_ACCMODE) == O_RDONLY) {
+        return -EBADF;
+    }
+    return sock_sendto(f->sock, buf, count, ip, port, (f->flags & O_NONBLOCK) != 0);
+}
+
 ssize_t fs_write(struct file *f, const void *buf, size_t count) {
     if (!f) {
         return -EBADF;

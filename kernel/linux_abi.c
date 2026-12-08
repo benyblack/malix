@@ -1177,11 +1177,123 @@ static int64_t do_accept(struct proc *p, int fd, uint64_t addr_va,
     return cfd;
 }
 
-/* sendto/sendmsg core: iovs + optional connected send */
+/* An address as the program gives it, a sockaddr_in: 0 when none is
+ * given, -EFAULT when it cannot be read, -EAFNOSUPPORT for another family */
+static int64_t read_sockaddr_in(struct proc *p, uint64_t addr_va, uint64_t addrlen,
+                                uint32_t *ip, uint16_t *port) {
+    if (addr_va == 0 || addrlen < 8) {
+        return 0;
+    }
+    uint8_t sa[8]; /* sockaddr_in { family, port(be16), ip(be32) } */
+    if (copy_from_user(p, sa, addr_va, sizeof(sa)) < 0) {
+        return -EFAULT;
+    }
+    if (sa[0] != 2 || sa[1] != 0) {
+        return -EAFNOSUPPORT;
+    }
+    *port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
+    *ip = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) |
+          ((uint32_t)sa[6] << 8) | sa[7];
+    return 1;
+}
+
+/* An address into the program's memory as a sockaddr_in: as much of it
+ * as `*slen_io` says the program made room for, and then the length it is
+ * (sixteen) in `*slen_io`. */
+static int64_t put_sockaddr_in(struct proc *p, uint64_t addr_va, uint32_t *slen_io,
+                               uint32_t ip, uint16_t port) {
+    uint32_t slen = slen_io ? *slen_io : 16;
+    if (slen > 16) {
+        slen = 16;
+    }
+    if (addr_va != 0 && slen >= 8) {
+        struct linux_sockaddr sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_family = 2;
+        sa.sa_data[0] = (char)(port >> 8);
+        sa.sa_data[1] = (char)(port & 0xFF);
+        sa.sa_data[2] = (char)(ip >> 24);
+        sa.sa_data[3] = (char)((ip >> 16) & 0xFF);
+        sa.sa_data[4] = (char)((ip >> 8) & 0xFF);
+        sa.sa_data[5] = (char)(ip & 0xFF);
+        if (copy_to_user(p, addr_va, &sa, slen) < 0) {
+            return -EFAULT;
+        }
+    }
+    if (slen_io) {
+        *slen_io = 16;
+    }
+    return 0;
+}
+
+/* An address as recvfrom gives it: into `addr_va`, with the length in
+ * `len_va` going in as the room and coming out as the length */
+static int64_t put_sockaddr_at(struct proc *p, uint64_t addr_va, uint64_t len_va,
+                               uint32_t ip, uint16_t port) {
+    uint32_t room = 16;
+    if (len_va != 0 && copy_from_user(p, &room, len_va, sizeof(room)) < 0) {
+        return -EFAULT;
+    }
+    int64_t rc = put_sockaddr_in(p, addr_va, &room, ip, port);
+    if (rc == 0 && len_va != 0 && copy_to_user(p, len_va, &room, sizeof(room)) < 0) {
+        return -EFAULT;
+    }
+    return rc;
+}
+
+/* sendto: on a socket of datagrams one datagram, to the address given or
+ * to the peer connect named; on any other file as a write */
+static int64_t do_sendto(struct proc *p, int fd, uint64_t buf_va, size_t len,
+                         uint64_t addr_va, uint64_t addrlen) {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    int64_t named = read_sockaddr_in(p, addr_va, addrlen, &ip, &port);
+    if (named < 0) {
+        return named;
+    }
+    if (sock_get_type(sock_file_of(p, fd)->sock) == SOCK_DGRAM) {
+        return sys_sendto(p, fd, buf_va, len, ip, port);
+    }
+    return write_with_sigpipe(p, fd, buf_va, len);
+}
+
+/* sendto/sendmsg core: iovs + optional connected send.  On a socket of
+ * datagrams the iovecs are one datagram, whole, to the name if there is
+ * one. */
 static int64_t do_sendmsg(struct proc *p, int fd, uint64_t iov_va,
-                          int iovcnt) {
+                          int iovcnt, bool datagram, uint64_t name_va, uint32_t namelen) {
     if (iovcnt < 0 || iovcnt > 64) {
         return -EINVAL;
+    }
+    if (datagram) {
+        uint8_t one[UDP_MAX_PAYLOAD];
+        size_t have = 0;
+        uint32_t ip = 0;
+        uint16_t port = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            struct linux_iovec iov;
+            if (copy_from_user(p, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0) {
+                return -EFAULT;
+            }
+            if (iov.iov_len == 0) {
+                continue;
+            }
+            if (have + (size_t)iov.iov_len > sizeof(one)) {
+                return -EMSGSIZE;
+            }
+            if (copy_from_user(p, one + have, iov.iov_base, (size_t)iov.iov_len) < 0) {
+                return -EFAULT;
+            }
+            have += (size_t)iov.iov_len;
+        }
+        int64_t named = read_sockaddr_in(p, name_va, namelen, &ip, &port);
+        if (named < 0) {
+            return named;
+        }
+        if (named == 0) {
+            ip = 0; /* the peer connect named */
+        }
+        return fs_sendto(sock_file_of(p, fd), one, have, ip, port);
     }
     ssize_t total = 0;
     for (int i = 0; i < iovcnt; i++) {
@@ -1204,10 +1316,52 @@ static int64_t do_sendmsg(struct proc *p, int fd, uint64_t iov_va,
     return total;
 }
 
+/* recvmsg: on a socket of datagrams one datagram, over its iovecs, and
+ * the name of who sent it where there is a msg_name */
 static int64_t do_recvmsg(struct proc *p, int fd, uint64_t iov_va,
-                          int iovcnt) {
+                          int iovcnt, uint64_t name_va, uint32_t *namelen_io) {
     if (iovcnt < 0 || iovcnt > 64) {
         return -EINVAL;
+    }
+    struct file *f = sock_file_of(p, fd);
+    if (f && sock_get_type(f->sock) == SOCK_DGRAM) {
+        uint8_t one[UDP_MAX_PAYLOAD];
+        uint32_t ip = 0;
+        uint16_t port = 0;
+        /* The datagram is taken once: the iovecs are made good first */
+        for (int i = 0; i < iovcnt; i++) {
+            struct linux_iovec iov;
+            if (copy_from_user(p, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0) {
+                return -EFAULT;
+            }
+            if (iov.iov_base != 0 && iov.iov_len != 0 &&
+                user_range_ready(p, iov.iov_base,
+                                 iov.iov_len < UDP_MAX_PAYLOAD ? iov.iov_len : UDP_MAX_PAYLOAD) < 0) {
+                return -EFAULT;
+            }
+        }
+        ssize_t n = fs_recvfrom(f, one, sizeof(one), &ip, &port);
+        if (n < 0) {
+            return n;
+        }
+        size_t left = (size_t)n, done = 0;
+        for (int i = 0; i < iovcnt && left > 0; i++) {
+            struct linux_iovec iov;
+            if (copy_from_user(p, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0) {
+                return done > 0 ? (int64_t)done : -EFAULT;
+            }
+            if (iov.iov_len == 0 || iov.iov_base == 0) {
+                continue;
+            }
+            size_t take = (size_t)iov.iov_len < left ? (size_t)iov.iov_len : left;
+            if (copy_to_user(p, iov.iov_base, one + done, take) < 0) {
+                return done > 0 ? (int64_t)done : -EFAULT;
+            }
+            done += take;
+            left -= take;
+        }
+        int64_t rc = put_sockaddr_in(p, name_va, namelen_io, ip, port);
+        return rc < 0 ? rc : (int64_t)done;
     }
     ssize_t total = 0;
     for (int i = 0; i < iovcnt; i++) {
@@ -3100,7 +3254,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                     ret = sent > 0 ? (int64_t)sent : -EOPNOTSUPP;
                     break;
                 }
-                int64_t n = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
+                int64_t n = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen,
+                                     sock_get_type(sock_file_of(p, fd)->sock) == SOCK_DGRAM,
+                                     (uint64_t)mh.msg_name, mh.msg_namelen);
                 if (n < 0) {
                     ret = sent > 0 ? (int64_t)sent : n;
                     break;
@@ -3118,9 +3274,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             struct linux_msghdr mh;
             if (copy_from_user(p, &mh, a1, sizeof(mh)) < 0) { ret = -EFAULT; break; }
             if (mh.msg_controllen != 0) { ret = -EOPNOTSUPP; break; }
-            ret = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
+            ret = do_sendmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen,
+                             sock_get_type(sock_file_of(p, fd)->sock) == SOCK_DGRAM,
+                             (uint64_t)mh.msg_name, mh.msg_namelen);
         } else {
-            ret = write_with_sigpipe(p, fd, a1, (size_t)a2);
+            /* sendto(fd, buf, len, flags, addr, addrlen) */
+            ret = do_sendto(p, fd, a1, (size_t)a2, a4, a5);
         }
         break;
     }
@@ -3132,16 +3291,31 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (num == LNR_RECVMSG) {
             struct linux_msghdr mh;
             if (copy_from_user(p, &mh, a1, sizeof(mh)) < 0) { ret = -EFAULT; break; }
-            int64_t n = do_recvmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen);
-            if (n >= 0 && mh.msg_name != 0 && mh.msg_namelen >= 16) {
-                struct linux_sockaddr sa;
-                memset(&sa, 0, sizeof(sa));
-                sa.sa_family = 2;
-                copy_to_user(p, (uint64_t)mh.msg_name, &sa, sizeof(sa));
+            ret = do_recvmsg(p, fd, (uint64_t)mh.msg_iov, (int)mh.msg_iovlen,
+                             (uint64_t)mh.msg_name, mh.msg_name ? &mh.msg_namelen : NULL);
+            if (ret >= 0 && mh.msg_name != 0) {
+                uint32_t got = mh.msg_namelen;
+                copy_to_user(p, a1 + __builtin_offsetof(struct linux_msghdr, msg_namelen),
+                             &got, sizeof(got));
             }
-            ret = n;
+        } else if (a4 != 0) {
+            /* recvfrom(fd, buf, len, flags, addr, addrlen *): the room
+             * for the address goes in, its length comes out */
+            uint32_t ip = 0;
+            uint16_t port = 0;
+            ret = sys_recvfrom(p, fd, a1, (size_t)a2, &ip, &port);
+            if (ret >= 0) {
+                /* A stream has no sender for each read: it is the peer's */
+                if (sock_get_type(sock_file_of(p, fd)->sock) != SOCK_DGRAM) {
+                    sock_get_peer(sock_file_of(p, fd)->sock, &ip, &port);
+                }
+                int64_t put = put_sockaddr_at(p, a4, a5, ip, port);
+                if (put < 0) {
+                    ret = put; /* the count of the datagram stands otherwise */
+                }
+            }
         } else {
-            ret = sys_read(p, fd, a1, (size_t)a2);
+            ret = sys_recvfrom(p, fd, a1, (size_t)a2, NULL, NULL);
         }
         break;
     }
@@ -3171,16 +3345,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             }
             break;
         }
-        struct linux_sockaddr sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_family = 2;
-        uint16_t lport = sock_get_local_port(f->sock);
-        sa.sa_data[0] = (char)(lport >> 8);
-        sa.sa_data[1] = (char)(lport & 0xFF);
-        copy_to_user(p, a1, &sa, sizeof(sa));
-        uint32_t sl = 16;
-        if (a2) copy_to_user(p, a2, &sl, sizeof(sl));
-        ret = 0;
+        uint32_t lip = 0;
+        uint16_t lport = 0;
+        sock_get_local(f->sock, &lip, &lport);
+        ret = put_sockaddr_at(p, a1, a2, lip, lport);
         break;
     }
 
@@ -3226,9 +3394,17 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
-    case LNR_GETPEERNAME:
-        ret = -ENOTCONN;
+    case LNR_GETPEERNAME: {
+        struct file *f = sock_file_of(p, (int)a0);
+        if (!f) { ret = -ENOTSOCK; break; }
+        uint32_t ip = 0;
+        uint16_t port = 0;
+        ret = sock_get_peer(f->sock, &ip, &port);
+        if (ret == 0) {
+            ret = put_sockaddr_at(p, a1, a2, ip, port);
+        }
         break;
+    }
 
     case LNR_REBOOT:
         /* Flush dirty page-cache pages before PSCI (crash consistency) */
