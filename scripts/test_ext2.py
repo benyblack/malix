@@ -12,7 +12,7 @@ import tty
 
 
 class QemuDiskSession:
-    def __init__(self, kernel_elf: str, disk_img: str) -> None:
+    def __init__(self, kernel_elf: str, disk_img: str, ncpus: int = 1) -> None:
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -20,7 +20,7 @@ class QemuDiskSession:
             "-M", "virt,gic-version=2",
             "-cpu", "cortex-a53",
             "-m", "128M",
-            "-smp", "1",
+            "-smp", str(ncpus),
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
@@ -225,14 +225,15 @@ def main() -> int:
     assert fsck1.returncode == 0, f"e2fsck after Boot 1 failed with exit code {fsck1.returncode}"
     print("[pass] Boot 1 e2fsck -fn clean (live files, dirs, indirect blocks)")
 
-    # --- BOOT 2: Fresh QEMU boot with SAME disk.img verifying persistence, exec, rm, leak check ---
-    print("[ext2-test] Boot 2: fresh QEMU boot verifying persistence across reboot...")
-    sess2 = QemuDiskSession(kernel_elf, disk_img)
+    # --- BOOT 2: Fresh QEMU boot (-smp 3) verifying persistence, concurrent
+    # ext2 truncate/unlink vs cold mmap demand paging, exec, rm, leak check ---
+    print("[ext2-test] Boot 2: fresh QEMU boot (-smp 3) verifying persistence and SMP locking...")
+    sess2 = QemuDiskSession(kernel_elf, disk_img, ncpus=3)
     try:
         boot2 = sess2.read_until("malix:/# ", timeout=15.0)
         assert "[virtio]" in boot2, f"Missing [virtio] message in Boot 2:\n{boot2}"
         assert "[ext2] mounted" in boot2, f"Missing [ext2] mounted in Boot 2:\n{boot2}"
-        print("[pass] Boot 2: virtio-blk & ext2 remounted")
+        print("[pass] Boot 2: virtio-blk & ext2 remounted (3 CPUs)")
 
         free_b2_before = parse_free_pages(sess2.run_cmd("free", ["Mem:", "Pages(4K):"]))
 
@@ -241,6 +242,11 @@ def main() -> int:
         assert parse_ls_size(ls_b2, "sh_copy") == sh_size, "sh_copy size mismatch after reboot"
         assert parse_ls_size(ls_b2, "big.bin") == big_size, "big.bin size mismatch after reboot"
         print("[pass] Boot 2: /disk/notes/hi.txt, /disk/sh_copy, /disk/big.bin persisted intact!")
+
+        # Concurrent ext2 O_TRUNC/unlink vs cold mmap demand-page fills of
+        # /disk/big.bin on 3 CPUs (must not AB-BA deadlock pc_lock/ext2_io_lock)
+        sess2.run_cmd("t2test disksmp", ["[t2test] PASS disksmp"], timeout=30.0)
+        print("[pass] Boot 2: concurrent ext2 truncate/unlink vs cold mmap fills on 3 CPUs")
 
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)
