@@ -22,6 +22,8 @@ struct pc_page {
     uint32_t        pgidx;
     void           *page;       /* kernel VA of the 4 KiB page */
     bool            dirty;
+    uint32_t        dirty_gen;  /* made one more each time the page is made dirty */
+    uint32_t        tried;      /* the flush walk that tried the page last */
     /* invalidated while still mapped by a process: kept for the mappings
      * on it until the last lets go, and no longer the file's page, which
      * the cache makes anew when it is asked for */
@@ -45,6 +47,7 @@ static struct pc_page  **pc_owner;         /* frame index -> owning pc_page */
 static size_t            pc_owner_frames;
 static uint64_t          pc_last_flush_ms;
 static uint64_t          pc_inval_gen;     /* bumped on invalidate so unlocked fills retry */
+static uint32_t          pc_walks;         /* flush walks, that a page is tried once in */
 
 void pagecache_init(void) {
     spin_init(&pc_lock);
@@ -264,6 +267,7 @@ void pagecache_mark_dirty(void *page_va) {
     struct pc_page *p = lookup_by_va_locked(page_va);
     if (p && p->key.mount != NULL) { /* ramfs pages are their own backing store */
         p->dirty = true;
+        p->dirty_gen++;
     }
     spin_unlock_irqrestore(&pc_lock, daif);
 }
@@ -277,7 +281,12 @@ bool pagecache_owns_pa(uint64_t pa) {
     return owns;
 }
 
-/* Write back a page whose reference the caller already holds.  Never frees. */
+/* Write back a page whose reference the caller already holds.  Never frees.
+ * The page is clean after it only if the flush wrote it, and nothing wrote
+ * into it while it did: a page written into again stays dirty for the next
+ * flush.  A filesystem that answers -EAGAIN has nothing to write the page
+ * into yet: the page stays dirty, and the caller is told nothing went
+ * wrong. */
 static int flush_refed(struct pc_page *p) {
     struct pc_backing *bk;
     uint64_t daif = spin_lock_irqsave(&pc_lock);
@@ -287,36 +296,44 @@ static int flush_refed(struct pc_page *p) {
         spin_unlock_irqrestore(&pc_lock, daif);
         return 0;
     }
+    uint32_t gen = p->dirty_gen;
     spin_unlock_irqrestore(&pc_lock, daif);
 
     int rc = bk->flush(p->key.mount, p->key.ino, p->pgidx, p->page);
 
     daif = spin_lock_irqsave(&pc_lock);
-    if (rc == 0) {
+    if (rc == 0 && p->dirty_gen == gen) {
         p->dirty = false;
     }
     p->refcnt--;
     spin_unlock_irqrestore(&pc_lock, daif);
-    return rc;
+    return rc == -EAGAIN ? 0 : rc;
 }
 
 /* Repeat-select-first-dirty walker: each iteration takes a reference to one
  * dirty matching page under the lock, then flushes it with the lock released
- * (device I/O must not run under pc_lock).  Flush clears dirty, so this
- * terminates; a failed flush breaks the loop to avoid spinning forever. */
+ * (device I/O must not run under pc_lock).  A page is tried once in a walk:
+ * one that stays dirty (written into again while it was flushed, or with
+ * nothing to be written into yet) is left for the next walk.  A failed flush
+ * breaks the loop to avoid spinning forever. */
 static int flush_walk(struct pc_key key, uint32_t first, uint32_t last, bool all_keys) {
     int err = 0;
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    uint32_t walk = ++pc_walks;
+    spin_unlock_irqrestore(&pc_lock, daif);
     for (;;) {
-        uint64_t daif = spin_lock_irqsave(&pc_lock);
+        daif = spin_lock_irqsave(&pc_lock);
         struct pc_page *victim = NULL;
         for (struct pc_page *p = pc_all; p; p = p->all_next) {
-            bool key_ok = all_keys ||
-                          (p->key.mount == key.mount && p->key.ino == key.ino);
+            bool key_ok = p->tried != walk &&
+                          (all_keys ||
+                           (p->key.mount == key.mount && p->key.ino == key.ino));
             if (key_ok && p->dirty && !p->dead &&
                 p->pgidx >= first && p->pgidx <= last &&
                 p->refcnt < UINT32_MAX - 1U) {
                 victim = p;
                 p->refcnt++;
+                p->tried = walk;
                 break;
             }
         }
@@ -387,6 +404,15 @@ void pagecache_invalidate(struct pc_key key) {
         p = next;
     }
     spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+bool pagecache_page_is_current(struct pc_key key, uint32_t pgidx, void *page_va) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = lookup_by_va_locked(page_va);
+    bool current = p && !p->dead && p->pgidx == pgidx &&
+                   p->key.mount == key.mount && p->key.ino == key.ino;
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return current;
 }
 
 void pagecache_evict_clean(struct pc_key key) {

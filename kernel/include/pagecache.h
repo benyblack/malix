@@ -43,6 +43,11 @@ int      pagecache_sync_page(void *page_va);  /* writeback one page if dirty */
 int      pagecache_sync_key(struct pc_key key);
 int      pagecache_sync_range(struct pc_key key, uint32_t first, uint32_t last);
 int      pagecache_flush_all(void);           /* poweroff/reboot path */
+/* Whether PAGE_VA is the page the cache holds now for the page PGIDX of the
+ * file: false when the file was cut or let go of its name since the page was
+ * handed out, and the cache has another page there, or none.  A filesystem
+ * asks before it writes a page back. */
+bool     pagecache_page_is_current(struct pc_key key, uint32_t pgidx, void *page_va);
 /* Syscall-driven periodic flush tick (~2 s dirty age) + clean-page eviction */
 void     pagecache_maybe_flush(void);
 

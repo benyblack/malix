@@ -1550,16 +1550,30 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
 }
 
 /* Page-cache writeback callback: write one dirty 4 KiB page through the
- * block map.  Called with no locks held by the page cache.  A dirty page that
- * starts at or beyond the current EOF extends the file to the page end
- * (documented MAP_SHARED beyond-EOF behaviour). */
+ * block map.  The page cache holds no lock when it calls, and the page it
+ * hands over holds nothing of the file's: between its taking the page and
+ * this, the file may have been cut, or let go of its name and its number
+ * given to another file.  A file is cut and let go of under ext2_io_lock, so
+ * under it the page is asked for again, and is written only if it is still
+ * the file's page.  (A writeback that did not ask wrote an old page of a
+ * file cut to nothing back into it, and made it two pages of a hole.)  The
+ * file's size is not touched: a write says it a moment after it makes its
+ * page dirty, and the page may be flushed in that moment.  Nor are a file's
+ * first twelve blocks, which a write keeps in its own copy of the inode till
+ * it is done: a page flushed in between has no block on the disk yet, and is
+ * left dirty (-EAGAIN) for the flush after the write. */
 static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
                                void *page_va) {
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
     if (!fs || !fs->mounted) {
         return -EIO;
     }
+    struct pc_key key = { mnt, ino };
     uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    if (!pagecache_page_is_current(key, pgidx, page_va)) {
+        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        return 0;
+    }
     struct ext2_inode di;
     int rc = ext2_read_inode_u(fs, ino, &di);
     if (rc < 0) {
@@ -1569,12 +1583,14 @@ static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgi
 
     uint32_t blocks_per_page = PAGE_SIZE / fs->block_size;
     int err = 0;
+    bool placed = false; /* a block of the page is on the disk */
     for (uint32_t i = 0; i < blocks_per_page; i++) {
         uint32_t lblock = pgidx * blocks_per_page + i;
         uint32_t pblk = ext2_get_block_u(fs, &di, lblock);
         if (pblk == 0) {
             continue; /* never allocated: leave as a hole */
         }
+        placed = true;
         rc = ext2_write_block_u(fs, pblk, (const uint8_t *)page_va + i * fs->block_size);
         if (rc < 0) {
             err = rc;
@@ -1583,15 +1599,10 @@ static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgi
         set_fresh(fs, pblk, false); /* the disk has the file's bytes now */
     }
 
-    uint64_t page_start = (uint64_t)pgidx * PAGE_SIZE;
-    if (err == 0 && page_start >= di.i_size) {
-        di.i_size = page_start + PAGE_SIZE;
-        rc = ext2_write_inode_u(fs, ino, &di, false);
-        if (rc < 0) {
-            err = rc;
-        }
-    }
     spin_unlock_irqrestore(&ext2_io_lock, daif);
+    if (err == 0 && !placed) {
+        return -EAGAIN;
+    }
     return err;
 }
 
