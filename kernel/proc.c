@@ -1676,7 +1676,7 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     uint64_t orig_nr  = tf->x[8];
     struct linux_rt_sigframe_k *frame = (struct linux_rt_sigframe_k *)kmalloc(sizeof(*frame));
     if (!frame) {
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     memset(frame, 0, sizeof(*frame));
 
@@ -1742,7 +1742,7 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     if (vm_ensure_mapped(p, new_sp, true) < 0 ||
         copy_to_user(p, new_sp, frame, sizeof(*frame)) < 0) {
         kfree(frame);
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     kfree(frame);
 
@@ -1779,12 +1779,12 @@ static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
     }
     if (vm_ensure_mapped(p, new_sp, true) < 0 ||
         copy_to_user(p, new_sp, tf, sizeof(struct trap_frame)) < 0) {
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     if (p->abi == ABI_LINUX) {
         if (copy_to_user(p, new_sp + sizeof(struct trap_frame),
                          &deliver_mask, sizeof(deliver_mask)) < 0) {
-            proc_exit(128 + SIGSEGV);
+            proc_exit(DEATH_STATUS(SIGSEGV));
         }
     }
 
@@ -1816,7 +1816,7 @@ void proc_check_signals(struct trap_frame *tf) {
         uint64_t daif = spin_lock_irqsave(&proc_lock);
         if (p->dying) {
             spin_unlock_irqrestore(&proc_lock, daif);
-            proc_exit(128 + SIGKILL);
+            proc_exit(DEATH_STATUS(SIGKILL));
         }
         /* A signal nothing will do, with no handler and nothing blocking it,
          * is dropped here: nothing would take it later, and sigpending would
@@ -1845,7 +1845,7 @@ void proc_check_signals(struct trap_frame *tf) {
             p->sig_pending &= ~(1ULL << SIGKILL);
             p->leader->sig_pending_grp &= ~(1ULL << SIGKILL);
             spin_unlock_irqrestore(&proc_lock, daif);
-            proc_exit(128 + SIGKILL);
+            proc_exit(DEATH_STATUS(SIGKILL));
         }
 
         int sig = 0;
@@ -1907,7 +1907,7 @@ void proc_check_signals(struct trap_frame *tf) {
                 proc_stop_self(sig);
                 continue;
             }
-            proc_exit(128 + sig);
+            proc_exit(DEATH_STATUS(sig));
         }
 
         /* Deliver to a user handler.  Linux ABI: full rt_sigframe with real
@@ -1937,7 +1937,7 @@ int proc_sigreturn(struct trap_frame *tf) {
          * at sp (see deliver_linux_frame for the layout) */
         struct linux_rt_sigframe_k frame;
         if (copy_from_user(p, &frame, tf->sp_el0, sizeof(frame)) < 0) {
-            proc_exit(128 + SIGSEGV);
+            proc_exit(DEATH_STATUS(SIGSEGV));
         }
         struct trap_frame saved;
         memset(&saved, 0, sizeof(saved));
@@ -1957,7 +1957,7 @@ int proc_sigreturn(struct trap_frame *tf) {
 
     struct trap_frame saved;
     if (copy_from_user(p, &saved, tf->sp_el0, sizeof(saved)) < 0) {
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     /* Restore the blocked mask saved below the frame at delivery (Linux ABI);
      * Malix-ABI frames carry no mask and never block signals. */
@@ -1966,7 +1966,7 @@ int proc_sigreturn(struct trap_frame *tf) {
         if (copy_from_user(p, &restore_mask,
                            tf->sp_el0 + sizeof(struct trap_frame),
                            sizeof(restore_mask)) < 0) {
-            proc_exit(128 + SIGSEGV);
+            proc_exit(DEATH_STATUS(SIGSEGV));
         }
         p->sig_blocked = restore_mask;
     }

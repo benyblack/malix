@@ -2278,12 +2278,12 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_EXIT:
         /* exit(2): terminate just the calling thread */
-        proc_thread_exit((int)a0);
+        proc_thread_exit(EXIT_STATUS((int)a0));
         break;
 
     case LNR_EXIT_GROUP:
         /* exit_group(2): kill every thread, report status once */
-        proc_exit((int)a0);
+        proc_exit(EXIT_STATUS((int)a0));
         break;
 
     case LNR_SET_TID_ADDRESS:
@@ -2920,18 +2920,15 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         int status = 0;
         pid_t r = proc_waitpid((pid_t)a0, &status, (int)a2);
         if (r > 0 && a1 != 0) {
-            /* Convert the Malix wait status to the Linux one: exit code in
-             * bits 15..8, death signal in bits 6..0 (a stop is 0x7f there
-             * with the stop signal above it), continued 0xffff. */
+            /* The kernel tells an exit's code in bits 15..8 and a death's
+             * signal in bits 6..0, as Linux does; its word for a stop is
+             * 0x7f00 | signal, which Linux writes as signal << 8 | 0x7f;
+             * a continuation is 0xffff in both. */
             int wstatus;
-            if (status == 0xFFFF) {
-                wstatus = status;
-            } else if (WIFSTOPPED(status)) {
+            if ((status & 0xFF00) == 0x7F00 && (status & 0x7F) != 0) {
                 wstatus = ((status & 0x7F) << 8) | 0x7F;
-            } else if (status >= 128 && status < 160) {
-                wstatus = status - 128; /* killed by signal */
             } else {
-                wstatus = (status & 0xFF) << 8;
+                wstatus = status;
             }
             if (copy_to_user(p, a1, &wstatus, sizeof(wstatus)) < 0) {
                 ret = -EFAULT;

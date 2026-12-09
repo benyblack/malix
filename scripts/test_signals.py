@@ -379,6 +379,37 @@ int main(void) {
           r == -1 && errno == EINTR && chld_calls == 1 &&
           dt_s >= 0.10 && dt_s < 1.5 && wp == pid && WIFSTOPPED(stop_status));
 
+    /* 7. What wait tells of how a child ended: one made to leave with each
+     * code from 0 to 255 comes back as an exit with that code (the kernel
+     * once told 128 and more as a death by a signal of that number less
+     * 128), and one killed by a signal as killed by it */
+    int wrong = 0;
+    for (int code = 0; code < 256; code++) {
+        pid = fork();
+        if (pid == 0)
+            _exit(code);
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != code)
+            wrong++;
+    }
+    check("a child that leaves with each code from 0 to 255 comes back as an exit with that code",
+          wrong == 0);
+    const int sigs[] = { SIGHUP, SIGINT, SIGKILL, SIGSEGV, SIGTERM };
+    int sig_wrong = 0;
+    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        pid = fork();
+        if (pid == 0) {
+            signal(sigs[i], SIG_DFL);
+            raise(sigs[i]);
+            _exit(99);
+        }
+        if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) ||
+            WTERMSIG(status) != sigs[i])
+            sig_wrong++;
+    }
+    check("a child killed by a signal comes back as killed by that signal",
+          sig_wrong == 0);
+
     close(p[0]);
     close(p[1]);
     printf("== %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);

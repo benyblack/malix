@@ -101,7 +101,7 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
                 spin_unlock_irqrestore(&p->mm->lock, daif2);
             }
         }
-        proc_exit(128 + 11);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
 
     if (psci_is_halting()) {
