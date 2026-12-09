@@ -851,12 +851,16 @@ selfhost: selfhost-stage $(MCC_HOST)
 # tools of the VM read a kernel from.  The build is asked every time, for it
 # knows what it has to do, and what it made is copied when it differs: a
 # build that changed nothing copies nothing.
+# The two files are named by their path here and not as KERNEL_ELF and
+# KERNEL_IMG: the targets below that run the suites on another build
+# (test-gcc-kernel, test-lockorder) give those two the kernel of that build,
+# and a rule written with them would copy the default image over it.
 $(SELFHOST_ELF) $(SELFHOST_IMG): selfhost
 
-$(KERNEL_ELF): selfhost $(SELFHOST_ELF)
+$(BUILD_DIR)/malix.elf: selfhost $(SELFHOST_ELF)
 	@cmp -s $(SELFHOST_ELF) $@ || cp $(SELFHOST_ELF) $@
 
-$(KERNEL_IMG): selfhost $(SELFHOST_IMG)
+$(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 	@cmp -s $(SELFHOST_IMG) $@ || cp $(SELFHOST_IMG) $@
 
 # Every suite that takes a kernel, against the image gcc builds of the same
@@ -866,13 +870,28 @@ $(KERNEL_IMG): selfhost $(SELFHOST_IMG)
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-busybox test-dyn test-python test-image
 
-test-gcc-kernel:
+# The reference is built first and told from the default image: it is gcc
+# that makes it, and it is never the same file
+test-gcc-kernel: $(GCC_ELF) $(GCC_IMG)
+	@! cmp -s $(GCC_ELF) $(KERNEL_ELF) || { \
+		echo "test-gcc-kernel: $(GCC_ELF) is the default image, not the one gcc builds" >&2; exit 1; }
 	$(MAKE) KERNEL_ELF=$(GCC_ELF) KERNEL_IMG=$(GCC_IMG) $(KERNEL_TESTS)
 
 LOCK_TESTS := $(KERNEL_TESTS)
 
+# The kernel is the witness build or the target stops: it is asked for a
+# symbol of the witness before (one the kernel calls, so the compiler keeps
+# it), and it is the same file after, for a rule that wrote another kernel
+# over it under the suites would have them run that one.
 test-lockorder: build-lockorder
-	$(MAKE) KERNEL_ELF=$(LOCKORDER_ELF) KERNEL_IMG=$(LOCKORDER_IMG) $(LOCK_TESTS)
+	@$(CROSS_COMPILE)nm $(LOCKORDER_ELF) | grep -q ' lo_check_swtch$$' || { \
+		echo "test-lockorder: $(LOCKORDER_ELF) does not have the witness in it" >&2; exit 1; }
+	@set -e; before=$$(md5sum < $(LOCKORDER_ELF)); \
+	echo "test-lockorder: the suites run $(LOCKORDER_ELF), md5 $$before"; \
+	$(MAKE) KERNEL_ELF=$(LOCKORDER_ELF) KERNEL_IMG=$(LOCKORDER_IMG) $(LOCK_TESTS); \
+	[ "$$before" = "$$(md5sum < $(LOCKORDER_ELF))" ] || { \
+		echo "test-lockorder: $(LOCKORDER_ELF) was written over while the suites ran: they did not all run the witness" >&2; \
+		exit 1; }
 
 # The claim itself.  The default image carries the tree in /src, the tools
 # in /bin and the runtime objects in /lib/mcc.  Booted with a disk, it runs
