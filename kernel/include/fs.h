@@ -39,6 +39,10 @@ struct vfs_ops {
     int     (*create)(struct vfs_mount *mnt, const char *relpath, uint32_t type,
                       uint32_t mode, struct inode **out);
     int     (*unlink)(struct vfs_mount *mnt, const char *relpath);
+    /* rename(2) inside one mount: OLDREL is let go and NEWREL names its
+     * inode, in place of what NEWREL named.  Without it, or across two
+     * mounts, a rename is not done. */
+    int     (*rename)(struct vfs_mount *mnt, const char *oldrel, const char *newrel);
     ssize_t (*read)(struct inode *in, uint32_t off, void *dst, size_t len);
     ssize_t (*write)(struct inode *in, uint32_t off, const void *src, size_t len);
     int     (*truncate)(struct inode *in, uint32_t size);
@@ -78,6 +82,10 @@ struct inode {
     struct inode     *next_sibling;
     struct vfs_mount *mount;      /* Non-NULL for mounted filesystem inodes */
     char             *relpath;    /* Relative path within mount */
+    struct inode     *mnt_prev;   /* the mounted filesystems' inodes in one
+                                   * list: a rename gives those under its old
+                                   * name the new one */
+    struct inode     *mnt_next;
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
     uint32_t          mode;       /* permission bits, 07777; recorded and told, not enforced */
@@ -155,8 +163,11 @@ int           fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns);
 int           fs_fchmod(struct file *f, uint32_t mode);
 int           fs_futime(struct file *f, uint64_t mtime_ns);
 int           fs_unlink(struct inode *cwd, const char *path);
-/* rename(2): ramfs only; mounted filesystems return -ENOSYS */
-int           fs_rename(struct inode *cwd, const char *oldpath, const char *newpath);
+/* rename(2): each name from its own directory.  Both in the kernel's tree
+ * of files in RAM, or both in one mounted filesystem that renames; a name
+ * in one and a name in the other is -EXDEV. */
+int           fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
+                        const char *newpath);
 int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
 int           fs_truncate_inode(struct inode *in, uint32_t size);
 uint64_t      inode_mtime_ns(struct inode *in);

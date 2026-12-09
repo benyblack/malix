@@ -270,18 +270,289 @@ int main(void) {
 """
 
 
-def build_holeblock(workdir):
-    """The hole program in one piece, or None where there is no compiler for
-    this machine's kind in the build container."""
+
+
+# rename(2) on a filesystem on a disk: the cases, each leaving what it
+# should.  A directory is read from the disk each time it is listed (the
+# page cache keeps files, not directories), and e2fsck reads the disk after.
+RENAME_C = r"""
+/* rename(2) on a filesystem on a disk. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define D "/disk/rn"
+
+static uint8_t buf[4096];
+static int fails, cases;
+
+static int put(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return -1;
+    }
+    ssize_t w = write(fd, text, strlen(text));
+    close(fd);
+    return w == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+static int holds(const char *path, const char *text) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    return n == (ssize_t)strlen(text) && memcmp(buf, text, (size_t)n) == 0;
+}
+
+static int gone(const char *path) {
+    struct stat st;
+    return stat(path, &st) != 0 && errno == ENOENT;
+}
+
+static int is_dir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int listed(const char *dir, const char *name) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        return 0;
+    }
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, name) == 0) {
+            found = 1;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int same_inode(const char *a, const char *b) {
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static int ok(const char *what, int cond) {
+    cases++;
+    if (!cond) {
+        printf("[rename] FAIL: %s\n", what);
+        fails++;
+    }
+    return cond;
+}
+
+/* The rename must fail with ERR, and says what it did when it did not */
+static int refuses(const char *old, const char *new, int err) {
+    if (rename(old, new) == 0) {
+        printf("[rename] FAIL: rename %s to %s worked, and %s was expected\n",
+               old, new, strerror(err));
+        cases++;
+        fails++;
+        return 0;
+    }
+    if (errno != err) {
+        printf("[rename] FAIL: rename %s to %s: %s was expected, and it says %s\n",
+               old, new, strerror(err), strerror(errno));
+        cases++;
+        fails++;
+        return 0;
+    }
+    cases++;
+    return 1;
+}
+
+/* What an earlier run may have left, from the leaves in */
+static void clean_up(void) {
+    static const char *const files[] = {
+        D "/a", D "/b", D "/b2", D "/b3", D "/q", D "/x/c", D "/x/f", D "/y/d", D "/y/e",
+        D "/y/g", D "/y/moved", D "/y/h/child", D "/empty/child", D "/empty/sub/in",
+        D "/full/k", D "/w/in/here", D "/v/in/here", D "/v/up",
+    };
+    static const char *const dirs[] = {
+        D "/empty/sub", D "/empty/child", D "/empty/inside", D "/empty", D "/full", D "/y/h",
+        D "/y",
+        D "/v/in", D "/v", D "/w/in", D "/w", D "/x", D,
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        unlink(files[i]);
+    }
+    for (int i = 39; i >= 0; i--) {
+        char n1[64], n2[64];
+        snprintf(n1, sizeof(n1), D "/x/f%02d-long-name-%d", i, i);
+        snprintf(n2, sizeof(n2), D "/y/g%d", i);
+        unlink(n1);
+        unlink(n2);
+    }
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        rmdir(dirs[i]);
+    }
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    clean_up();
+
+    ok("mkdir " D, mkdir(D, 0755) == 0);
+    ok("mkdir " D "/x", mkdir(D "/x", 0755) == 0);
+    ok("mkdir " D "/y", mkdir(D "/y", 0755) == 0);
+
+    /* a new name in its directory */
+    ok("a file is written", put(D "/a", "alpha") == 0);
+    ok("rename a to b", rename(D "/a", D "/b") == 0);
+    ok("b holds a's bytes", holds(D "/b", "alpha"));
+    ok("a is gone", gone(D "/a"));
+    ok("the directory lists b and not a", listed(D, "b") && !listed(D, "a"));
+
+    /* into another directory */
+    ok("x/c is written", put(D "/x/c", "charlie") == 0);
+    ok("rename x/c to y/d", rename(D "/x/c", D "/y/d") == 0);
+    ok("y/d holds c's bytes", holds(D "/y/d", "charlie"));
+    ok("x/c is gone", gone(D "/x/c"));
+
+    /* over a file */
+    ok("y/e is written", put(D "/y/e", "echo-old") == 0);
+    ok("rename y/d over y/e", rename(D "/y/d", D "/y/e") == 0);
+    ok("y/e holds d's bytes", holds(D "/y/e", "charlie"));
+    ok("y/d is gone", gone(D "/y/d"));
+    ok("rename y/e over y/e is nothing to do", rename(D "/y/e", D "/y/e") == 0);
+    ok("y/e still holds its bytes", holds(D "/y/e", "charlie"));
+
+    /* an open descriptor follows the file */
+    int fd = open(D "/y/e", O_RDONLY);
+    ok("rename y/e to y/moved", rename(D "/y/e", D "/y/moved") == 0);
+    ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf)) : -1;
+    ok("the open descriptor reads the file under its new name",
+       n == 7 && memcmp(buf, "charlie", 7) == 0);
+    close(fd);
+
+    /* renameat with a directory for each name */
+    int fx = open(D "/x", O_RDONLY | O_DIRECTORY);
+    int fy = open(D "/y", O_RDONLY | O_DIRECTORY);
+    ok("x/f is written", put(D "/x/f", "foxtrot") == 0);
+    ok("renameat(x, f, y, g)", fx >= 0 && fy >= 0 && renameat(fx, "f", fy, "g") == 0);
+    ok("y/g holds f's bytes", holds(D "/y/g", "foxtrot"));
+    ok("x/f is gone", gone(D "/x/f"));
+    ok("x does not list f", !listed(D "/x", "f"));
+    close(fx);
+    close(fy);
+
+    /* what may not go over what */
+    ok("mkdir y/h", mkdir(D "/y/h", 0755) == 0);
+    refuses(D "/y/g", D "/y/h", EISDIR);
+    refuses(D "/y/h", D "/y/g", ENOTDIR);
+    ok("both are as they were", holds(D "/y/g", "foxtrot") && is_dir(D "/y/h"));
+
+    /* a directory with a child, over an empty one, under another parent */
+    ok("y/h/child is written", put(D "/y/h/child", "kid") == 0);
+    ok("mkdir empty", mkdir(D "/empty", 0755) == 0);
+    ok("rename y/h over empty", rename(D "/y/h", D "/empty") == 0);
+    ok("empty/child holds its bytes", holds(D "/empty/child", "kid"));
+    ok("y/h is gone", gone(D "/y/h"));
+    ok("y does not list h", !listed(D "/y", "h"));
+    ok(".. of empty is " D, same_inode(D "/empty/..", D));
+    ok("empty lists child", listed(D "/empty", "child"));
+
+    /* a directory with a child is not gone under another */
+    ok("mkdir full", mkdir(D "/full", 0755) == 0);
+    ok("full/k is written", put(D "/full/k", "kilo") == 0);
+    refuses(D "/empty", D "/full", ENOTEMPTY);
+    ok("both are as they were", holds(D "/full/k", "kilo") && holds(D "/empty/child", "kid"));
+
+    /* not under itself */
+    ok("mkdir empty/sub", mkdir(D "/empty/sub", 0755) == 0);
+    refuses(D "/empty", D "/empty/inside", EINVAL);
+    refuses(D "/empty", D "/empty/sub/in", EINVAL);
+    ok("empty is still where it was", holds(D "/empty/child", "kid"));
+
+    /* names that are not there, and another filesystem */
+    refuses(D "/nope", D "/q", ENOENT);
+    refuses(D "/b", D "/nodir/q", ENOENT);
+    refuses(D "/b", "/tmp/rn_t", EXDEV);
+    ok("b is still where it was", holds(D "/b", "alpha"));
+
+    /* onto one name again and again: the one under it goes each time */
+    ok("b2 is written", put(D "/b2", "second") == 0);
+    ok("rename b2 over b", rename(D "/b2", D "/b") == 0);
+    ok("b holds b2's bytes", holds(D "/b", "second"));
+    ok("b3 is written", put(D "/b3", "third") == 0);
+    ok("rename b3 over b", rename(D "/b3", D "/b") == 0);
+    ok("b holds b3's bytes", holds(D "/b", "third"));
+
+    /* forty names out of one directory into another, and back under others */
+    int moved = 1, back = 1;
+    for (int i = 0; i < 40; i++) {
+        char n1[64], n2[64], n3[64], text[32];
+        snprintf(n1, sizeof(n1), D "/x/f%02d-long-name-%d", i, i);
+        snprintf(n2, sizeof(n2), D "/y/g%d", i);
+        snprintf(n3, sizeof(n3), D "/x/back-%d", i);
+        snprintf(text, sizeof(text), "data-%d", i);
+        if (put(n1, text) != 0 || rename(n1, n2) != 0 || !holds(n2, text) || !gone(n1)) {
+            moved = 0;
+        }
+        if (rename(n2, n3) != 0 || !holds(n3, text) || !gone(n2)) {
+            back = 0;
+        }
+        unlink(n3);
+    }
+    ok("forty names moved into another directory", moved);
+    ok("and back under other names", back);
+    ok("x lists none of them", !listed(D "/x", "f00-long-name-0") && !listed(D "/x", "back-39"));
+    ok("y lists none of them", !listed(D "/y", "g0") && !listed(D "/y", "g39"));
+
+    /* a working directory that is renamed: the kernel's inode of it, made
+     * when it was looked up, is given the new name */
+    ok("mkdir w", mkdir(D "/w", 0755) == 0);
+    ok("mkdir w/in", mkdir(D "/w/in", 0755) == 0);
+    ok("chdir to w/in", chdir(D "/w/in") == 0);
+    ok("rename w to v", rename(D "/w", D "/v") == 0);
+    ok("a relative name works from the renamed directory",
+       put("here", "relative") == 0 && holds(D "/v/in/here", "relative"));
+    char cwd[128];
+    ok("the kernel says the new path of it",
+       getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, D "/v/in") == 0);
+    ok(".. is the renamed directory", same_inode("..", D "/v"));
+    ok("a file is made in .. by a relative name",
+       put("../up", "upper") == 0 && holds(D "/v/up", "upper"));
+    ok("back to /", chdir("/") == 0);
+
+    clean_up();
+    ok("everything is gone", gone(D "/b") && gone(D));
+    if (fails == 0) {
+        printf("[rename] PASS: %d cases\n", cases);
+        return 0;
+    }
+    printf("[rename] FAIL: %d of %d cases\n", fails, cases);
+    return 1;
+}
+"""
+
+
+def build_one(workdir, name, source):
+    """A program in one piece (no C library to put on the disk), from its
+    source in this file: where it is.  None where the build container has no
+    compiler for this machine's kind."""
     if dt.compiler() is None:
         return None
-    src = os.path.join(workdir, "holeblock.c")
-    exe = os.path.join(workdir, "holeblock")
+    src = os.path.join(workdir, name + ".c")
+    exe = os.path.join(workdir, name)
     with open(src, "w") as f:
-        f.write(HOLEBLOCK_C)
+        f.write(source)
     code, out, err = dt.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
                              "-no-pie", src, "-o", exe])
-    assert code == 0, f"failed to compile holeblock:\n{out}{err}"
+    assert code == 0, f"failed to compile {name}:\n{out}{err}"
     return exe
 
 
@@ -429,15 +700,20 @@ def main() -> int:
     print(f"[ext2-test] Creating fresh 16 MiB ext2 disk image: {disk_img}")
     create_fresh_disk(disk_img)
 
-    workdir = tempfile.mkdtemp(prefix="malix-ext2-hole-")
-    holeblock = build_holeblock(workdir)
-    if holeblock is not None:
-        subprocess.run(["debugfs", "-w", "-R", f"write {holeblock} /holeblock", disk_img],
-                       check=True, capture_output=True, text=True)
-        print("[ext2-test] holeblock (a hole's page mapped while the hole is written) is on the disk")
-    else:
-        print("[ext2-test] no compiler for this machine's kind in the build container: "
-              "the hole's page is not looked at")
+    workdir = tempfile.mkdtemp(prefix="malix-ext2-programs-")
+    staged = {}
+    for name, source, what in (
+        ("holeblock", HOLEBLOCK_C, "a hole's page mapped while the hole is written"),
+        ("renametest", RENAME_C, "the cases of rename"),
+    ):
+        staged[name] = build_one(workdir, name, source)
+        if staged[name] is not None:
+            subprocess.run(["debugfs", "-w", "-R", f"write {staged[name]} /{name}", disk_img],
+                           check=True, capture_output=True, text=True)
+            print(f"[ext2-test] {name} ({what}) is on the disk")
+        else:
+            print(f"[ext2-test] no compiler for this machine's kind in the build container: "
+                  f"{what} is not looked at")
 
     # --- BOOT 1: Create directories, text files, >64 KiB indirect-block file, copy & exec ELF ---
     print("[ext2-test] Boot 1: mounting ext2, writing files, executing ELF from /disk...")
@@ -545,9 +821,19 @@ def main() -> int:
         # mapping reads zeros or the write, never the bytes a file deleted
         # before left in the block the write was given.  On the kernel before
         # the fix, 20 of 150 looks read a whole page of them.
-        if holeblock is not None:
+        if staged["holeblock"] is not None:
             sess2.run_cmd("/disk/holeblock", ["[holeblock] PASS"], timeout=90.0)
             print("[pass] Boot 2: a hole's page mapped while the hole is written shows no earlier file's bytes")
+
+        # rename(2) on the disk's filesystem: a new name, another directory,
+        # over a file, under an open descriptor, renameat with two directories,
+        # a directory over an empty one and under another parent, what is
+        # refused and with which error, forty names each way.
+        # On the kernel before, the same program on three CPUs failed 47 of
+        # 69 cases, each rename with "Function not implemented".
+        if staged["renametest"] is not None:
+            sess2.run_cmd("/disk/renametest", ["[rename] PASS"], timeout=60.0)
+            print("[pass] Boot 2: rename on the disk's filesystem")
 
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)

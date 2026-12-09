@@ -2163,7 +2163,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = -EINVAL; /* RENAME_* flag combinations unsupported */
             break;
         }
-        ret = fs_rename(base_old, oldp, newp);
+        ret = fs_rename(base_old, oldp, base_new, newp);
         break;
     }
 

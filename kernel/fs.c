@@ -82,6 +82,9 @@ static struct inode *inode_get_locked(struct inode *in) {
     return in;
 }
 
+/* The inodes held of mounted filesystems, the last made first */
+static struct inode *mnt_inodes;
+
 static void inode_put_locked(struct inode *in) {
     if (!in || in->refcnt == 0) {
         return;
@@ -89,6 +92,18 @@ static void inode_put_locked(struct inode *in) {
     in->refcnt--;
     if (in->refcnt > 0) {
         return;
+    }
+    if (in->mnt_prev || mnt_inodes == in) {
+        if (in->mnt_prev) {
+            in->mnt_prev->mnt_next = in->mnt_next;
+        } else {
+            mnt_inodes = in->mnt_next;
+        }
+        if (in->mnt_next) {
+            in->mnt_next->mnt_prev = in->mnt_prev;
+        }
+        in->mnt_prev = NULL;
+        in->mnt_next = NULL;
     }
     if (in->relpath) {
         kfree(in->relpath);
@@ -376,7 +391,48 @@ static struct inode *attach_mount_inode_locked(struct vfs_mount *mnt, const char
             return NULL;
         }
     }
+    if (!in->mnt_prev && mnt_inodes != in) {
+        in->mnt_next = mnt_inodes;
+        if (mnt_inodes) {
+            mnt_inodes->mnt_prev = in;
+        }
+        mnt_inodes = in;
+    }
     return in;
+}
+
+/* After OLDREL was renamed to NEWREL in MNT: an inode is made for each
+ * lookup and keeps the path of then, and a working directory is one that
+ * stays.  Those of the old name and of what lies under it are given the new
+ * one.  (fs_lock held.) */
+static void rename_follow(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
+    size_t olen = strlen(oldrel);
+    size_t nlen = strlen(newrel);
+    for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
+        if (in->mount != mnt || !in->relpath) {
+            continue;
+        }
+        size_t rlen = strlen(in->relpath);
+        const char *tail = NULL; /* what follows the old name in the path */
+        if (rlen == olen && memcmp(in->relpath, oldrel, olen) == 0) {
+            tail = "";
+        } else if (rlen > olen && in->relpath[olen] == '/' &&
+                   memcmp(in->relpath, oldrel, olen) == 0) {
+            tail = in->relpath + olen;
+        }
+        if (!tail || nlen + strlen(tail) >= PATH_MAX) {
+            continue;
+        }
+        char nbuf[PATH_MAX];
+        memcpy(nbuf, newrel, nlen);
+        memcpy(nbuf + nlen, tail, strlen(tail) + 1);
+        char *np = kstrdup(nbuf);
+        if (!np) {
+            continue; /* no room: the inode keeps the path of then */
+        }
+        kfree(in->relpath);
+        in->relpath = np;
+    }
 }
 
 static struct inode *ramfs_resolve_canon(const char *canon) {
@@ -2144,21 +2200,43 @@ uint64_t inode_mtime_ns(struct inode *in) {
     return in ? in->mtime_ns : 0;
 }
 
-/* rename(2)/rename(3) for the ramfs tree only: move (or overwrite) an
- * inode within the same ramfs parent scope.  Mounted filesystems return
- * -ENOSYS (documented; ext2 rename is out of scope). */
-int fs_rename(struct inode *cwd, const char *oldpath, const char *newpath) {
+/* rename(2)/rename(3): an inode under a new name, in place of the one there,
+ * in the kernel's tree of files in RAM; or, for two names in one mounted
+ * filesystem that renames, the filesystem's own. */
+int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
+              const char *newpath) {
     spin_lock(&fs_lock);
     char canon_old[PATH_MAX];
     char canon_new[PATH_MAX];
-    if (vfs_normalize_path_locked(cwd, oldpath, canon_old, sizeof(canon_old)) < 0 ||
-        vfs_normalize_path_locked(cwd, newpath, canon_new, sizeof(canon_new)) < 0) {
+    if (vfs_normalize_path_locked(cwd_old, oldpath, canon_old, sizeof(canon_old)) < 0 ||
+        vfs_normalize_path_locked(cwd_new, newpath, canon_new, sizeof(canon_new)) < 0) {
         spin_unlock(&fs_lock);
         return -EINVAL;
     }
-    if (vfs_find_mount(canon_old, NULL) || vfs_find_mount(canon_new, NULL)) {
+
+    const char *rel_old = "";
+    const char *rel_new = "";
+    struct vfs_mount *mnt_old = vfs_find_mount(canon_old, &rel_old);
+    struct vfs_mount *mnt_new = vfs_find_mount(canon_new, &rel_new);
+    if (mnt_old != NULL || mnt_new != NULL) {
+        if (mnt_old != mnt_new) {
+            spin_unlock(&fs_lock);
+            return -EXDEV; /* a name in each of two filesystems */
+        }
+        if (rel_old[0] == '\0' || rel_new[0] == '\0') {
+            spin_unlock(&fs_lock);
+            return -EPERM; /* a mount point is not renamed */
+        }
+        if (!mnt_old->ops || !mnt_old->ops->rename) {
+            spin_unlock(&fs_lock);
+            return vfs_readonly_err(mnt_old);
+        }
+        int rc = mnt_old->ops->rename(mnt_old, rel_old, rel_new);
+        if (rc == 0) {
+            rename_follow(mnt_old, rel_old, rel_new);
+        }
         spin_unlock(&fs_lock);
-        return -ENOSYS; /* persistent mounts: rename not implemented */
+        return rc;
     }
 
     char leaf_old[NAME_MAX];

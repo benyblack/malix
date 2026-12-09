@@ -900,6 +900,74 @@ static int ext2_dir_remove_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext
     return -ENOENT;
 }
 
+/* The type a directory entry keeps for an inode: a file's, a directory's,
+ * or none where the filesystem has no others */
+static uint8_t ext2_dir_type_of(const struct ext2_inode *di) {
+    uint16_t fmt = di->i_mode & EXT2_S_IFMT;
+    if (fmt == EXT2_S_IFDIR) {
+        return EXT2_FT_DIR;
+    }
+    if (fmt == EXT2_S_IFREG) {
+        return EXT2_FT_REG_FILE;
+    }
+    return EXT2_FT_UNKNOWN;
+}
+
+/* The inode a directory's ".." names is set to PARENT.  A directory is made
+ * with "." and ".." first, so the first block has it. */
+static int ext2_dir_set_dotdot_u(const struct ext2_fs *fs, const struct ext2_inode *dir_di,
+                                 uint32_t parent) {
+    uint32_t pblk = ext2_get_block_u(fs, dir_di, 0);
+    if (pblk == 0) {
+        return -EIO;
+    }
+    int rc = ext2_read_block_u(fs, pblk, dir_buf);
+    if (rc < 0) {
+        return rc;
+    }
+    uint32_t off = 0;
+    while (off + 8U <= fs->block_size) {
+        struct ext2_dirent *de = (struct ext2_dirent *)(dir_buf + off);
+        if (de->rec_len < 8U || (de->rec_len & 3U) != 0U ||
+            off + de->rec_len > fs->block_size) {
+            break;
+        }
+        if (de->inode != 0 && de->name_len == 2U && de->name[0] == '.' && de->name[1] == '.') {
+            de->inode = parent;
+            return ext2_write_block_u(fs, pblk, dir_buf);
+        }
+        off += de->rec_len;
+    }
+    return -EIO;
+}
+
+/* Whether DIR is ANCESTOR or lies under it, by the ".." of each up to the
+ * root.  A directory that cannot be read counts as under: the caller is
+ * about to move ANCESTOR, and will not put it below a place it cannot see
+ * the end of. */
+static bool ext2_dir_is_under_u(const struct ext2_fs *fs, uint32_t dir, uint32_t ancestor) {
+    uint32_t cur = dir;
+    for (int depth = 0; depth < 64; depth++) {
+        if (cur == ancestor) {
+            return true;
+        }
+        if (cur == EXT2_ROOT_INO) {
+            return false;
+        }
+        struct ext2_inode di;
+        uint32_t up = 0;
+        if (ext2_read_inode_u(fs, cur, &di) < 0 ||
+            ext2_dir_find_u(fs, &di, "..", 2U, &up) < 0) {
+            return true;
+        }
+        if (up == 0 || up == cur) {
+            return false;
+        }
+        cur = up;
+    }
+    return true;
+}
+
 /* --- Path walking --- */
 
 static int ext2_walk_path(const struct ext2_fs *fs, const char *relpath, uint32_t *ino_out) {
@@ -1257,6 +1325,147 @@ static int ext2_unlink_l(struct vfs_mount *mnt, const char *relpath) {
         pagecache_invalidate(key);
     }
     return 0;
+}
+
+/* rename(2): the file or directory OLDREL names is named NEWREL from now on,
+ * in place of what NEWREL named.  What was under the new name is let go as
+ * an unlink lets go a file: an empty directory too, and a directory only
+ * over a directory, a file only over a file.  A directory that changes
+ * parent keeps ".." right, and each parent's count.  The old entry is taken
+ * out after the new one is in, so a look in between finds the inode twice
+ * and never not at all.  When there is no room for the new name in its
+ * directory, the rename fails with what was under that name already gone. */
+static int ext2_rename_l(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (!fs || !fs->mounted) {
+        return -EIO;
+    }
+
+    uint32_t old_parent = 0;
+    uint32_t new_parent = 0;
+    char old_leaf[NAME_MAX];
+    char new_leaf[NAME_MAX];
+    int rc = ext2_resolve_parent(fs, oldrel, &old_parent, old_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = ext2_resolve_parent(fs, newrel, &new_parent, new_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+
+    struct ext2_inode old_pdi;
+    rc = ext2_read_inode_u(fs, old_parent, &old_pdi);
+    if (rc < 0) {
+        return rc;
+    }
+    uint32_t src_ino = 0;
+    rc = ext2_dir_find_u(fs, &old_pdi, old_leaf, strlen(old_leaf), &src_ino);
+    if (rc < 0) {
+        return rc;
+    }
+    if (src_ino == EXT2_ROOT_INO) {
+        return -EBUSY;
+    }
+    struct ext2_inode src_di;
+    rc = ext2_read_inode_u(fs, src_ino, &src_di);
+    if (rc < 0) {
+        return rc;
+    }
+    bool src_dir = ((src_di.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
+    bool same_parent = (old_parent == new_parent);
+    if (same_parent && strcmp(old_leaf, new_leaf) == 0) {
+        return 0; /* the same entry: nothing to do */
+    }
+
+    /* The new name's parent: the old one's inode when both names are in one
+     * directory, so that what one change makes the other sees */
+    struct ext2_inode new_pdi;
+    struct ext2_inode *npdi = &old_pdi;
+    if (!same_parent) {
+        rc = ext2_read_inode_u(fs, new_parent, &new_pdi);
+        if (rc < 0) {
+            return rc;
+        }
+        npdi = &new_pdi;
+    }
+    if (src_dir && ext2_dir_is_under_u(fs, new_parent, src_ino)) {
+        return -EINVAL; /* a directory does not go under itself */
+    }
+
+    uint32_t dst_ino = 0;
+    if (ext2_dir_find_u(fs, npdi, new_leaf, strlen(new_leaf), &dst_ino) == 0) {
+        struct ext2_inode dst_di;
+        rc = ext2_read_inode_u(fs, dst_ino, &dst_di);
+        if (rc < 0) {
+            return rc;
+        }
+        bool dst_dir = ((dst_di.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
+        if (dst_dir && !src_dir) {
+            return -EISDIR;
+        }
+        if (!dst_dir && src_dir) {
+            return -ENOTDIR;
+        }
+        if (dst_dir && !ext2_dir_is_empty_u(fs, &dst_di)) {
+            return -ENOTEMPTY;
+        }
+        rc = ext2_dir_remove_u(fs, new_parent, npdi, new_leaf);
+        if (rc < 0) {
+            return rc;
+        }
+        if (dst_dir && npdi->i_links_count > 0) {
+            npdi->i_links_count--; /* its ".." named the parent */
+        }
+        ext2_free_all_blocks_u(fs, &dst_di);
+        memset(&dst_di, 0, sizeof(dst_di));
+        rc = ext2_write_inode_u(fs, dst_ino, &dst_di, false);
+        if (rc < 0) {
+            return rc;
+        }
+        ext2_free_inode_u(fs, dst_ino, dst_dir);
+        struct pc_key dst_key = { mnt, dst_ino };
+        pagecache_invalidate(dst_key);
+    }
+
+    uint32_t now = (uint32_t)timer_walltime_s();
+    rc = ext2_dir_add_u(fs, new_parent, npdi, new_leaf, src_ino,
+                        ext2_dir_type_of(&src_di));
+    if (rc < 0) {
+        return rc;
+    }
+    rc = ext2_dir_remove_u(fs, old_parent, &old_pdi, old_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+    if (src_dir && !same_parent) {
+        rc = ext2_dir_set_dotdot_u(fs, &src_di, new_parent);
+        if (rc < 0) {
+            return rc;
+        }
+        if (old_pdi.i_links_count > 0) {
+            old_pdi.i_links_count--;
+        }
+        npdi->i_links_count++; /* the directory's ".." names it now */
+    }
+
+    src_di.i_ctime = now;
+    old_pdi.i_mtime = now;
+    old_pdi.i_ctime = now;
+    npdi->i_mtime = now;
+    npdi->i_ctime = now;
+    rc = ext2_write_inode_u(fs, src_ino, &src_di, false);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = ext2_write_inode_u(fs, old_parent, &old_pdi, false);
+    if (rc < 0) {
+        return rc;
+    }
+    if (same_parent) {
+        return 0; /* the one parent's inode is written */
+    }
+    return ext2_write_inode_u(fs, new_parent, &new_pdi, false);
 }
 
 /* Page-cache fill callback: read one 4 KiB page of file data (blocks beyond
@@ -1683,6 +1892,13 @@ static int ext2_unlink(struct vfs_mount *mnt, const char *relpath) {
     return rc;
 }
 
+static int ext2_rename(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
+    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    int rc = ext2_rename_l(mnt, oldrel, newrel);
+    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    return rc;
+}
+
 static int ext2_truncate(struct inode *in, uint32_t size) {
     uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
     int rc = ext2_truncate_l(in, size);
@@ -1709,6 +1925,7 @@ static const struct vfs_ops ext2_ops = {
     .lookup   = ext2_lookup,
     .create   = ext2_create,
     .unlink   = ext2_unlink,
+    .rename   = ext2_rename,
     .read     = ext2_read,
     .write    = ext2_write,
     .truncate = ext2_truncate,
