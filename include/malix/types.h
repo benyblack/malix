@@ -90,6 +90,7 @@ typedef uint32_t mode_t;
 #define SIGHUP        1
 #define SIGINT        2
 #define SIGQUIT       3
+#define SIGBUS        7
 #define SIGKILL       9
 #define SIGSEGV       11
 #define SIGPIPE       13

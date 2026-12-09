@@ -1806,6 +1806,20 @@ static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
     }
 }
 
+void proc_force_sig(struct proc *p, int sig) {
+    spin_lock(&proc_lock);
+    struct sighand *sh = p->sighand;
+    bool takes = (p->sig_blocked & (1ULL << (uint32_t)sig)) == 0 &&
+                 sh && sh->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN;
+    if (takes) {
+        p->sig_pending |= (1ULL << (uint32_t)sig);
+    }
+    spin_unlock(&proc_lock);
+    if (!takes) {
+        proc_exit(DEATH_STATUS(sig));
+    }
+}
+
 void proc_check_signals(struct trap_frame *tf) {
     struct proc *p = proc_current();
     if (!p) {

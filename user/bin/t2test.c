@@ -539,6 +539,72 @@ static int test_rewrite_under_mapping(void) {
     return 0;
 }
 
+/* --- 10. A page that a truncate took out of a file is not the file's any
+ * more, and is not mapped: the access is SIGBUS, as on Linux.  (It was a
+ * page of zeros.)  The mapper's handler leaves with 42. --- */
+static void on_bus(int sig) {
+    (void)sig;
+    exit(42);
+}
+
+static int test_cut_page_sigbus(void) {
+    const char *path = "/tmp/t2cut.bin";
+    int held[2], go[2];
+    if (fill_pattern_file(path, 2UL * PAGE_SIZE) < 0 || pipe(held) != 0 || pipe(go) != 0) {
+        printf("FAIL: cut_page_sigbus: the file or the pipes\n");
+        return 1;
+    }
+    pid_t mapper = fork();
+    if (mapper == 0) {
+        close(held[0]);
+        close(go[1]);
+        signal(SIGBUS, on_bus);
+        int fd = open(path, O_RDONLY);
+        uint8_t *m = fd < 0 ? MAP_FAILED
+                            : mmap(NULL, 2UL * PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+        char c = m == MAP_FAILED ? 'f' : 'm';
+        if (m != MAP_FAILED) {
+            volatile uint8_t first = m[0]; /* one page faulted in: the mapping holds it */
+            (void)first;
+        }
+        int bad = write(held[1], &c, 1) != 1;
+        if (!bad && m != MAP_FAILED) {
+            volatile uint8_t second = 0;
+            bad = read(go[0], &c, 1) != 1;
+            second = m[PAGE_SIZE]; /* the page the file lost: SIGBUS, and the handler leaves */
+            (void)second;
+            exit(3); /* it was mapped after all */
+        }
+        exit(bad ? 2 : 0);
+    }
+    close(held[1]);
+    close(go[0]);
+    char c = 0;
+    int bad = read(held[0], &c, 1) != 1 || c != 'm';
+    if (!bad) {
+        int fd = open(path, O_WRONLY | O_TRUNC);
+        bad = fd < 0;
+        if (!bad) {
+            close(fd);
+        }
+        bad = bad || write(go[1], "g", 1) != 1;
+    }
+    int st = -1;
+    if (waitpid(mapper, &st, 0) != mapper) {
+        bad = 1;
+    }
+    close(held[0]);
+    close(go[1]);
+    unlink(path);
+    if (bad || st != 42) {
+        printf("FAIL: cut_page_sigbus: the mapper ended with %d, and SIGBUS was to end it with 42\n",
+               st);
+        return 1;
+    }
+    puts("[t2test] PASS cut_page_sigbus");
+    return 0;
+}
+
 /* --- ext2 reboot persistence helpers (driven by scripts/test_ext2.py) --- */
 static const char *diskmap_path = "/disk/mmap_persist.bin";
 
@@ -682,6 +748,7 @@ int main(int argc, char **argv) {
     if (test_madvise() != 0) return 1;
     if (test_fork_cow_lazy() != 0) return 1;
     if (test_rewrite_under_mapping() != 0) return 1;
+    if (test_cut_page_sigbus() != 0) return 1;
 
     /* Remove the test files so their pinned page-cache pages are released
      * (keeps the before/after MemFree accounting clean for leak checks) */

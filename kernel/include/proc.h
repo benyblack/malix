@@ -274,6 +274,11 @@ bool         proc_session_leader_alive(pid_t sid);
 void         proc_hangup_session(pid_t sid);
 int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
 void         proc_check_signals(struct trap_frame *tf);
+/* A fault of the thread's own doing, as a page of a file that the file no
+ * longer has: the signal is the thread's, and a thread that has it blocked
+ * or ignores it dies of it at once, as the faulting instruction would only
+ * fault again */
+void         proc_force_sig(struct proc *p, int sig);
 int          proc_sigreturn(struct trap_frame *tf);
 /* Signals currently actionable: thread+group pending, not blocked, not IGN'd */
 uint64_t     sig_actionable_mask(struct proc *p);

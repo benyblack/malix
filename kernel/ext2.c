@@ -1255,6 +1255,16 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
             break;
         }
     }
+    /* What lies past the end of the file on the page reads as zeros, as it
+     * does on Linux: a block may hold what an earlier, longer file left */
+    if (err == 0) {
+        uint64_t page_end = ((uint64_t)pgidx + 1U) * PAGE_SIZE;
+        if (di.i_size < page_end) {
+            uint32_t from = di.i_size > pgidx * PAGE_SIZE
+                                ? (uint32_t)(di.i_size - pgidx * PAGE_SIZE) : 0U;
+            memset((uint8_t *)page_va + from, 0, PAGE_SIZE - from);
+        }
+    }
     spin_unlock_irqrestore(&ext2_io_lock, daif);
     return err;
 }

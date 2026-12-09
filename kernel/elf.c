@@ -310,7 +310,7 @@ static int add_load_vma(struct vma *tmp, int *count, struct inode *in,
     vp->start    = va_start;
     vp->len      = va_end - va_start;
     vp->prot     = prot;
-    vp->flags    = VMA_MAP_PRIVATE;
+    vp->flags    = VMA_MAP_PRIVATE | VMA_TAIL_ZERO;
     vp->backing  = VMA_BACK_FILE;
     vp->file     = fs_inode_get(in);
     vp->file_off = ALIGN_DOWN(ph->p_offset, PAGE_SIZE);
