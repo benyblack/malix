@@ -156,9 +156,11 @@ def main() -> int:
             "[t2test] PASS msync_persist",
             "[t2test] PASS madvise_dontneed",
             "[t2test] PASS fork_cow_lazy",
+            "[t2test] PASS rewrite_under_mapping",
             "[t2test] ALL PASS",
         ], timeout=40.0)
-        print("[pass] t2test (lazy mmap/brk/stack, shared+private file mmap, msync, madvise, COW fork)")
+        print("[pass] t2test (lazy mmap/brk/stack, shared+private file mmap, msync, madvise, "
+              "COW fork, a file written again under a mapping)")
 
         free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
         assert free_before == free_after, (

@@ -22,7 +22,10 @@ struct pc_page {
     uint32_t        pgidx;
     void           *page;       /* kernel VA of the 4 KiB page */
     bool            dirty;
-    bool            dead;       /* invalidated while still mapped by a process */
+    /* invalidated while still mapped by a process: kept for the mappings
+     * on it until the last lets go, and no longer the file's page, which
+     * the cache makes anew when it is asked for */
+    bool            dead;
     uint32_t        refcnt;     /* >= 1 while in the cache */
 };
 
@@ -103,10 +106,14 @@ static struct pc_backing *backing_of_locked(struct vfs_mount *mnt) {
     return NULL;
 }
 
+/* The page the cache holds for a page of a file now.  A dead page is not
+ * looked up: a file written again after a truncate gets a page of its own,
+ * and what was written into it does not leave with the mappings of the
+ * page that was there before. */
 static struct pc_page *find_locked(struct pc_key key, uint32_t pgidx) {
     struct pc_page *p = pc_hash[PC_HASH(key, pgidx)];
     while (p) {
-        if (p->pgidx == pgidx && p->key.mount == key.mount && p->key.ino == key.ino) {
+        if (!p->dead && p->pgidx == pgidx && p->key.mount == key.mount && p->key.ino == key.ino) {
             return p;
         }
         p = p->hash_next;
