@@ -20,6 +20,7 @@
 #include "procfs.h"
 #include "sdhci.h"
 #include "smp.h"
+#include "spinlock.h"
 #include "timer.h"
 #include "uart.h"
 #include "usbhid.h"
@@ -120,6 +121,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
             g_board.gic_version,
             g_board.uart_is_pl011 ? "PL011 UART" : "VirtIO-PCI Console",
             g_board.uart_irq, g_board.timer_irq, TIMER_HZ);
+    lo_announce(); /* a line, in the witness build only (make build-lockorder) */
 
     size_t initrd_size = (size_t)(__initrd_end - __initrd_start);
     pagecache_init(); /* before fs_init: ramfs unpacks into the page cache */
