@@ -1764,7 +1764,18 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
                 return rc;
             }
             if (f->flags & O_APPEND) {
-                f->offset = f->inode->size;
+                /* The end of the file as it is now, asked of the filesystem:
+                 * the inode of a file on a disk is made for each lookup and
+                 * keeps the size of then.  An append went on from where its
+                 * own descriptor's records ended, and two that appended at
+                 * once wrote over each other's.  fs_lock is held across the
+                 * write, so no two take the same place. */
+                struct malix_stat st;
+                if (!f->inode->mount->ops->stat ||
+                    f->inode->mount->ops->stat(f->inode, &st) < 0) {
+                    st.size = f->inode->size;
+                }
+                f->offset = st.size;
             }
             ssize_t n = f->inode->mount->ops->write(f->inode, f->offset, buf, count);
             if (n > 0) {

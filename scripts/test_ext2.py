@@ -540,6 +540,284 @@ int main(void) {
 """
 
 
+# Appending to one file of a disk's filesystem from descriptors that were
+# opened before the file grew or was cut.  Built by gcc, one piece, put at
+# /disk/appendtest, and run on three CPUs in Boot 2.
+APPEND_C = r"""
+/* Appending to one file of a disk's filesystem.
+ *
+ * The kernel makes an inode for a file on a disk at each lookup, and the
+ * inode keeps the size of then.  An append went on from the size its own
+ * descriptor's inode remembered.  Three processes that had opened the file
+ * before any wrote each wrote over the others' records; an append after
+ * another descriptor's write landed at the old end; and one after another
+ * descriptor cut the file left a hole as long as the file had been.
+ *
+ * Three processes open the file, each for appending, and at a word each
+ * writes its records, one record in a write. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define D "/disk/ap"
+#define LOG D "/log"
+#define LOG2 D "/log2"
+#define LOG3 D "/log3"
+#define FLAG "/tmp/appendtest.flag"
+#define REC 64
+#define NPROC 3
+#define NREC 200
+#define TOTAL (NPROC * NREC * REC)
+
+static uint8_t buf[TOTAL];
+static int fails, cases;
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+}
+
+/* Up to five seconds for a word to hold WANT: 0 when it never does */
+static int wait_word(volatile uint64_t *f, uint64_t want) {
+    double until = now_us() + 5e6;
+    while (*f != want) {
+        if (now_us() > until) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ok(const char *what, int cond) {
+    cases++;
+    if (!cond) {
+        printf("[append] FAIL: %s\n", what);
+        fails++;
+    }
+    return cond;
+}
+
+/* The record SEQ of process WHO: its name in the first nine bytes, and a
+ * byte for every place after it from all three */
+static void make_rec(uint8_t *r, int who, int seq) {
+    r[0] = (uint8_t)('0' + who);
+    r[1] = ',';
+    for (int k = 7; k >= 2; k--) {
+        r[k] = (uint8_t)('0' + seq % 10);
+        seq /= 10;
+    }
+    r[8] = ',';
+    for (int k = 9; k < REC; k++) {
+        r[k] = (uint8_t)('a' + (who * 7 + seq * 13 + k) % 26);
+    }
+}
+
+/* Whether the record at R is whole and names one that was written: its
+ * process and number in WHO and SEQ */
+static int parse_rec(const uint8_t *r, int *who, int *seq) {
+    if (r[0] < '0' || r[0] >= '0' + NPROC || r[1] != ',' || r[8] != ',') {
+        return 0;
+    }
+    for (int k = 2; k < 8; k++) {
+        if (r[k] < '0' || r[k] > '9') {
+            return 0;
+        }
+    }
+    *who = r[0] - '0';
+    *seq = atoi((const char *)r + 2);
+    if (*seq >= NREC) {
+        return 0;
+    }
+    uint8_t want[REC];
+    make_rec(want, *who, *seq);
+    return memcmp(want, r, REC) == 0;
+}
+
+/* The whole of a file into buf: its bytes, or -1 */
+static ssize_t take(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    ssize_t n = 0;
+    while (n < (ssize_t)sizeof(buf)) {
+        ssize_t got = read(fd, buf + n, sizeof(buf) - (size_t)n);
+        if (got <= 0) {
+            break;
+        }
+        n += got;
+    }
+    close(fd);
+    return n;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    unlink(LOG);
+    unlink(LOG2);
+    unlink(LOG3);
+    mkdir(D, 0755);
+
+    int sfd = open(FLAG, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (sfd < 0 || write(sfd, buf, 4096) != 4096) {
+        printf("[append] FAIL: no %s: %s\n", FLAG, strerror(errno));
+        return 1;
+    }
+    /* words: 0 go, 1 to 3 the process has its descriptor */
+    volatile uint64_t *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (w == MAP_FAILED) {
+        printf("[append] FAIL: no shared %s: %s\n", FLAG, strerror(errno));
+        return 1;
+    }
+    int fd = open(LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    close(fd);
+
+    /* three processes, each with its descriptor before any writes */
+    pid_t pid[NPROC];
+    for (int who = 0; who < NPROC; who++) {
+        pid[who] = fork();
+        if (pid[who] != 0) {
+            continue;
+        }
+        int fd = open(LOG, O_WRONLY | O_APPEND);
+        if (fd < 0) {
+            _exit(2);
+        }
+        w[1 + who] = 1;
+        if (!wait_word(&w[0], 1)) {
+            _exit(2);
+        }
+        uint8_t rec[REC];
+        for (int seq = 0; seq < NREC; seq++) {
+            make_rec(rec, who, seq);
+            if (write(fd, rec, REC) != REC) {
+                _exit(3);
+            }
+        }
+        _exit(0);
+    }
+    int opened = 1;
+    for (int who = 0; who < NPROC; who++) {
+        if (pid[who] <= 0 || !wait_word(&w[1 + who], 1)) {
+            opened = 0;
+        }
+    }
+    w[0] = 1;
+    int ended = 1;
+    for (int who = 0; who < NPROC; who++) {
+        int st = -1;
+        if (pid[who] <= 0 || waitpid(pid[who], &st, 0) != pid[who] ||
+            !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            ended = 0;
+        }
+    }
+
+    ssize_t n = take(LOG);
+    struct stat st;
+    if (n != TOTAL) {
+        printf("[append] the file holds %zd bytes, not %d\n", n, TOTAL);
+    }
+    ok("each of the three processes wrote its 200 records", opened && ended);
+    ok("the file is 600 records, 38400 bytes", n == TOTAL);
+    ok("stat says the same", stat(LOG, &st) == 0 && st.st_size == (off_t)TOTAL);
+    static int seen[NPROC][NREC];
+    int torn = 0;
+    if (n >= 0) {
+        for (ssize_t off = 0; off + REC <= n; off += REC) {
+            int who = 0, seq = 0;
+            if (parse_rec(buf + off, &who, &seq)) {
+                seen[who][seq]++;
+            } else {
+                torn++;
+            }
+        }
+    }
+    int once = 0, missing = 0, again = 0;
+    for (int who = 0; who < NPROC; who++) {
+        for (int seq = 0; seq < NREC; seq++) {
+            if (seen[who][seq] == 1) {
+                once++;
+            } else if (seen[who][seq] == 0) {
+                missing++;
+            } else {
+                again++;
+            }
+        }
+    }
+    if (torn || missing || again) {
+        printf("[append] %d records are torn, %d of the 600 are not there and %d are there twice\n",
+               torn, missing, again);
+    }
+    ok("no record is torn or half another's", torn == 0);
+    ok("each of the 600 records is in the file once", missing == 0 && again == 0 && once == NPROC * NREC);
+
+    /* an append after another descriptor's write, both of one process */
+    fd = open(LOG2, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    close(fd);
+    int fa = open(LOG2, O_WRONLY | O_APPEND);
+    int fw = open(LOG2, O_WRONLY);
+    uint8_t rec[REC];
+    make_rec(rec, 0, 0);
+    memset(buf, 'W', 100);
+    ok("100 bytes are written through one descriptor", fw >= 0 && write(fw, buf, 100) == 100);
+    ok("a record is appended through the other, opened before", fa >= 0 && write(fa, rec, REC) == REC);
+    close(fa);
+    close(fw);
+    n = take(LOG2);
+    if (n != 100 + REC) {
+        printf("[append] the file holds %zd bytes, not %d\n", n, 100 + REC);
+    }
+    int kept = n == 100 + REC;
+    for (int k = 0; k < 100 && kept; k++) {
+        kept = buf[k] == 'W';
+    }
+    ok("the file is 164 bytes: the append is after the write", n == 100 + REC);
+    ok("the write's 100 bytes are as they were written", kept);
+    ok("the record is the last 64 bytes", n == 100 + REC && memcmp(buf + 100, rec, REC) == 0);
+
+    /* an append after another descriptor cut the file */
+    fd = open(LOG3, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    memset(buf, 'X', 4096);
+    int made = fd >= 0 && write(fd, buf, 4096) == 4096;
+    close(fd);
+    fa = open(LOG3, O_WRONLY | O_APPEND);
+    fw = open(LOG3, O_WRONLY | O_TRUNC);
+    close(fw);
+    ok("a file of 4096 bytes is cut by another descriptor", made && fa >= 0 && fw >= 0);
+    ok("a record is appended", write(fa, rec, REC) == REC);
+    close(fa);
+    n = take(LOG3);
+    if (n != REC) {
+        printf("[append] the file holds %zd bytes, not %d\n", n, REC);
+    }
+    ok("the file is the record's 64 bytes, with no hole of the old length", n == REC);
+    ok("the record is all of it", n == REC && memcmp(buf, rec, REC) == 0);
+
+    unlink(LOG);
+    unlink(LOG2);
+    unlink(LOG3);
+    unlink(FLAG);
+    rmdir(D);
+    if (fails) {
+        printf("[append] FAIL: %d of %d cases\n", fails, cases);
+        return 1;
+    }
+    printf("[append] PASS: %d cases\n", cases);
+    return 0;
+}
+"""
+
+
 def build_one(workdir, name, source):
     """A program in one piece (no C library to put on the disk), from its
     source in this file: where it is.  None where the build container has no
@@ -705,6 +983,7 @@ def main() -> int:
     for name, source, what in (
         ("holeblock", HOLEBLOCK_C, "a hole's page mapped while the hole is written"),
         ("renametest", RENAME_C, "the cases of rename"),
+        ("appendtest", APPEND_C, "appends to one file from descriptors opened before"),
     ):
         staged[name] = build_one(workdir, name, source)
         if staged[name] is not None:
@@ -834,6 +1113,17 @@ def main() -> int:
         if staged["renametest"] is not None:
             sess2.run_cmd("/disk/renametest", ["[rename] PASS"], timeout=60.0)
             print("[pass] Boot 2: rename on the disk's filesystem")
+
+        # Appending to one file from descriptors that were opened before the
+        # file grew or was cut (three processes on three CPUs).  On the
+        # kernel before, 8 of the 14 cases failed each of three runs: of 600
+        # records the three wrote at once, 239, 249 and 244 were written
+        # over; an append after another descriptor's write landed over the
+        # write; and one after a cut left a hole as long as the file had
+        # been.
+        if staged["appendtest"] is not None:
+            sess2.run_cmd("/disk/appendtest", ["[append] PASS"], timeout=60.0)
+            print("[pass] Boot 2: an append lands at the end of the file as it is now")
 
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)
