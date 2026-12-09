@@ -7,12 +7,16 @@
 # toolchain the suites put on a disk is the container's own.  The native
 # suites, the test-vm ones, need a Mac, and are not run.
 #
-# The suites run as eight jobs at once, each on a runner of its own, and what
+# The suites run as nine jobs at once, each on a runner of its own, and what
 # a job runs is a target of the Makefile: the two balanced halves of
 # test-quick (core/network/desktop/signals and userland/compiler/boards); the
-# reference image built with Debian's gcc on three CPUs with make -j3; and the
+# reference image built with Debian's gcc on three CPUs with make -j3; the
 # four packages of the software suite one at a time on three CPUs with -j3,
-# with what a build takes of the memory.  Together they are make test-all.
+# with what a build takes of the memory; and the kernel suites once more on
+# the lock-order witness build (make build-lockorder), where the kernel halts
+# at the first lock-order inversion, a lock taken twice, a context switch
+# with another lock held, or a deadlock as it happens.  The first eight
+# together are make test-all.
 name: CI
 
 on:
@@ -48,6 +52,7 @@ jobs:
         target:
           - test-quick-core
           - test-quick-tools
+          - test-lockorder
           - test-gcc-build
           - test-software-zlib
           - test-software-lua
