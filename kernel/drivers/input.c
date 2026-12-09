@@ -7,9 +7,8 @@
 
 /* Input core (see input.h): one ring between the drivers and /dev/input.
  *
- * Locking: producers take input_lock with interrupts masked (they run from
- * interrupt handlers), the reader takes it with spin_lock, which masks them
- * too, and sleeps on it through proc_sleep_unlock, which hands it over raw.
+ * Locking: producers and readers take input_lock with spin_lock_irqsave
+ * (keeping CPU noff balanced across proc_sleep_unlock's raw handoff).
  * A producer's wake is issued under the lock, so
  * a reader that found the ring empty and is about to sleep either registered
  * first (and is woken) or rescans the ring after the producer released it. */
@@ -51,26 +50,26 @@ static ssize_t input_read(void *dst, size_t len, bool nonblock) {
         /* Without the lock: the drain pushes events, and takes the lock */
         input_run_drain();
 
-        spin_lock(&input_lock);
+        uint64_t daif = spin_lock_irqsave(&input_lock);
         while (count < max_ev && input_tail != input_head) {
             out[count++] = input_ring[input_tail];
             input_tail = (input_tail + 1U) % INPUT_RING_CAP;
         }
         if (count > 0) {
-            spin_unlock(&input_lock);
+            spin_unlock_irqrestore(&input_lock, daif);
             break;
         }
         if (nonblock) {
-            spin_unlock(&input_lock);
+            spin_unlock_irqrestore(&input_lock, daif);
             return -EAGAIN;
         }
         struct proc *p = proc_current();
         if (p && sig_actionable_mask(p) != 0) {
-            spin_unlock(&input_lock);
+            spin_unlock_irqrestore(&input_lock, daif);
             return -EINTR;
         }
         proc_sleep_unlock(&input_wait_chan, &input_lock);
-        spin_unlock(&input_lock);
+        spin_unlock_irqrestore(&input_lock, daif);
     }
 
     return (ssize_t)(count * sizeof(struct input_event));

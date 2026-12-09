@@ -1529,18 +1529,18 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock)
     if (count == 0) {
         return 0;
     }
-    spin_lock(&pipe_lock);
+    uint64_t daif = spin_lock_irqsave(&pipe_lock);
     while (p->rpos == p->wpos) {
         if (p->writers == 0) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return 0; /* EOF */
         }
         if (nonblock) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return -EAGAIN;
         }
         if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return -EINTR;
         }
         proc_sleep_unlock(p, &pipe_lock);
@@ -1552,26 +1552,26 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock)
     }
     proc_wakeup(p);
     poll_wake(); /* write space freed */
-    spin_unlock(&pipe_lock);
+    spin_unlock_irqrestore(&pipe_lock, daif);
     return (ssize_t)n;
 }
 
 static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool nonblock) {
     const uint8_t *s = (const uint8_t *)buf;
     size_t n = 0;
-    spin_lock(&pipe_lock);
+    uint64_t daif = spin_lock_irqsave(&pipe_lock);
     while (n < count) {
         if (p->readers == 0) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return n > 0 ? (ssize_t)n : -EPIPE;
         }
         if (p->wpos - p->rpos == PIPE_BUF_SIZE) {
             if (nonblock) {
-                spin_unlock(&pipe_lock);
+                spin_unlock_irqrestore(&pipe_lock, daif);
                 return n > 0 ? (ssize_t)n : -EAGAIN;
             }
             if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
-                spin_unlock(&pipe_lock);
+                spin_unlock_irqrestore(&pipe_lock, daif);
                 return n > 0 ? (ssize_t)n : -EINTR;
             }
             proc_wakeup(p);
@@ -1583,7 +1583,7 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool no
     }
     proc_wakeup(p);
     poll_wake(); /* data arrived for readers */
-    spin_unlock(&pipe_lock);
+    spin_unlock_irqrestore(&pipe_lock, daif);
     return (ssize_t)n;
 }
 

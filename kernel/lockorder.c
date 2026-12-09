@@ -694,9 +694,12 @@ void lo_spin_unlock_raw(struct spinlock *lk, const char *file, int line) {
 /* --- Context-switch lock check --- */
 
 void lo_check_swtch(struct spinlock *allowed, const char *file, int line) {
-    uint32_t me = smp_cpu_id();
+    struct cpu *c = smp_cpu();
+    uint32_t me = c->id;
     struct lo_cpu_state *cs = &lo_cpus[me];
-    if (cs->held_count == 1 && cs->held[0].lk == allowed) {
+    /* proc_lock alone, and the one interrupt count of it: a sleeper that
+     * hands another lock over raw keeps that lock's count on the CPU */
+    if (cs->held_count == 1 && cs->held[0].lk == allowed && c->noff == 1) {
         return;
     }
 
@@ -707,7 +710,9 @@ void lo_check_swtch(struct spinlock *allowed, const char *file, int line) {
     lo_put_site(file, line);
     lo_puts(" (held=");
     lo_putu((uint64_t)cs->held_count);
-    lo_puts(", expected only ");
+    lo_puts(", interrupts held for ");
+    lo_putu((uint64_t)(c->noff > 0 ? c->noff : 0));
+    lo_puts(" locks, expected held=1 and 1 with only ");
     lo_put_class((int)allowed->lo_class);
     lo_puts("):\n");
     for (int i = 0; i < cs->held_count; i++) {

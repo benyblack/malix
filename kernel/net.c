@@ -2278,9 +2278,9 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
     }
     for (;;) {
         virtio_net_poll();
-        spin_lock(&net_lock);
+        uint64_t daif = spin_lock_irqsave(&net_lock);
         if (!s->used || s->state != TCP_LISTEN) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             if (err_out) *err_out = -EINVAL;
             return NULL;
         }
@@ -2289,22 +2289,22 @@ struct socket *sock_accept(struct socket *s, uint32_t *peer_ip, uint16_t *peer_p
             s->accept_head++;
             if (peer_ip) *peer_ip = child->remote_ip;
             if (peer_port) *peer_port = child->remote_port;
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             return child;
         }
         struct proc *p = proc_current();
         if (nonblock) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             if (err_out) *err_out = -EAGAIN;
             return NULL;
         }
         if (p && sig_actionable_mask(p) != 0) {
-            spin_unlock(&net_lock);
+            spin_unlock_irqrestore(&net_lock, daif);
             if (err_out) *err_out = -EINTR;
             return NULL;
         }
         proc_sleep_unlock(s, &net_lock);
-        spin_unlock(&net_lock);
+        spin_unlock_irqrestore(&net_lock, daif);
     }
 }
 
