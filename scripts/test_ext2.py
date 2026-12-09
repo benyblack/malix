@@ -5,13 +5,284 @@ import os
 import pty
 import re
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tty
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import debian_toolchain as dt  # noqa: E402
 import qemu_hang  # noqa: E402
+
+# A hole beyond a file's twelfth block, written while its page is mapped.
+# Built by gcc, one piece (no C library to put on the disk), put at
+# /disk/holeblock, and run on three CPUs in Boot 2.
+HOLEBLOCK_C = r"""
+/* A hole beyond a file's twelfth block, written while its page is mapped.
+ *
+ * The block the write is given goes into the file's indirect block, which
+ * reaches the disk at once; until the page is written back, the disk holds
+ * in the block what an earlier file left there.  A mapping that takes the
+ * page in between read the whole page as that file's bytes.  It reads zeros
+ * (the hole, the write not in yet) or the write.
+ *
+ * Three processes.  The writer makes the file again each round (a hole at
+ * its twentieth page, beyond the twelfth), lets a file of 0xEE go (the
+ * hole's write is given one of its blocks), tells the mapper, and a random
+ * while under a millisecond later writes the hole with the round's byte.
+ * The mapper maps the file and, from the word that tells it, reads the
+ * hole's page.  The third reads a file in RAM again and again: the page
+ * cache's lock is busy whenever two files are read at once, and the writer
+ * waits for it between the block's giving and the page's reading, which is
+ * when the mapper gets in. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define PAGE 4096
+#define HOLE "/disk/holeblock_hole.tmp"
+#define MARK "/disk/holeblock_mark.tmp"
+#define FLAG "/tmp/holeblock.flag"
+#define HAMMER "/tmp/holeblock.hammer"
+#define HOLE_PG 20
+#define NPAGES 26
+#define MARK_PAGES 4
+#define ROUNDS 150
+
+static uint8_t page[PAGE];
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+}
+
+static sigjmp_buf gone;
+static void on_gone(int sig) {
+    (void)sig;
+    siglongjmp(gone, 1);
+}
+
+/* One page, all one byte, at OFF; the file new when TRUNC says so */
+static int put(const char *path, int off, int trunc) {
+    int fd = open(path, O_WRONLY | O_CREAT | (trunc ? O_TRUNC : 0), 0644);
+    if (fd < 0) {
+        return -1;
+    }
+    ssize_t w = pwrite(fd, page, PAGE, off);
+    close(fd);
+    return w == PAGE ? 0 : -1;
+}
+
+/* Up to five seconds for a word to hold WANT: 0 when it never does */
+static int wait_word(volatile uint64_t *f, uint64_t want) {
+    double until = now_us() + 5e6;
+    while (*f != want) {
+        if (now_us() > until) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    int bad = 0;
+    const char *why = "";
+
+    int sfd = open(FLAG, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (sfd < 0 || write(sfd, page, PAGE) != PAGE) {
+        printf("[holeblock] FAIL: no %s: %s\n", FLAG, strerror(errno));
+        return 1;
+    }
+    /* words: 0 the file is made, 1 the mapper has it mapped, 2 now, 3 the
+     * mapper is past the round, 4 the looks that read another's bytes, 5 the
+     * looks, 6 the first such byte */
+    volatile uint64_t *w = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (w == MAP_FAILED) {
+        printf("[holeblock] FAIL: no shared %s: %s\n", FLAG, strerror(errno));
+        return 1;
+    }
+
+    int hfd = open(HAMMER, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    memset(page, 0x5C, PAGE);
+    for (int i = 0; i < 1024 && hfd >= 0; i++) {
+        if (write(hfd, page, PAGE) != PAGE) {
+            hfd = -1;
+        }
+    }
+    if (hfd >= 0) {
+        close(hfd);
+    }
+    pid_t hammer = hfd >= 0 ? fork() : -1;
+    if (hammer == 0) {
+        /* a file in RAM of 1024 pages, read again from its first byte
+         * whenever its last is read */
+        for (;;) {
+            int fd = open(HAMMER, O_RDONLY);
+            if (fd < 0) {
+                _exit(3);
+            }
+            while (read(fd, page, PAGE) == PAGE) {
+            }
+            close(fd);
+        }
+    }
+
+    pid_t mapper = fork();
+    if (mapper == 0) {
+        signal(SIGBUS, on_gone);
+        signal(SIGSEGV, on_gone);
+        for (int r = 0; r < ROUNDS; r++) {
+            if (!wait_word(&w[0], (uint64_t)r + 1U)) {
+                _exit(2);
+            }
+            int fd = open(HOLE, O_RDONLY);
+            uint8_t *m = fd < 0 ? MAP_FAILED
+                                : mmap(NULL, NPAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m == MAP_FAILED) {
+                _exit(3);
+            }
+            w[1] = (uint64_t)r + 1U;
+            if (!wait_word(&w[2], (uint64_t)r + 1U)) {
+                _exit(4);
+            }
+            const uint8_t *p = m + HOLE_PG * PAGE;
+            volatile uint8_t want = (uint8_t)(0x21 + r % 200);
+            volatile uint8_t first = 0;
+            if (sigsetjmp(gone, 1) == 0) {
+                for (int i = 0; i < PAGE; i++) {
+                    if (p[i] != 0 && p[i] != want && first == 0) {
+                        first = p[i];
+                    }
+                }
+                w[5]++;
+                if (first != 0) {
+                    w[4]++;
+                    if (w[6] == 0) {
+                        w[6] = first;
+                    }
+                }
+            }
+            munmap(m, NPAGES * PAGE);
+            close(fd);
+            w[3] = (uint64_t)r + 1U;
+        }
+        _exit(0);
+    }
+
+    unsigned rng = 4242u;
+    for (int r = 0; r < ROUNDS && bad == 0; r++) {
+        if (r > 0 && !wait_word(&w[3], (uint64_t)r)) {
+            bad = 1;
+            why = "the mapper stopped answering";
+            break;
+        }
+        /* the file again, whole: its blocks go and the cache with them; the
+         * page at the thirteenth makes the file's indirect block, and the
+         * one at the twenty-fifth its length past the hole */
+        memset(page, 0xA7, PAGE);
+        if (put(HOLE, 0, 1) != 0 || put(HOLE, 13 * PAGE, 0) != 0 ||
+            put(HOLE, 25 * PAGE, 0) != 0) {
+            bad = 1;
+            why = "the file with the hole was not made";
+            break;
+        }
+        /* the marker goes to the disk, and its blocks go: they hold 0xEE */
+        int fd = open(MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        memset(page, 0xEE, PAGE);
+        for (int i = 0; i < MARK_PAGES && bad == 0; i++) {
+            if (fd < 0 || write(fd, page, PAGE) != PAGE) {
+                bad = 1;
+                why = "the marker was not written";
+            }
+        }
+        close(fd);
+        fd = open(MARK, O_WRONLY | O_TRUNC);
+        close(fd);
+        if (bad) {
+            break;
+        }
+
+        fd = open(HOLE, O_WRONLY);
+        memset(page, (uint8_t)(0x21 + r % 200), PAGE);
+        if (fd < 0 || lseek(fd, HOLE_PG * PAGE, SEEK_SET) != HOLE_PG * PAGE) {
+            bad = 1;
+            why = "the hole's file would not open";
+            break;
+        }
+        w[0] = (uint64_t)r + 1U;
+        if (!wait_word(&w[1], (uint64_t)r + 1U)) {
+            bad = 1;
+            why = "the mapper did not map the file";
+            break;
+        }
+        rng = rng * 1103515245u + 12345u;
+        double wait_us = (double)(rng >> 8 & 0xFFFF) / 65536.0 * 900.0;
+        w[2] = (uint64_t)r + 1U;
+        double until = now_us() + wait_us;
+        while (now_us() < until) {
+        }
+        if (write(fd, page, PAGE) != PAGE) {
+            bad = 1;
+            why = "the hole was not written";
+            break;
+        }
+        close(fd);
+    }
+    if (hammer > 0) {
+        kill(hammer, SIGKILL);
+        int st = -1;
+        waitpid(hammer, &st, 0);
+    }
+    int st = -1;
+    waitpid(mapper, &st, 0);
+    unlink(HOLE);
+    unlink(MARK);
+    unlink(FLAG);
+    unlink(HAMMER);
+    if (bad || st != 0) {
+        printf("[holeblock] FAIL: %s (the mapper's %d)\n",
+               bad ? why : "the mapper did not end well", st);
+        return 1;
+    }
+    if (w[4] != 0) {
+        printf("[holeblock] FAIL: %lu of %lu looks at the hole's page read bytes that are not the hole's and not the write's, the first 0x%02x\n",
+               (unsigned long)w[4], (unsigned long)w[5], (unsigned)w[6]);
+        return 1;
+    }
+    printf("[holeblock] PASS: %lu looks at the hole's page, none read an earlier file's bytes\n",
+           (unsigned long)w[5]);
+    return 0;
+}
+"""
+
+
+def build_holeblock(workdir):
+    """The hole program in one piece, or None where there is no compiler for
+    this machine's kind in the build container."""
+    if dt.compiler() is None:
+        return None
+    src = os.path.join(workdir, "holeblock.c")
+    exe = os.path.join(workdir, "holeblock")
+    with open(src, "w") as f:
+        f.write(HOLEBLOCK_C)
+    code, out, err = dt.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
+                             "-no-pie", src, "-o", exe])
+    assert code == 0, f"failed to compile holeblock:\n{out}{err}"
+    return exe
 
 
 class QemuDiskSession:
@@ -158,6 +429,16 @@ def main() -> int:
     print(f"[ext2-test] Creating fresh 16 MiB ext2 disk image: {disk_img}")
     create_fresh_disk(disk_img)
 
+    workdir = tempfile.mkdtemp(prefix="malix-ext2-hole-")
+    holeblock = build_holeblock(workdir)
+    if holeblock is not None:
+        subprocess.run(["debugfs", "-w", "-R", f"write {holeblock} /holeblock", disk_img],
+                       check=True, capture_output=True, text=True)
+        print("[ext2-test] holeblock (a hole's page mapped while the hole is written) is on the disk")
+    else:
+        print("[ext2-test] no compiler for this machine's kind in the build container: "
+              "the hole's page is not looked at")
+
     # --- BOOT 1: Create directories, text files, >64 KiB indirect-block file, copy & exec ELF ---
     print("[ext2-test] Boot 1: mounting ext2, writing files, executing ELF from /disk...")
     sess1 = QemuDiskSession(kernel_elf, disk_img)
@@ -259,6 +540,15 @@ def main() -> int:
         sess2.run_cmd("t2test disksmp", ["[t2test] PASS disksmp"], timeout=30.0)
         print("[pass] Boot 2: concurrent ext2 truncate/unlink vs cold mmap fills on 3 CPUs")
 
+        # A hole beyond a file's twelfth block, its page mapped while the hole
+        # is written (writer, mapper and a busy page cache on 3 CPUs): the
+        # mapping reads zeros or the write, never the bytes a file deleted
+        # before left in the block the write was given.  On the kernel before
+        # the fix, 20 of 150 looks read a whole page of them.
+        if holeblock is not None:
+            sess2.run_cmd("/disk/holeblock", ["[holeblock] PASS"], timeout=90.0)
+            print("[pass] Boot 2: a hole's page mapped while the hole is written shows no earlier file's bytes")
+
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)
         sess2.run_cmd("rm /disk/mmap_persist.bin", [])
@@ -308,6 +598,7 @@ def main() -> int:
         print(fsck.stderr.rstrip(), file=sys.stderr)
     assert fsck.returncode == 0, f"e2fsck failed with exit code {fsck.returncode}"
     print("[pass] e2fsck -fn clean (exit code 0)")
+    shutil.rmtree(workdir, ignore_errors=True)
 
     print("\nAll Malix ext2 persistence & fsck tests passed!")
     return 0

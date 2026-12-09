@@ -144,6 +144,10 @@ struct ext2_fs {
     uint32_t bgdt_block;
     bool     has_filetype;
     bool     mounted;
+    /* A bit for each block: the block was given to a file and its page was
+     * not written back since.  Made when the filesystem is mounted, and NULL
+     * when there was no room: then a fill reads a block as it is. */
+    uint8_t *fresh_bits;
 };
 
 static struct ext2_fs ext2_state;
@@ -326,10 +330,38 @@ static uint32_t ext2_alloc_block_u(struct ext2_fs *fs) {
     return 0;
 }
 
+/* A block the filesystem has just given a file holds, on the disk, what an
+ * earlier file left in it: the data written to it is in the page cache until
+ * the page is written back.  The block's number reaches the disk before that
+ * (at once, for a block beyond a file's twelfth), so a fill of the page made
+ * in between read the block: the mapper of a hole being written read the
+ * whole page as the bytes of a file deleted before.  Such a block has its
+ * bit here, from being given to being written back or given up, and a fill
+ * of a page leaves it zeros and does not read it.
+ *
+ * Called with ext2_io_lock held. */
+static void set_fresh(struct ext2_fs *fs, uint32_t blk, bool fresh) {
+    if (!fs->fresh_bits || blk >= fs->sb.s_blocks_count) {
+        return;
+    }
+    uint8_t mask = (uint8_t)(1U << (blk & 7U));
+    if (fresh) {
+        fs->fresh_bits[blk >> 3] |= mask;
+    } else {
+        fs->fresh_bits[blk >> 3] &= (uint8_t)~mask;
+    }
+}
+
+static bool is_fresh(const struct ext2_fs *fs, uint32_t blk) {
+    return fs->fresh_bits && blk < fs->sb.s_blocks_count &&
+           (fs->fresh_bits[blk >> 3] & (1U << (blk & 7U))) != 0;
+}
+
 static void ext2_free_block_u(struct ext2_fs *fs, uint32_t blk) {
     if (blk < fs->sb.s_first_data_block || blk >= fs->sb.s_blocks_count) {
         return;
     }
+    set_fresh(fs, blk, false);
     uint32_t rel = blk - fs->sb.s_first_data_block;
     uint32_t g   = rel / fs->sb.s_blocks_per_group;
     uint32_t bit = rel % fs->sb.s_blocks_per_group;
@@ -493,6 +525,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             di->i_block[lblock] = blk;
             di->i_blocks += fs->sectors_per_block;
             *newly_alloc = true;
+            set_fresh(fs, blk, true);
         }
         return di->i_block[lblock];
     }
@@ -528,6 +561,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             }
             di->i_blocks += fs->sectors_per_block;
             *newly_alloc = true;
+            set_fresh(fs, blk, true);
         }
         return ptrs[lblock];
     }
@@ -588,6 +622,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             }
             di->i_blocks += fs->sectors_per_block;
             *newly_alloc = true;
+            set_fresh(fs, blk, true);
         }
         return ptrs[i2];
     }
@@ -814,6 +849,7 @@ static int ext2_dir_add_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext2_i
     if (rc < 0) {
         return rc;
     }
+    set_fresh(fs, new_pblk, false); /* the disk has the block's first entry */
 
     parent_di->i_size = (num_blocks + 1U) * fs->block_size;
     return ext2_write_inode_u(fs, parent_ino, parent_di, false);
@@ -1249,6 +1285,11 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
         if (pblk == 0) {
             continue; /* hole reads as zeros */
         }
+        if (is_fresh(fs, pblk)) {
+            /* Given to the file and not written back: the data is in the page
+             * cache, and the disk holds what an earlier file left. */
+            continue;
+        }
         rc = ext2_read_block_u(fs, pblk, (uint8_t *)page_va + i * fs->block_size);
         if (rc < 0) {
             err = rc;
@@ -1300,6 +1341,7 @@ static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgi
             err = rc;
             break;
         }
+        set_fresh(fs, pblk, false); /* the disk has the file's bytes now */
     }
 
     uint64_t page_start = (uint64_t)pgidx * PAGE_SIZE;
@@ -1764,6 +1806,14 @@ void ext2_init(void) {
     if (ext2_state.num_groups == 0 || ext2_state.sb.s_inodes_per_group == 0) {
         kprintf("[ext2] invalid filesystem geometry\n");
         return;
+    }
+
+    /* The bits are had now, before any file is written, and kept: a page
+     * taken while the system runs would be a page the free count loses */
+    ext2_state.fresh_bits = kzalloc((ext2_state.sb.s_blocks_count + 7U) / 8U);
+    if (!ext2_state.fresh_bits) {
+        kprintf("[ext2] no room for the bits of the blocks just given: "
+                "a page of such a block is read from the disk as it is\n");
     }
 
     ext2_state.mounted = true;
