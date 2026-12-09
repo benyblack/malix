@@ -217,8 +217,16 @@ def main() -> int:
 
         # --- kill -9 %n by job spec, then by pid ---
         sess.run_cmd("kill -9 %1", [])
-        reap_out = sess.run_cmd("echo reaped_killed", ["reaped_killed"])
-        assert f"[1]+ Done sleep 30" in reap_out, (
+        # The shell reports a finished job after a command line, and the
+        # killed one has to have had its turn on a CPU first: the notice
+        # comes with the next line, or with one after it (one run in some
+        # dozens lost it when the line's own echo and the shell ran first)
+        reap_out = ""
+        for _ in range(10):
+            reap_out += sess.run_cmd("echo reaped_killed", ["reaped_killed"])
+            if "[1]+ Done sleep 30" in reap_out:
+                break
+        assert "[1]+ Done sleep 30" in reap_out, (
             f"Expected async Done notification:\n{reap_out}"
         )
         print("[pass] kill -9 %1 + async '[1]+ Done sleep 30' notification")
