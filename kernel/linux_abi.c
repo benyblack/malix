@@ -3426,6 +3426,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_REBOOT:
         /* Flush dirty page-cache pages before PSCI (crash consistency) */
         pagecache_flush_all();
+        fs_let_go_of_detached();
         if (a0 == 0x4321fedcUL) { /* LINUX_REBOOT_CMD_POWER_OFF */
             psci_poweroff();
         } else if (a0 == 0x01234567UL) { /* LINUX_REBOOT_CMD_RESTART */

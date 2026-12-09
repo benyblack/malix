@@ -1139,6 +1139,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             /* Crash-consistency: flush all dirty page-cache pages before the
              * PSCI call so the disk always survives a clean poweroff */
             pagecache_flush_all();
+            fs_let_go_of_detached();
             if (a0 == MALIX_REBOOT_POWEROFF) {
                 psci_poweroff();
             } else {

@@ -54,6 +54,10 @@ struct vfs_ops {
     int     (*chmod)(struct inode *in, uint32_t mode);
     int     (*utime)(struct inode *in, uint64_t mtime_ns);
     void    (*release)(struct inode *in); /* optional cleanup for transient/ephemeral inodes */
+    /* What an inode let go of its name still holds goes now, though it is
+     * held: for when the machine stops with a descriptor, a mapping or a
+     * working directory still on a file deleted before. */
+    void    (*discard)(struct inode *in);
     bool    readonly; /* mutating ops are NULL and fail with -EROFS (not -EPERM) */
 };
 
@@ -132,6 +136,14 @@ int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t m
 struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
 void          fs_inode_put(struct inode *in);
+/* The inodes held of the file INO of MNT are let go of their name, as an
+ * unlink lets a file go and a rename does of what was under the new name.
+ * Each is marked, and release lets go of what it holds when the last of them
+ * does.  How many are held.  fs_lock held. */
+int           fs_mount_inodes_detached(struct vfs_mount *mnt, uint32_t ino);
+/* What the files let go of their names still hold goes now: before the
+ * machine stops, as no holder will let go of its inode. */
+void          fs_let_go_of_detached(void);
 struct inode *fs_resolve(struct inode *cwd, const char *path);
 /* Like fs_resolve but the last name of the path is not followed through a
  * symlink: the FT_LNK inode itself is returned. */

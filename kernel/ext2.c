@@ -1262,6 +1262,49 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
     return 0;
 }
 
+/* The blocks, the number and the pages of the inode INO go: it is nobody's.
+ * A directory when IS_DIR.  DI is the inode as the disk has it, read there
+ * when NULL.  (ext2_io_lock held.) */
+static int ext2_inode_free_u(struct vfs_mount *mnt, uint32_t ino,
+                             struct ext2_inode *di, bool is_dir) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    struct ext2_inode read;
+    if (!di) {
+        int rc = ext2_read_inode_u(fs, ino, &read);
+        if (rc < 0) {
+            return rc;
+        }
+        di = &read;
+    }
+    ext2_free_all_blocks_u(fs, di);
+    memset(di, 0, sizeof(*di));
+    int rc = ext2_write_inode_u(fs, ino, di, false);
+    if (rc < 0) {
+        return rc;
+    }
+    ext2_free_inode_u(fs, ino, is_dir);
+    struct pc_key key = { mnt, ino };
+    pagecache_invalidate(key);
+    return 0;
+}
+
+/* An unlink lets the file go, and a rename does of what was under the new
+ * name: the inode INO, a directory when IS_DIR, which DI is as the disk has
+ * it.  An open descriptor, a mapping or a working directory may hold the
+ * inode, and then its blocks and its number wait for the last of them: till
+ * then it is a file deleted on the disk, with no name, and it reads and
+ * writes on.  (ext2_io_lock held.) */
+static int ext2_inode_let_go_u(struct vfs_mount *mnt, uint32_t ino,
+                               struct ext2_inode *di, bool is_dir) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (fs_mount_inodes_detached(mnt, ino) > 0) {
+        di->i_links_count = 0;
+        di->i_dtime = (uint32_t)timer_walltime_s();
+        return ext2_write_inode_u(fs, ino, di, false);
+    }
+    return ext2_inode_free_u(mnt, ino, di, is_dir);
+}
+
 static int ext2_unlink_l(struct vfs_mount *mnt, const char *relpath) {
 
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
@@ -1316,15 +1359,7 @@ static int ext2_unlink_l(struct vfs_mount *mnt, const char *relpath) {
         }
     }
 
-    ext2_free_all_blocks_u(fs, &target_di);
-    memset(&target_di, 0, sizeof(target_di));
-    ext2_write_inode_u(fs, target_ino, &target_di, false);
-    ext2_free_inode_u(fs, target_ino, is_dir);
-    {
-        struct pc_key key = { mnt, target_ino };
-        pagecache_invalidate(key);
-    }
-    return 0;
+    return ext2_inode_let_go_u(mnt, target_ino, &target_di, is_dir);
 }
 
 /* rename(2): the file or directory OLDREL names is named NEWREL from now on,
@@ -1417,15 +1452,10 @@ static int ext2_rename_l(struct vfs_mount *mnt, const char *oldrel, const char *
         if (dst_dir && npdi->i_links_count > 0) {
             npdi->i_links_count--; /* its ".." named the parent */
         }
-        ext2_free_all_blocks_u(fs, &dst_di);
-        memset(&dst_di, 0, sizeof(dst_di));
-        rc = ext2_write_inode_u(fs, dst_ino, &dst_di, false);
+        rc = ext2_inode_let_go_u(mnt, dst_ino, &dst_di, dst_dir);
         if (rc < 0) {
             return rc;
         }
-        ext2_free_inode_u(fs, dst_ino, dst_dir);
-        struct pc_key dst_key = { mnt, dst_ino };
-        pagecache_invalidate(dst_key);
     }
 
     uint32_t now = (uint32_t)timer_walltime_s();
@@ -1847,8 +1877,25 @@ static void ext2_release(struct inode *in) {
     if (!in) {
         return;
     }
+    if (in->unlinked) {
+        /* the last to hold a file let go of its name: what it holds goes now */
+        uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+        ext2_inode_free_u(in->mount, in->ino, NULL, in->type == FT_DIR);
+        spin_unlock_irqrestore(&ext2_io_lock, daif);
+    }
     /* in->fs_priv points to static ext2_state; do not free it */
     kfree(in);
+}
+
+/* What an inode let go of its name still holds goes now, though it is held:
+ * the machine is stopping */
+static void ext2_discard(struct inode *in) {
+    if (!in) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    ext2_inode_free_u(in->mount, in->ino, NULL, in->type == FT_DIR);
+    spin_unlock_irqrestore(&ext2_io_lock, daif);
 }
 
 
@@ -1934,6 +1981,7 @@ static const struct vfs_ops ext2_ops = {
     .chmod    = ext2_chmod,
     .utime    = ext2_utime,
     .release  = ext2_release,
+    .discard  = ext2_discard,
 };
 
 /* Pick the block device whose superblock (byte offset 1024 into the device)

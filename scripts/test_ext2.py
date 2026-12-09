@@ -818,6 +818,378 @@ int main(void) {
 """
 
 
+
+# A file let go of its name while a process holds it: unlinked, and renamed
+# over.  Built by gcc, one piece, put at /disk/heldtest; run in Boot 2, and
+# with "keep" in Boot 3, where the machine stops with such a file held.
+HELD_C = r"""
+/* A file of a disk's filesystem let go of its name while a process holds
+ * it.  An unlink, and a rename over a file, let the inode go at once: its
+ * blocks, its number and its pages.  A descriptor still open read a file
+ * that was no longer there, and a write through it went into the file that
+ * was given the number next.
+ *
+ * A process holds a file open and maps another.  Meanwhile the first is
+ * unlinked and forty files are made, and a third file is renamed over the
+ * other's name.  With "keep" a process holds a deleted file, and has a
+ * working directory that was removed, for good. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define D "/disk/held"
+#define FILE D "/file"
+#define OTHER D "/other"
+#define OTHER2 D "/other2"
+#define GONE D "/gone"
+#define FLAG "/tmp/heldtest.flag"
+#define PAGE 4096
+#define NFILE 16
+#define NOTHER 8
+#define NNEW 40
+#define MAGIC 0x48454C44U /* HELD */
+
+static uint8_t page[PAGE];
+static int fails, cases;
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+}
+
+/* Up to five seconds for a word to hold WANT: 0 when it never does */
+static int wait_word(volatile uint64_t *f, uint64_t want) {
+    double until = now_us() + 5e6;
+    while (*f != want) {
+        if (now_us() > until) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ok(const char *what, int cond) {
+    cases++;
+    if (!cond) {
+        printf("[held] FAIL: %s\n", what);
+        fails++;
+    }
+    return cond;
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* Page P of the file F, written the VTH time: its three numbers in the first
+ * sixteen bytes, and a byte for every place after them from all four */
+static void make_page(uint8_t *pg, int f, int p, int v) {
+    put32(pg, MAGIC);
+    put32(pg + 4, (uint32_t)f);
+    put32(pg + 8, (uint32_t)p);
+    put32(pg + 12, (uint32_t)v);
+    for (int k = 16; k < PAGE; k++) {
+        pg[k] = (uint8_t)('A' + (f * 5 + p * 7 + v + k) % 26);
+    }
+}
+
+static int page_ok(const uint8_t *pg, int f, int p, int v) {
+    uint8_t want[PAGE];
+    make_page(want, f, p, v);
+    return memcmp(pg, want, PAGE) == 0;
+}
+
+/* A file of N pages, written the VTH time */
+static int make_file(const char *path, int f, int n, int v) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return -1;
+    }
+    for (int p = 0; p < n; p++) {
+        make_page(page, f, p, v);
+        if (write(fd, page, PAGE) != PAGE) {
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+/* How many of a file's N pages are not the VTH time's pages; -1 when it
+ * is not there */
+static int not_whole(const char *path, int f, int n, int v) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    int bad = 0;
+    for (int p = 0; p < n; p++) {
+        if (pread(fd, page, PAGE, (off_t)p * PAGE) != PAGE || !page_ok(page, f, p, v)) {
+            bad++;
+        }
+    }
+    close(fd);
+    return bad;
+}
+
+/* Page P of the open file into PG: whether a whole page came */
+static int take(int fd, int p, uint8_t *pg) {
+    return pread(fd, pg, PAGE, (off_t)p * PAGE) == PAGE;
+}
+
+static int gone(const char *path) {
+    struct stat st;
+    return stat(path, &st) != 0 && errno == ENOENT;
+}
+
+static sigjmp_buf away;
+
+static void on_away(int sig) {
+    (void)sig;
+    siglongjmp(away, 1);
+}
+
+/* A page of a mapping copied out: 1 when the page was taken from under it */
+static int copy_mapped(const uint8_t *from, uint8_t *to) {
+    if (sigsetjmp(away, 1) == 0) {
+        memcpy(to, from, PAGE);
+        return 0;
+    }
+    return 1;
+}
+
+static void clean_up(void) {
+    char path[64];
+    unlink(FILE);
+    unlink(OTHER);
+    unlink(OTHER2);
+    for (int i = 0; i < NNEW; i++) {
+        snprintf(path, sizeof(path), D "/new%02d", i);
+        unlink(path);
+    }
+    rmdir(GONE);
+    rmdir(D);
+}
+
+/* The directory, and the words the two processes speak by.  What an earlier
+ * run may have left is taken away first. */
+static volatile uint64_t *start(void) {
+    clean_up();
+    mkdir(D, 0755);
+    int sfd = open(FLAG, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (sfd < 0 || write(sfd, page, PAGE) != PAGE) {
+        printf("[held] FAIL: no %s: %s\n", FLAG, strerror(errno));
+        exit(1);
+    }
+    /* words: 0 the step, 1 the holder has the file open, 2 it has the other
+     * mapped, 3 the file's pages read after the unlink that were not its,
+     * 4 the mapped file's pages lost or another's after the rename, 5 the
+     * first such page of the file, 6 a page written through the descriptor
+     * did not read back, 7 the file's pages not its own after the write,
+     * 8 the mapped file's first page was not its */
+    volatile uint64_t *w = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (w == MAP_FAILED) {
+        printf("[held] FAIL: no shared %s: %s\n", FLAG, strerror(errno));
+        exit(1);
+    }
+    return w;
+}
+
+/* With "keep": a process holds a deleted file, and has a working directory
+ * that was removed, for good.  The machine is stopped with them held. */
+static int keep(void) {
+    volatile uint64_t *w = start();
+    pid_t held = fork();
+    if (held == 0) {
+        int fd = open(FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fine = fd >= 0;
+        make_page(page, 0, 0, 0);
+        fine = fine && write(fd, page, PAGE) == PAGE;
+        make_page(page, 0, 1, 0);
+        fine = fine && write(fd, page, PAGE) == PAGE;
+        close(fd);
+        fd = open(FILE, O_RDWR);
+        fine = fine && fd >= 0 && unlink(FILE) == 0;
+        fine = fine && mkdir(GONE, 0755) == 0 && chdir(GONE) == 0 && rmdir(GONE) == 0;
+        if (!fine) {
+            _exit(1);
+        }
+        w[1] = 1;
+        for (;;) {
+            sleep(3600);
+        }
+    }
+    if (held < 0 || !wait_word(&w[1], 1)) {
+        printf("[held] FAIL: nothing holds a deleted file\n");
+        return 1;
+    }
+    printf("[held] PASS: held for good\n");
+    return 0;
+}
+
+/* A process holds a file open and maps another, while both names go */
+static int held(void) {
+    volatile uint64_t *w = start();
+    ok("two files are made", make_file(FILE, 0, NFILE, 0) == 0 &&
+                               make_file(OTHER, 1, NOTHER, 0) == 0);
+
+    pid_t holder = fork();
+    if (holder == 0) {
+        signal(SIGBUS, on_away);
+        signal(SIGSEGV, on_away);
+        static uint8_t pg[PAGE], copy[PAGE];
+        int fd = open(FILE, O_RDWR);
+        int ofd = open(OTHER, O_RDONLY);
+        void *m = ofd >= 0 ? mmap(NULL, NOTHER * PAGE, PROT_READ, MAP_PRIVATE, ofd, 0)
+                           : MAP_FAILED;
+        int bad = fd < 0 || m == MAP_FAILED;
+        if (!bad && (!take(fd, 0, pg) || !page_ok(pg, 0, 0, 0))) {
+            bad = 1;
+        }
+        w[1] = 1;
+        if (bad || !wait_word(&w[0], 1)) {
+            _exit(2);
+        }
+        /* let go of its name, and forty files made since: the rest of it */
+        unsigned others = 0;
+        for (int p = 1; p < NFILE; p++) {
+            if (!take(fd, p, pg) || !page_ok(pg, 0, p, 0)) {
+                if (others == 0) {
+                    w[5] = (uint64_t)p;
+                }
+                others++;
+            }
+        }
+        w[3] = others;
+        /* a page written through the descriptor, and read back */
+        make_page(pg, 0, 3, 1);
+        if (pwrite(fd, pg, PAGE, 3 * PAGE) != PAGE || !take(fd, 3, copy) ||
+            !page_ok(copy, 0, 3, 1)) {
+            w[6] = 1;
+        }
+        unsigned again = 0;
+        for (int p = 0; p < NFILE; p++) {
+            if (!take(fd, p, pg) || !page_ok(pg, 0, p, p == 3 ? 1 : 0)) {
+                again++;
+            }
+        }
+        w[7] = again;
+        /* the other file, mapped: its first page before its name goes */
+        if (copy_mapped((const uint8_t *)m, copy) || !page_ok(copy, 1, 0, 0)) {
+            w[8] = 1;
+        }
+        w[2] = 1;
+        if (!wait_word(&w[0], 2)) {
+            _exit(3);
+        }
+        /* another file renamed over its name: the rest of the mapping */
+        unsigned lost = 0;
+        for (int p = 1; p < NOTHER; p++) {
+            if (copy_mapped((const uint8_t *)m + (size_t)p * PAGE, copy) ||
+                !page_ok(copy, 1, p, 0)) {
+                lost++;
+            }
+        }
+        w[4] = lost;
+        _exit(0);
+    }
+    int opened = holder > 0 && wait_word(&w[1], 1);
+
+    /* the file is let go of its name, and forty files are made: they take
+     * blocks, and its number if that was given back */
+    int let_go = unlink(FILE) == 0;
+    char path[64];
+    int made = 0;
+    for (int i = 0; i < NNEW; i++) {
+        snprintf(path, sizeof(path), D "/new%02d", i);
+        made += make_file(path, 100 + i, NFILE, 0) == 0;
+    }
+    w[0] = 1;
+    int mapped = wait_word(&w[2], 1);
+
+    /* another file under the mapped one's name */
+    int renamed = make_file(OTHER2, 2, NOTHER, 0) == 0 && rename(OTHER2, OTHER) == 0;
+    w[0] = 2;
+    int st = -1;
+    int ended = holder > 0 && waitpid(holder, &st, 0) == holder &&
+                WIFEXITED(st) && WEXITSTATUS(st) == 0;
+
+    if (w[3]) {
+        printf("[held] the holder read %lu of the file's 15 other pages as another's, the first page %lu\n",
+               (unsigned long)w[3], (unsigned long)w[5]);
+    }
+    if (w[7]) {
+        printf("[held] after the write %lu of the file's 16 pages were not its own\n",
+               (unsigned long)w[7]);
+    }
+    if (w[4] || w[8]) {
+        printf("[held] of the mapped file's 8 pages, %lu were taken from under the mapping or were another's after the rename\n",
+               (unsigned long)w[4]);
+    }
+    ok("the holder had the file open", opened);
+    ok("the file is let go of its name", let_go && gone(FILE));
+    ok("the file reads on whole through the open descriptor", w[3] == 0);
+    ok("a page written through the descriptor reads back", w[6] == 0);
+    ok("and the file reads on whole after the write", w[7] == 0);
+    ok("the mapped file reads on whole after another was renamed over its name",
+       mapped && w[8] == 0 && w[4] == 0);
+    ok("the holder ended well", ended);
+
+    int bad = 0, first = -1;
+    for (int i = 0; i < NNEW; i++) {
+        snprintf(path, sizeof(path), D "/new%02d", i);
+        if (not_whole(path, 100 + i, NFILE, 0) != 0) {
+            if (first < 0) {
+                first = i;
+            }
+            bad++;
+        }
+    }
+    if (bad) {
+        printf("[held] %d of the forty files made since are not whole, the first new%02d\n",
+               bad, first);
+    }
+    ok("forty files were made since", made == NNEW);
+    ok("none of them was given the held file's pages or its number", bad == 0);
+    ok("the file renamed over the mapped one's name holds its own pages there",
+       renamed && not_whole(OTHER, 2, NOTHER, 0) == 0);
+
+    unlink(FLAG);
+    clean_up();
+    if (fails) {
+        printf("[held] FAIL: %d of %d cases\n", fails, cases);
+        return 1;
+    }
+    printf("[held] PASS: %d cases\n", cases);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "keep") == 0) {
+        return keep();
+    }
+    return held();
+}
+"""
+
+
 def build_one(workdir, name, source):
     """A program in one piece (no C library to put on the disk), from its
     source in this file: where it is.  None where the build container has no
@@ -984,6 +1356,7 @@ def main() -> int:
         ("holeblock", HOLEBLOCK_C, "a hole's page mapped while the hole is written"),
         ("renametest", RENAME_C, "the cases of rename"),
         ("appendtest", APPEND_C, "appends to one file from descriptors opened before"),
+        ("heldtest", HELD_C, "a file let go of its name while it is held"),
     ):
         staged[name] = build_one(workdir, name, source)
         if staged[name] is not None:
@@ -1125,6 +1498,13 @@ def main() -> int:
             sess2.run_cmd("/disk/appendtest", ["[append] PASS"], timeout=60.0)
             print("[pass] Boot 2: an append lands at the end of the file as it is now")
 
+        # A file let go of its name while a process holds it: unlinked, and
+        # renamed over, with forty files made in between (three CPUs).  On
+        # the kernel before, BEFORE_HELD.
+        if staged["heldtest"] is not None:
+            sess2.run_cmd("/disk/heldtest", ["[held] PASS"], timeout=90.0)
+            print("[pass] Boot 2: a file let go of its name while it is held reads on whole")
+
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)
         sess2.run_cmd("rm /disk/mmap_persist.bin", [])
@@ -1160,6 +1540,24 @@ def main() -> int:
         print("[pass] Boot 2: clean poweroff")
     finally:
         sess2.close()
+
+    # --- BOOT 3: a deleted file and a removed directory held for good, and
+    # the machine stopped with them held.  The disk after it must be as when
+    # every descriptor was closed first: e2fsck, below, says. ---
+    if staged["heldtest"] is not None:
+        print("[ext2-test] Boot 3: the machine stops with a deleted file and a removed directory held...")
+        sess3 = QemuDiskSession(kernel_elf, disk_img, ncpus=3)
+        try:
+            boot3 = sess3.read_until("malix:/# ", timeout=15.0)
+            assert "[ext2] mounted" in boot3, f"Missing [ext2] mounted in Boot 3:\n{boot3}"
+            sess3.run_cmd("/disk/heldtest keep", ["[held] PASS: held for good"], timeout=30.0)
+            print("[pass] Boot 3: a deleted file and a removed directory are held by a process")
+            sess3.send("poweroff")
+            rc3 = sess3.wait_exit(timeout=10.0)
+            assert rc3 == 0, f"Boot 3 poweroff returned {rc3}"
+            print("[pass] Boot 3: clean poweroff")
+        finally:
+            sess3.close()
 
     # --- Host e2fsck verification ---
     print(f"[ext2-test] Running e2fsck -fn {disk_img}...")

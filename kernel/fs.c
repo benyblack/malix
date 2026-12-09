@@ -401,6 +401,36 @@ static struct inode *attach_mount_inode_locked(struct vfs_mount *mnt, const char
     return in;
 }
 
+/* The inodes held of the file INO of MNT are let go of their name, as an
+ * unlink lets a file go and a rename does of what was under the new name.
+ * Each is marked: a filesystem's release lets go of what it holds when the
+ * last of them does.  How many are held.  (fs_lock held.) */
+int fs_mount_inodes_detached(struct vfs_mount *mnt, uint32_t ino) {
+    int held = 0;
+    for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
+        if (in->mount == mnt && in->ino == ino) {
+            in->unlinked = true;
+            held++;
+        }
+    }
+    return held;
+}
+
+/* What the files let go of their names still hold goes now.  A descriptor, a
+ * mapping or a working directory may hold a file deleted before when the
+ * machine stops, and none will let go of it: the disk is left as when every
+ * one of them was closed first.  (Called before the machine stops.) */
+void fs_let_go_of_detached(void) {
+    spin_lock(&fs_lock);
+    for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
+        if (in->unlinked && in->mount && in->mount->ops && in->mount->ops->discard) {
+            in->unlinked = false; /* let go now: release finds nothing to do */
+            in->mount->ops->discard(in);
+        }
+    }
+    spin_unlock(&fs_lock);
+}
+
 /* After OLDREL was renamed to NEWREL in MNT: an inode is made for each
  * lookup and keeps the path of then, and a working directory is one that
  * stays.  Those of the old name and of what lies under it are given the new
@@ -1503,7 +1533,9 @@ void fs_close(struct file *f) {
          * returns to its pre-operation value (also done at process exit for
          * exec'ed inodes). */
         struct pc_key key = { inode->mount, inode->ino };
-        if (acc != O_RDONLY) {
+        /* a file let go of its name is not written back: what it holds goes
+         * with the last that holds it */
+        if (acc != O_RDONLY && !inode->unlinked) {
             pagecache_sync_key(key);
         }
         pagecache_evict_clean(key);
