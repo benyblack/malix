@@ -415,6 +415,36 @@ bool pagecache_page_is_current(struct pc_key key, uint32_t pgidx, void *page_va)
     return current;
 }
 
+void pagecache_zero_from(struct pc_key key, uint32_t from) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    pc_inval_gen++;
+    uint32_t end = from / PAGE_SIZE;   /* the page the end lies in */
+    uint32_t off = from % PAGE_SIZE;
+    uint32_t gone_from = off != 0 ? end + 1U : end; /* the first page past the file */
+    struct pc_page *p = pc_all;
+    while (p) {
+        struct pc_page *next = p->all_next;
+        if (!p->dead && p->key.mount == key.mount && p->key.ino == key.ino) {
+            if (off != 0 && p->pgidx == end) {
+                memset((uint8_t *)p->page + off, 0, PAGE_SIZE - off);
+                p->dirty = true;
+                p->dirty_gen++; /* a flush that took the page before wrote other bytes */
+            } else if (p->pgidx >= gone_from) {
+                if (p->refcnt == 1) {
+                    remove_locked(p);
+                } else {
+                    /* Still mapped by some process: mark dead.  Dirty data is
+                     * discarded (truncate semantics); the final put_page frees. */
+                    p->dead = true;
+                    p->dirty = false;
+                }
+            }
+        }
+        p = next;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
 void pagecache_evict_clean(struct pc_key key) {
     uint64_t daif = spin_lock_irqsave(&pc_lock);
     struct pc_page *p = pc_all;

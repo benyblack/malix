@@ -630,52 +630,111 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
     return 0;
 }
 
-static void ext2_free_all_blocks_u(struct ext2_fs *fs, struct ext2_inode *di) {
-    uint32_t ppb = fs->ptrs_per_block;
+/* The data blocks behind the indirect block INDBLK go, and the block with
+ * them: how many blocks went, that one among them.  (ext2_io_lock held.) */
+static uint32_t ext2_free_ind_u(struct ext2_fs *fs, uint32_t ind_blk) {
+    uint32_t gone = 1;
+    if (ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
+        const uint32_t *ptrs = (const uint32_t *)ind_buf;
+        for (uint32_t i = 0; i < fs->ptrs_per_block; i++) {
+            if (ptrs[i] != 0) {
+                ext2_free_block_u(fs, ptrs[i]);
+                gone++;
+            }
+        }
+    }
+    ext2_free_block_u(fs, ind_blk);
+    return gone;
+}
 
-    for (uint32_t i = 0; i < EXT2_NDIR_BLOCKS; i++) {
+/* The blocks of the file from its block FROM on go, and with them an
+ * indirect block that has nothing left to point at.  What the inode counts
+ * goes with them.  (ext2_io_lock held; bmap_buf is not touched before the
+ * first free.) */
+static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, uint64_t from) {
+    uint32_t ppb = fs->ptrs_per_block;
+    uint32_t gone = 0;
+
+    for (uint32_t i = from < EXT2_NDIR_BLOCKS ? (uint32_t)from : EXT2_NDIR_BLOCKS;
+         i < EXT2_NDIR_BLOCKS; i++) {
         if (di->i_block[i] != 0) {
             ext2_free_block_u(fs, di->i_block[i]);
             di->i_block[i] = 0;
+            gone++;
         }
     }
 
-    if (di->i_block[EXT2_IND_BLOCK] != 0) {
-        uint32_t ind_blk = di->i_block[EXT2_IND_BLOCK];
-        if (ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
-            const uint32_t *ptrs = (const uint32_t *)ind_buf;
-            for (uint32_t i = 0; i < ppb; i++) {
+    /* the blocks behind the single indirect block: the file's twelfth on */
+    uint32_t ind_blk = di->i_block[EXT2_IND_BLOCK];
+    if (ind_blk != 0) {
+        uint64_t first = from > EXT2_NDIR_BLOCKS ? from - EXT2_NDIR_BLOCKS : 0;
+        if (first == 0) {
+            gone += ext2_free_ind_u(fs, ind_blk);
+            di->i_block[EXT2_IND_BLOCK] = 0;
+        } else if (first < ppb && ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
+            uint32_t *ptrs = (uint32_t *)ind_buf;
+            for (uint64_t i = first; i < ppb; i++) {
                 if (ptrs[i] != 0) {
                     ext2_free_block_u(fs, ptrs[i]);
+                    ptrs[i] = 0;
+                    gone++;
                 }
             }
+            ext2_write_block_u(fs, ind_blk, ind_buf);
         }
-        ext2_free_block_u(fs, ind_blk);
-        di->i_block[EXT2_IND_BLOCK] = 0;
     }
 
-    if (di->i_block[EXT2_DIND_BLOCK] != 0) {
-        uint32_t dind_blk = di->i_block[EXT2_DIND_BLOCK];
-        if (ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
-            const uint32_t *dptrs = (const uint32_t *)dind_buf;
-            for (uint32_t i = 0; i < ppb; i++) {
-                if (dptrs[i] != 0) {
-                    if (ext2_read_block_u(fs, dptrs[i], ind_buf) == 0) {
-                        const uint32_t *ptrs = (const uint32_t *)ind_buf;
-                        for (uint32_t j = 0; j < ppb; j++) {
-                            if (ptrs[j] != 0) {
-                                ext2_free_block_u(fs, ptrs[j]);
-                            }
+    /* the blocks behind the double indirect block: the file's (12 + ppb)th
+     * on, behind indirect blocks of its own */
+    uint32_t dind_blk = di->i_block[EXT2_DIND_BLOCK];
+    if (dind_blk != 0) {
+        uint64_t base = EXT2_NDIR_BLOCKS + ppb;
+        if (from <= base) {
+            if (ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
+                const uint32_t *dptrs = (const uint32_t *)dind_buf;
+                for (uint32_t i = 0; i < ppb; i++) {
+                    if (dptrs[i] != 0) {
+                        gone += ext2_free_ind_u(fs, dptrs[i]);
+                    }
+                }
+            }
+            ext2_free_block_u(fs, dind_blk);
+            gone++;
+            di->i_block[EXT2_DIND_BLOCK] = 0;
+        } else if (from < base + (uint64_t)ppb * ppb &&
+                   ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
+            uint32_t *dptrs = (uint32_t *)dind_buf;
+            uint64_t d = from - base;
+            for (uint64_t i = d / ppb; i < ppb; i++) {
+                uint64_t first = i * ppb >= d ? 0 : d - i * ppb;
+                if (dptrs[i] == 0) {
+                    continue;
+                }
+                if (first == 0) {
+                    gone += ext2_free_ind_u(fs, dptrs[i]);
+                    dptrs[i] = 0;
+                } else if (ext2_read_block_u(fs, dptrs[i], ind_buf) == 0) {
+                    uint32_t *ptrs = (uint32_t *)ind_buf;
+                    for (uint64_t j = first; j < ppb; j++) {
+                        if (ptrs[j] != 0) {
+                            ext2_free_block_u(fs, ptrs[j]);
+                            ptrs[j] = 0;
+                            gone++;
                         }
                     }
-                    ext2_free_block_u(fs, dptrs[i]);
+                    ext2_write_block_u(fs, dptrs[i], ind_buf);
                 }
             }
+            ext2_write_block_u(fs, dind_blk, dind_buf);
         }
-        ext2_free_block_u(fs, dind_blk);
-        di->i_block[EXT2_DIND_BLOCK] = 0;
     }
 
+    uint32_t count = gone * fs->sectors_per_block;
+    di->i_blocks = di->i_blocks > count ? di->i_blocks - count : 0;
+}
+
+static void ext2_free_all_blocks_u(struct ext2_fs *fs, struct ext2_inode *di) {
+    ext2_free_blocks_from_u(fs, di, 0);
     di->i_blocks = 0;
 }
 
@@ -1755,13 +1814,32 @@ static int ext2_truncate_l(struct inode *in, uint32_t size) {
         return -EISDIR;
     }
 
+    struct pc_key key = { in->mount, in->ino };
     if (size == 0) {
         ext2_free_all_blocks_u(fs, &di);
         di.i_size   = 0;
         di.i_blocks = 0;
         /* Drop cached pages: dirty data beyond the new EOF is discarded */
-        struct pc_key key = { in->mount, in->ino };
         pagecache_invalidate(key);
+    } else if (size < di.i_size) {
+        /* What lies past the new end goes: the blocks after the one the new
+         * end lies in, and in that one, from the end on.  (It was only the
+         * size that changed: the blocks and the pages stayed, and a file made
+         * longer again read what it had before.)  The disk's tail is zeros
+         * first, whatever the cache has: a page filled in the meantime has
+         * them, and the page in the cache is written back over it. */
+        uint32_t last = (size - 1U) / fs->block_size;
+        uint32_t off = size % fs->block_size;
+        if (off != 0) {
+            uint32_t pblk = ext2_get_block_u(fs, &di, last);
+            if (pblk != 0 && ext2_read_block_u(fs, pblk, bmap_buf) == 0) {
+                memset(bmap_buf + off, 0, fs->block_size - off);
+                ext2_write_block_u(fs, pblk, bmap_buf);
+            }
+        }
+        ext2_free_blocks_from_u(fs, &di, (uint64_t)last + 1U);
+        pagecache_zero_from(key, size);
+        di.i_size = size;
     } else {
         di.i_size = size;
     }

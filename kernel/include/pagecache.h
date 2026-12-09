@@ -54,6 +54,11 @@ void     pagecache_maybe_flush(void);
 /* Invalidate (drop, freeing clean unreferenced pages and discarding dirty
  * ones) every cached page of an inode: truncate + unlink paths. */
 void     pagecache_invalidate(struct pc_key key);
+/* A file was cut to FROM bytes.  The page the new end lies in keeps what it
+ * has of the file and is zeros from there to the page's end, to be written
+ * back; the pages after it are not the file's any more, and go as
+ * pagecache_invalidate sends them. */
+void     pagecache_zero_from(struct pc_key key, uint32_t from);
 /* Drop clean, cache-only (refcnt == 1) pages of a persistent inode: called on
  * close of the last file descriptor and on exec'ed-inode exit so MemFree
  * accounting returns to the pre-operation value. */

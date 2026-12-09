@@ -1190,6 +1190,295 @@ int main(int argc, char **argv) {
 """
 
 
+
+# A file cut to a length, and made longer again.  Built by gcc, one piece,
+# put at /disk/cuttest; run in Boot 2, and with "left" in Boot 3, where what
+# the first run left is read from the disk again.
+CUT_C = r"""
+/* A file cut to a length, and made longer again.
+ *
+ * A cut to a length changed the size and nothing else: the blocks past the
+ * new end stayed the file's, and so did the pages in the cache.  A byte
+ * written past the end then made a file that read, in between, what it had
+ * before the cut: of a file of three pages cut to 100 bytes, all of the
+ * 12188 bytes up to the new one.  And a big file cut small kept its room.
+ *
+ * Four files: one with direct blocks only; one past the twelfth block, which
+ * stays on the disk for e2fsck and for the next boot; one of 1100 pages,
+ * past the (12 + 1024)th block where the double indirect blocks begin; and
+ * two that between them do not fit on the disk unless a cut gives blocks
+ * back.  The files are read back by pread and through mappings made after
+ * they were made longer again. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define DIRECT "/disk/cut_direct.tmp"
+#define LEFT "/disk/cut.left"
+#define DIND "/disk/cut_dind.tmp"
+#define ROOM_A "/disk/cut_room_a.tmp"
+#define ROOM_B "/disk/cut_room_b.tmp"
+#define PAGE 4096
+#define CHUNK (16 * PAGE)
+#define IND_PAGES 20
+#define DIND_PAGES 1100
+#define ROOM_PAGES 2000
+
+static uint8_t data[CHUNK], got[CHUNK];
+static int fails, cases;
+static int why; /* what a write that could not go on said */
+
+static int ok(const char *what, int cond) {
+    cases++;
+    if (!cond) {
+        printf("[cut] FAIL: %s\n", what);
+        fails++;
+    }
+    return cond;
+}
+
+/* The byte at I of a file that was made whole: never zero */
+static uint8_t byte_at(long i) {
+    return (uint8_t)(1 + (i * 31 + (i >> 12) * 7) % 255);
+}
+
+/* A file of N pages, every byte its own */
+static int make_file(const char *path, long pages) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        why = errno;
+        return -1;
+    }
+    for (long off = 0; off < pages * PAGE; off += CHUNK) {
+        size_t n = (size_t)(pages * PAGE - off) < CHUNK ? (size_t)(pages * PAGE - off) : CHUNK;
+        for (size_t k = 0; k < n; k++) {
+            data[k] = byte_at(off + (long)k);
+        }
+        size_t done = 0;
+        while (done < n) {
+            ssize_t w = write(fd, data + done, n - done);
+            if (w <= 0) {
+                why = w < 0 ? errno : EIO;
+                close(fd);
+                return -1;
+            }
+            done += (size_t)w;
+        }
+    }
+    return close(fd);
+}
+
+/* How many bytes of the open file are not as they should be: its own byte
+ * up to KEPT, and zeros from there to its end, but MARK at AT when AT is
+ * not negative.  The file is KEPT bytes long, or one byte past AT.  -1 when
+ * its length is not that. */
+static long count_wrong(int fd, long kept, long at, uint8_t mark) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return -1;
+    }
+    long len = at >= 0 ? at + 1 : kept;
+    if ((long)st.st_size != len) {
+        return -1;
+    }
+    long wrong = 0;
+    for (long off = 0; off < len; off += CHUNK) {
+        size_t n = (size_t)(len - off) < CHUNK ? (size_t)(len - off) : CHUNK;
+        size_t done = 0;
+        while (done < n) {
+            ssize_t r = pread(fd, got + done, n - done, off + (long)done);
+            if (r <= 0) {
+                return -1;
+            }
+            done += (size_t)r;
+        }
+        for (size_t k = 0; k < n; k++) {
+            long i = off + (long)k;
+            uint8_t want = i < kept ? byte_at(i) : (i == at ? mark : 0);
+            wrong += got[k] != want;
+        }
+    }
+    return wrong;
+}
+
+/* Direct blocks only: three pages, cut to 100 bytes */
+static void direct_blocks(void) {
+    unlink(DIRECT);
+    ok("a file of three pages is made", make_file(DIRECT, 3) == 0);
+    int fd = open(DIRECT, O_RDWR);
+    ok("cut to 100 bytes", fd >= 0 && ftruncate(fd, 100) == 0);
+    int ro = open(DIRECT, O_RDONLY);
+    ssize_t n = ro >= 0 ? read(ro, data, 2 * PAGE) : -1;
+    ok("another descriptor reads 100 bytes, and no more", n == 100);
+    int whole = 1;
+    for (int i = 0; i < 100; i++) {
+        whole = whole && data[i] == byte_at(i);
+    }
+    ok("the 100 are the file's", whole);
+    long at = 3 * PAGE + 10;
+    ok("a byte is written three pages further on", pwrite(fd, "X", 1, at) == 1);
+    long w = count_wrong(fd, 100, at, 'X');
+    if (w) {
+        printf("[cut] of the file cut to 100 bytes and made %ld, %ld are not as they should be\n", at + 1, w);
+    }
+    ok("in between all is zeros", w == 0);
+
+    /* Mapped now that the file is long again, as a process that maps it
+     * after the cut sees it */
+    uint8_t *m = mmap(NULL, 3 * PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    int zeros = 0;
+    whole = 0;
+    if (m != MAP_FAILED) {
+        whole = zeros = 1;
+        for (int i = 0; i < 100; i++) {
+            whole = whole && m[i] == byte_at(i);
+        }
+        for (long i = 100; i < 3 * PAGE; i++) {
+            zeros = zeros && m[i] == 0;
+        }
+        munmap(m, 3 * PAGE);
+    }
+    ok("a mapping of the first three pages has the 100 bytes, and zeros after them", whole);
+    ok("and the two pages let go by the cut are all zeros", zeros);
+    close(fd);
+    close(ro);
+
+    /* its pages went at the close: what is read now is the disk's */
+    ro = open(DIRECT, O_RDONLY);
+    w = ro >= 0 ? count_wrong(ro, 100, at, 'X') : -1;
+    if (w) {
+        printf("[cut] after its pages left the cache, %ld bytes are not as they should be\n", w);
+    }
+    ok("and the disk has zeros in between", w == 0);
+    close(ro);
+
+    fd = open(DIRECT, O_RDWR);
+    ok("cut to 200 bytes", fd >= 0 && ftruncate(fd, 200) == 0);
+    ok("and one byte written at the 250th", pwrite(fd, "Y", 1, 250) == 1);
+    w = count_wrong(fd, 100, 250, 'Y');
+    if (w) {
+        printf("[cut] between the 100th byte and the 250th, in one block, %ld bytes are not zeros\n", w);
+    }
+    ok("the hole between them, in one block, reads zeros", w == 0);
+    ok("cut to nothing", ftruncate(fd, 0) == 0);
+    ok("and one byte written at the 5000th", pwrite(fd, "Z", 1, 5000) == 1);
+    ok("all before it reads zeros", count_wrong(fd, 0, 5000, 'Z') == 0);
+    close(fd);
+    unlink(DIRECT);
+}
+
+/* Past the twelfth block: twenty pages, cut to thirteen pages and 50 bytes.
+ * The file stays on the disk: e2fsck looks at what it counts, and the next
+ * boot reads it again. */
+static void single_indirect(void) {
+    unlink(LEFT);
+    ok("a file of twenty pages is made", make_file(LEFT, IND_PAGES) == 0);
+    int fd = open(LEFT, O_RDWR);
+    long at = 13 * PAGE + 50;
+    ok("cut to thirteen pages and 50 bytes", fd >= 0 && ftruncate(fd, at) == 0);
+    ok("what is left is the file's, to its 50 bytes", count_wrong(fd, at, -1, 0) == 0);
+    ok("and nothing comes after its 50 bytes", pread(fd, data, PAGE, at) == 0);
+    ok("a byte is written at the twentieth page", pwrite(fd, "X", 1, IND_PAGES * PAGE) == 1);
+    long w = count_wrong(fd, at, IND_PAGES * PAGE, 'X');
+    if (w) {
+        printf("[cut] of the file of twenty pages cut to thirteen, %ld bytes are not as they should be\n", w);
+    }
+    ok("the six pages let go read zeros", w == 0);
+
+    /* Mapped now that the file is long again: the page the cut ended in, and
+     * one of those it let go */
+    uint8_t *m = mmap(NULL, 2 * PAGE, PROT_READ, MAP_SHARED, fd, 13 * PAGE);
+    int whole = 0, zeros = 0;
+    if (m != MAP_FAILED) {
+        whole = zeros = 1;
+        for (int i = 0; i < 50; i++) {
+            whole = whole && m[i] == byte_at(13 * PAGE + i);
+        }
+        for (long i = 50; i < 2 * PAGE; i++) {
+            zeros = zeros && m[i] == 0;
+        }
+        munmap(m, 2 * PAGE);
+    }
+    ok("a mapping of the page the cut ended in has its 50 bytes, and zeros after them", whole);
+    ok("and the page after it, let go by the cut, is all zeros", zeros);
+    close(fd);
+}
+
+/* Past the (12 + 1024)th block, where the double indirect blocks begin */
+static void double_indirect(void) {
+    unlink(DIND);
+    ok("a file of 1100 pages is made", make_file(DIND, DIND_PAGES) == 0);
+    int fd = open(DIND, O_RDWR);
+    long at = 1050 * PAGE + 7;
+    ok("cut to 1050 pages and 7 bytes", fd >= 0 && ftruncate(fd, at) == 0);
+    ok("what is left is the file's, to its 7 bytes", count_wrong(fd, at, -1, 0) == 0);
+    ok("cut to 1000 pages", ftruncate(fd, 1000 * PAGE) == 0);
+    ok("a byte is written at the 1100th page", pwrite(fd, "X", 1, DIND_PAGES * PAGE) == 1);
+    ok("the hundred pages let go read zeros", count_wrong(fd, 1000 * PAGE, DIND_PAGES * PAGE, 'X') == 0);
+    close(fd);
+    unlink(DIND);
+}
+
+/* Two files of 2000 pages: more than the disk has room for, unless the cut
+ * of the first gives its blocks back */
+static void room(void) {
+    unlink(ROOM_A);
+    unlink(ROOM_B);
+    ok("a file of 2000 pages is made", make_file(ROOM_A, ROOM_PAGES) == 0);
+    int fd = open(ROOM_A, O_RDWR);
+    ok("cut to 100 pages", fd >= 0 && ftruncate(fd, 100 * PAGE) == 0);
+    close(fd);
+    why = 0;
+    if (make_file(ROOM_B, ROOM_PAGES) != 0) {
+        printf("[cut] the second file of 2000 pages could not be made: %s\n", strerror(why));
+    }
+    ok("another file of 2000 pages fits after it", why == 0);
+    fd = open(ROOM_B, O_RDONLY);
+    ok("and is whole", fd >= 0 && count_wrong(fd, ROOM_PAGES * PAGE, -1, 0) == 0);
+    close(fd);
+    unlink(ROOM_A);
+    unlink(ROOM_B);
+}
+
+/* With "left": what the first run left, as the disk has it after another
+ * boot */
+static int left(void) {
+    int fd = open(LEFT, O_RDONLY);
+    long w = fd >= 0 ? count_wrong(fd, 13 * PAGE + 50, IND_PAGES * PAGE, 'X') : -1;
+    if (w != 0) {
+        printf("[cut] FAIL: after another boot the file cut to a length is not as it was left (%ld)\n", w);
+        return 1;
+    }
+    printf("[cut] PASS: the file cut to a length is as it was left, from the disk\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "left") == 0) {
+        return left();
+    }
+    direct_blocks();
+    single_indirect();
+    double_indirect();
+    room();
+    if (fails) {
+        printf("[cut] FAIL: %d of %d cases\n", fails, cases);
+        return 1;
+    }
+    printf("[cut] PASS: %d cases\n", cases);
+    return 0;
+}
+"""
+
+
 def build_one(workdir, name, source):
     """A program in one piece (no C library to put on the disk), from its
     source in this file: where it is.  None where the build container has no
@@ -1357,6 +1646,7 @@ def main() -> int:
         ("renametest", RENAME_C, "the cases of rename"),
         ("appendtest", APPEND_C, "appends to one file from descriptors opened before"),
         ("heldtest", HELD_C, "a file let go of its name while it is held"),
+        ("cuttest", CUT_C, "a file cut to a length and made longer again"),
     ):
         staged[name] = build_one(workdir, name, source)
         if staged[name] is not None:
@@ -1505,6 +1795,18 @@ def main() -> int:
             sess2.run_cmd("/disk/heldtest", ["[held] PASS"], timeout=90.0)
             print("[pass] Boot 2: a file let go of its name while it is held reads on whole")
 
+        # A file cut to a length and made longer again (direct blocks, past
+        # the twelfth block, past the double indirect blocks, and for room).
+        # On the kernel before the change, 9 of the 33 cases failed, the same
+        # nine in two runs: what lay past a cut read as it had before it (8192
+        # bytes of a small file, 24576 of one past the twelfth block, the
+        # hundred pages of one past the double indirect blocks, and 12188 from
+        # the disk once the pages had left the cache), and a second file of
+        # 2000 pages did not fit after one was cut to 100 pages.
+        if staged["cuttest"] is not None:
+            sess2.run_cmd("/disk/cuttest", ["[cut] PASS"], timeout=120.0)
+            print("[pass] Boot 2: a file cut to a length loses what lay beyond it")
+
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)
         sess2.run_cmd("rm /disk/mmap_persist.bin", [])
@@ -1542,14 +1844,19 @@ def main() -> int:
         sess2.close()
 
     # --- BOOT 3: a deleted file and a removed directory held for good, and
-    # the machine stopped with them held.  The disk after it must be as when
-    # every descriptor was closed first: e2fsck, below, says. ---
+    # the machine stopped with them held; and a file that was cut to a length,
+    # read from the disk again.  The disk after it must be as when every
+    # descriptor was closed first: e2fsck, below, says. ---
     if staged["heldtest"] is not None:
         print("[ext2-test] Boot 3: the machine stops with a deleted file and a removed directory held...")
         sess3 = QemuDiskSession(kernel_elf, disk_img, ncpus=3)
         try:
             boot3 = sess3.read_until("malix:/# ", timeout=15.0)
             assert "[ext2] mounted" in boot3, f"Missing [ext2] mounted in Boot 3:\n{boot3}"
+            if staged["cuttest"] is not None:
+                sess3.run_cmd("/disk/cuttest left", ["[cut] PASS: the file cut to a length"], timeout=30.0)
+                # On the kernel before the change, 28622 bytes of it were not.
+                print("[pass] Boot 3: the file cut to a length is as it was left, from the disk")
             sess3.run_cmd("/disk/heldtest keep", ["[held] PASS: held for good"], timeout=30.0)
             print("[pass] Boot 3: a deleted file and a removed directory are held by a process")
             sess3.send("poweroff")
