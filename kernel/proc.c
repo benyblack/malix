@@ -655,6 +655,18 @@ static struct sighand *group_sighand_locked(struct proc *leader) {
     return NULL;
 }
 
+/* proc_lock held.  A process made runnable, that was sleeping or stopped, goes
+ * before those that have had their slices (proc_yield says of one that it
+ * has), and the CPU that makes it runnable gives way to it before it goes
+ * back to user mode.  A shell, a window and a sleeper whose time has come
+ * answer at once under a build, where in the round-robin each waited behind
+ * every process that was compiling. */
+static void make_runnable_locked(struct proc *p) {
+    p->state = PSTATE_RUNNABLE;
+    p->woke = true;
+    smp_cpu()->need_resched = true;
+}
+
 /* Bring a thread back from its wait to take SIG, if it is waiting and SIG is
  * one it would take now.  One for which SIG is blocked keeps sleeping: woken,
  * it would come back from its wait to find nothing to take.  Says whether it
@@ -666,7 +678,7 @@ static bool proc_wake_for_signal_locked(struct proc *t, int sig) {
     }
     t->sleep_chan = NULL;
     t->wake_tick = 0;
-    t->state = PSTATE_RUNNABLE;
+    make_runnable_locked(t);
     return true;
 }
 
@@ -688,7 +700,7 @@ static void group_continue_locked(struct proc *leader, bool *woke_out) {
     bool was_stopped = leader->group_stop_sig != 0;
     for (struct proc *t = leader; t; t = t->gnext) {
         if (t->state == PSTATE_STOPPED) {
-            t->state = PSTATE_RUNNABLE;
+            make_runnable_locked(t);
             was_stopped = true;
             *woke_out = true;
         }
@@ -731,7 +743,7 @@ static void group_kill_locked(struct proc *leader, bool *woke_out) {
         if (t->state == PSTATE_SLEEPING || t->state == PSTATE_STOPPED) {
             t->sleep_chan = NULL;
             t->wake_tick = 0;
-            t->state = PSTATE_RUNNABLE;
+            make_runnable_locked(t);
             *woke_out = true;
         }
     }
@@ -897,7 +909,7 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
             t->sig_pending |= (1ULL << (uint32_t)sig);
         }
         if (sig == SIGCONT && t->state == PSTATE_STOPPED) {
-            t->state = PSTATE_RUNNABLE;
+            make_runnable_locked(t);
             woke = true;
         } else {
             woke |= proc_wake_for_signal_locked(t, sig);
@@ -972,6 +984,7 @@ void proc_spawn_init(const char *path) {
 
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     p->state = PSTATE_RUNNABLE;
+    p->woke = true;
     spin_unlock_irqrestore(&proc_lock, daif);
     smp_wakeup_others();
 }
@@ -998,6 +1011,13 @@ static void proc_reap_dead_locked(void) {
 
 /* Scheduler: per-CPU TTBR0 tracking skips the write + TLB flush when
  * switching between threads of the same address space */
+
+/* The picks of woken processes one after another, by all the CPUs together.
+ * After as many as there are CPUs of, the next pick is the round-robin's, so
+ * that a process that never sleeps goes on under any number of wakes.
+ * proc_lock held */
+static uint32_t woke_picks;
+
 void proc_scheduler(void) {
     struct cpu *c = smp_cpu();
     irq_disable();
@@ -1007,19 +1027,36 @@ void proc_scheduler(void) {
         struct proc *chosen = NULL;
 
         spin_lock(&proc_lock);
-        for (int i = 0; i < NPROC; i++) {
-            int idx = (rr_cursor + i) % NPROC;
-            if (procs[idx].state == PSTATE_RUNNABLE) {
-                rr_cursor = (idx + 1) % NPROC;
-                chosen = &procs[idx];
-                chosen->state = PSTATE_RUNNING;
-                chosen->cpu_id = c->id;
-                c->current = chosen;
-                break;
+        /* A process that was woken goes first, and the round-robin stays
+         * where it is for the others. */
+        if (woke_picks < smp_online_cpus()) {
+            for (int i = 0; i < NPROC; i++) {
+                if (procs[i].state == PSTATE_RUNNABLE && procs[i].woke) {
+                    chosen = &procs[i];
+                    woke_picks++;
+                    break;
+                }
             }
         }
-
+        if (!chosen) {
+            for (int i = 0; i < NPROC; i++) {
+                int idx = (rr_cursor + i) % NPROC;
+                if (procs[idx].state == PSTATE_RUNNABLE) {
+                    rr_cursor = (idx + 1) % NPROC;
+                    chosen = &procs[idx];
+                    woke_picks = 0;
+                    break;
+                }
+            }
+        }
         if (chosen) {
+            chosen->state = PSTATE_RUNNING;
+            chosen->cpu_id = c->id;
+            c->current = chosen;
+            /* What was woken before this pick has had its turn.  A process
+             * that this CPU wakes while the chosen one runs gives way to it
+             * before user mode; one woken before does not make it give way */
+            c->need_resched = false;
             struct mm *m = chosen->mm;
             uint64_t *pt = m ? m->pagetable : NULL;
             if (pt != c->cur_pt) {
@@ -1029,6 +1066,7 @@ void proc_scheduler(void) {
             fp_restore(&chosen->fp);
 
             /* Keep proc_lock held across swtch(); resumed process releases it */
+            lo_check_swtch(&proc_lock, __FILE__, __LINE__);
             swtch(&c->sched_ctx, &chosen->ctx);
 
             /* Returned from process with proc_lock held */
@@ -1041,8 +1079,11 @@ void proc_scheduler(void) {
             proc_reap_dead_locked();
             spin_unlock(&proc_lock);
         } else {
+            /* No runnable process: nothing is to be given way to, and what
+             * set the flag has been served.  Wait for timer, UART, or SGI
+             * interrupt */
+            c->need_resched = false;
             spin_unlock(&proc_lock);
-            /* No runnable process: wait for timer, UART, or SGI interrupt */
             irq_enable();
             cpu_wfi();
             irq_disable();
@@ -1057,6 +1098,8 @@ void proc_yield(void) {
     }
     spin_lock(&proc_lock);
     p->state = PSTATE_RUNNABLE;
+    p->woke = false; /* it had its slice: it takes its turn with the rest */
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     spin_unlock(&proc_lock);
 }
@@ -1078,6 +1121,7 @@ void proc_sleep_unlock(void *chan, struct spinlock *lk) {
 
     p->sleep_chan = chan;
     p->state = PSTATE_SLEEPING;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     p->sleep_chan = NULL;
 
@@ -1115,6 +1159,7 @@ void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
         p->wake_tick = timer_ticks() + ticks;
     }
     p->state = PSTATE_SLEEPING;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     p->sleep_chan = NULL;
     p->wake_tick = 0;
@@ -1142,6 +1187,7 @@ void proc_sleep_registered(void *chan, uint64_t deadline_tick) {
         p->wake_tick = deadline_tick;
     }
     p->state = PSTATE_SLEEPING;
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     /* Resumed: proc_lock handed to us per the scheduler convention */
     p->sleep_chan = NULL;
@@ -1172,7 +1218,7 @@ static bool proc_wakeup_locked(void *chan) {
         if (procs[i].state == PSTATE_SLEEPING && procs[i].sleep_chan == chan) {
             procs[i].sleep_chan = NULL;
             procs[i].wake_tick = 0;
-            procs[i].state = PSTATE_RUNNABLE;
+            make_runnable_locked(&procs[i]);
             woke = true;
         }
     }
@@ -1196,36 +1242,51 @@ void proc_wake_one_locked(struct proc *w) {
     if (w->state == PSTATE_SLEEPING) {
         w->sleep_chan = NULL;
         w->wake_tick = 0;
-        w->state = PSTATE_RUNNABLE;
+        make_runnable_locked(w);
     }
 }
+
+static bool scan_timeouts_locked(uint64_t now);
+
+/* The tick the timeouts were last scanned in.  One scan to a tick, by
+ * whichever CPU takes its timer interrupt first: it was CPU 0's alone, and a
+ * sleep ended late by as long as CPU 0 had its interrupts off for a disk
+ * operation under a lock (a tenth of a second and more under a build). */
+static uint64_t scan_tick;
 
 void proc_tick(void) {
     struct proc *cur = proc_current();
     if (cur) {
         cur->ticks++;
     }
-    if (smp_cpu_id() != 0) {
-        return;
-    }
 
     uint64_t now = timer_ticks();
     bool woke = false;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
+    if (now != scan_tick) {
+        scan_tick = now;
+        woke = scan_timeouts_locked(now);
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+}
+
+/* proc_lock held: wake every sleeper whose tick has come */
+static bool scan_timeouts_locked(uint64_t now) {
+    bool woke = false;
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state == PSTATE_SLEEPING &&
             procs[i].wake_tick != 0 &&
             now >= procs[i].wake_tick) {
             procs[i].wake_tick = 0;
             procs[i].sleep_chan = NULL;
-            procs[i].state = PSTATE_RUNNABLE;
+            make_runnable_locked(&procs[i]);
             woke = true;
         }
     }
-    spin_unlock_irqrestore(&proc_lock, daif);
-    if (woke) {
-        smp_wakeup_others();
-    }
+    return woke;
 }
 
 /* --- fork / clone --- */
@@ -1427,6 +1488,7 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
     pid_t cpid = child->pid;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
     child->state = PSTATE_RUNNABLE;
+    child->woke = true;
     spin_unlock_irqrestore(&proc_lock, daif);
     smp_wakeup_others();
 
@@ -1566,6 +1628,7 @@ static void proc_stop_self(int sig) {
         }
     }
     /* Keep proc_lock held across swtch(); resumed process releases it */
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     spin_unlock(&proc_lock);
     if (woke) {
@@ -1670,7 +1733,7 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     uint64_t orig_nr  = tf->x[8];
     struct linux_rt_sigframe_k *frame = (struct linux_rt_sigframe_k *)kmalloc(sizeof(*frame));
     if (!frame) {
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     memset(frame, 0, sizeof(*frame));
 
@@ -1736,7 +1799,7 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     if (vm_ensure_mapped(p, new_sp, true) < 0 ||
         copy_to_user(p, new_sp, frame, sizeof(*frame)) < 0) {
         kfree(frame);
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     kfree(frame);
 
@@ -1773,12 +1836,12 @@ static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
     }
     if (vm_ensure_mapped(p, new_sp, true) < 0 ||
         copy_to_user(p, new_sp, tf, sizeof(struct trap_frame)) < 0) {
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     if (p->abi == ABI_LINUX) {
         if (copy_to_user(p, new_sp + sizeof(struct trap_frame),
                          &deliver_mask, sizeof(deliver_mask)) < 0) {
-            proc_exit(128 + SIGSEGV);
+            proc_exit(DEATH_STATUS(SIGSEGV));
         }
     }
 
@@ -1800,6 +1863,20 @@ static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
     }
 }
 
+void proc_force_sig(struct proc *p, int sig) {
+    spin_lock(&proc_lock);
+    struct sighand *sh = p->sighand;
+    bool takes = (p->sig_blocked & (1ULL << (uint32_t)sig)) == 0 &&
+                 sh && sh->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN;
+    if (takes) {
+        p->sig_pending |= (1ULL << (uint32_t)sig);
+    }
+    spin_unlock(&proc_lock);
+    if (!takes) {
+        proc_exit(DEATH_STATUS(sig));
+    }
+}
+
 void proc_check_signals(struct trap_frame *tf) {
     struct proc *p = proc_current();
     if (!p) {
@@ -1810,7 +1887,7 @@ void proc_check_signals(struct trap_frame *tf) {
         uint64_t daif = spin_lock_irqsave(&proc_lock);
         if (p->dying) {
             spin_unlock_irqrestore(&proc_lock, daif);
-            proc_exit(128 + SIGKILL);
+            proc_exit(DEATH_STATUS(SIGKILL));
         }
         /* A signal nothing will do, with no handler and nothing blocking it,
          * is dropped here: nothing would take it later, and sigpending would
@@ -1839,7 +1916,7 @@ void proc_check_signals(struct trap_frame *tf) {
             p->sig_pending &= ~(1ULL << SIGKILL);
             p->leader->sig_pending_grp &= ~(1ULL << SIGKILL);
             spin_unlock_irqrestore(&proc_lock, daif);
-            proc_exit(128 + SIGKILL);
+            proc_exit(DEATH_STATUS(SIGKILL));
         }
 
         int sig = 0;
@@ -1901,7 +1978,7 @@ void proc_check_signals(struct trap_frame *tf) {
                 proc_stop_self(sig);
                 continue;
             }
-            proc_exit(128 + sig);
+            proc_exit(DEATH_STATUS(sig));
         }
 
         /* Deliver to a user handler.  Linux ABI: full rt_sigframe with real
@@ -1931,7 +2008,7 @@ int proc_sigreturn(struct trap_frame *tf) {
          * at sp (see deliver_linux_frame for the layout) */
         struct linux_rt_sigframe_k frame;
         if (copy_from_user(p, &frame, tf->sp_el0, sizeof(frame)) < 0) {
-            proc_exit(128 + SIGSEGV);
+            proc_exit(DEATH_STATUS(SIGSEGV));
         }
         struct trap_frame saved;
         memset(&saved, 0, sizeof(saved));
@@ -1951,7 +2028,7 @@ int proc_sigreturn(struct trap_frame *tf) {
 
     struct trap_frame saved;
     if (copy_from_user(p, &saved, tf->sp_el0, sizeof(saved)) < 0) {
-        proc_exit(128 + SIGSEGV);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
     /* Restore the blocked mask saved below the frame at delivery (Linux ABI);
      * Malix-ABI frames carry no mask and never block signals. */
@@ -1960,7 +2037,7 @@ int proc_sigreturn(struct trap_frame *tf) {
         if (copy_from_user(p, &restore_mask,
                            tf->sp_el0 + sizeof(struct trap_frame),
                            sizeof(restore_mask)) < 0) {
-            proc_exit(128 + SIGSEGV);
+            proc_exit(DEATH_STATUS(SIGSEGV));
         }
         p->sig_blocked = restore_mask;
     }
@@ -2075,6 +2152,7 @@ static void thread_exit_impl(int code) {
         p->state = PSTATE_DEAD;
         dead_count++;
         /* Keep proc_lock held across swtch(); scheduler reaps the slot */
+        lo_check_swtch(&proc_lock, __FILE__, __LINE__);
         swtch(&p->ctx, &smp_cpu()->sched_ctx);
         kpanic("proc_exit: dead orphan resumed");
     }
@@ -2196,6 +2274,7 @@ static void thread_exit_impl(int code) {
     }
 
     /* Keep proc_lock held across swtch(); scheduler switches TTBR0 and unlocks */
+    lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
 
     kpanic("proc_exit: zombie resumed");
@@ -2233,7 +2312,7 @@ void proc_exit(int code) {
         if (t->state == PSTATE_SLEEPING || t->state == PSTATE_STOPPED) {
             t->sleep_chan = NULL;
             t->wake_tick = 0;
-            t->state = PSTATE_RUNNABLE;
+            make_runnable_locked(t);
             woke = true;
         }
     }
@@ -2274,7 +2353,7 @@ void proc_exec_becomes_leader(void) {
             if (t->state == PSTATE_SLEEPING || t->state == PSTATE_STOPPED) {
                 t->sleep_chan = NULL;
                 t->wake_tick = 0;
-                t->state = PSTATE_RUNNABLE;
+                make_runnable_locked(t);
                 woke = true;
             }
         }

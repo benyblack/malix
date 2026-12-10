@@ -18,6 +18,9 @@ import tempfile
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 def build_dyn_disk(disk_path: str) -> None:
     """Stage a >= 64 MiB ext2 image with Debian dynamic userland."""
@@ -62,6 +65,8 @@ def build_dyn_disk(disk_path: str) -> None:
 class QemuSession:
     def __init__(self, kernel_elf: str, disk_path: str, ncpus: int = 1,
                  mem_mb: int = 256) -> None:
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -73,6 +78,7 @@ class QemuSession:
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
             "-kernel", kernel_elf,
@@ -103,10 +109,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}"
-        )
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def read_quiet(self, quiet_s: float = 1.5, max_s: float = 8.0) -> str:
         """Read until the output stays quiet for quiet_s."""
@@ -165,8 +172,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -180,9 +191,9 @@ class QemuSession:
 
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    smp = 4 if "--smp4" in sys.argv else 1
+    smp = 1 if "--smp1" in sys.argv else qemu_hang.default_cpus()
     if len(args) != 1:
-        print(f"usage: {sys.argv[0]} <build/malix.elf> [--smp4]", file=sys.stderr)
+        print(f"usage: {sys.argv[0]} <build/malix.elf> [--smp1]", file=sys.stderr)
         return 2
     kernel_elf = args[0]
 

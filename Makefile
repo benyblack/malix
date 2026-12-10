@@ -21,12 +21,15 @@ endif
 # compiler makes (make build), and what the host makes it with: mcc-host and
 # the runtime objects it compiles for /lib/mcc.  GCC_DIR holds the image gcc
 # makes of the same tree (make build-gcc): the reference.
-GCC_DIR := $(BUILD_DIR)-gcc
+GCC_DIR ?= $(BUILD_DIR)-gcc
+LOCKORDER_DIR := $(BUILD_DIR)-lockorder
 
-KERNEL_ELF   := $(BUILD_DIR)/malix.elf
-KERNEL_IMG   := $(BUILD_DIR)/malix.img
-GCC_ELF      := $(GCC_DIR)/malix.elf
-GCC_IMG      := $(GCC_DIR)/malix.img
+KERNEL_ELF    := $(BUILD_DIR)/malix.elf
+KERNEL_IMG    := $(BUILD_DIR)/malix.img
+GCC_ELF       := $(GCC_DIR)/malix.elf
+GCC_IMG       := $(GCC_DIR)/malix.img
+LOCKORDER_ELF := $(LOCKORDER_DIR)/malix.elf
+LOCKORDER_IMG := $(LOCKORDER_DIR)/malix.img
 INITRD_TAR   := $(GCC_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
 MCC_HOST     := $(BUILD_DIR)/mcc-host
@@ -46,7 +49,7 @@ SELFHOST_IMG := $(SELFHOST_SRC)/out/malix.img
 SELFHOST_ELF := $(SELFHOST_SRC)/out/malix.elf
 
 QEMU         := qemu-system-aarch64
-QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
+QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 4 -nic none -nographic
 
 HOST_OS      := $(shell uname -s)
 HOST_ARCH    := $(shell uname -m)
@@ -88,7 +91,9 @@ COMMON_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror \
                  -fno-omit-frame-pointer -Iinclude
 
 BUILD_EPOCH ?= $(shell date +%s)
-KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUILD_EPOCH)
+EXTRA_KCFLAGS ?=
+EXTRA_KERNEL_C_SRCS ?=
+KCFLAGS := $(COMMON_CFLAGS) $(BOARD_CFLAGS) -Ikernel/include -DBUILD_EPOCH=$(BUILD_EPOCH) $(EXTRA_KCFLAGS)
 UCFLAGS := $(COMMON_CFLAGS) -Iuser/lib
 ASFLAGS := -Iinclude -Ikernel/include -I$(GCC_DIR)
 
@@ -151,7 +156,7 @@ KERNEL_C_SRCS := \
 
 KERNEL_OBJS := \
 	$(patsubst %.S,$(GCC_DIR)/obj/%.o,$(KERNEL_ASM_SRCS)) \
-	$(patsubst %.c,$(GCC_DIR)/obj/%.o,$(KERNEL_C_SRCS) $(KERNEL_SD_SRCS)) \
+	$(patsubst %.c,$(GCC_DIR)/obj/%.o,$(KERNEL_C_SRCS) $(KERNEL_SD_SRCS) $(EXTRA_KERNEL_C_SRCS)) \
 	$(GCC_DIR)/obj/kernel/initrd.o
 
 USER_LIB_OBJS := \
@@ -175,13 +180,13 @@ USER_BINS  := $(addprefix $(GCC_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
               $(patsubst %,$(GCC_DIR)/obj/user/bin/%.d,$(USER_PROGS)) $(BUILD_DIR)/obj/host/mcc.d
 
-.PHONY: all build build-gcc image raspi4b applevz vm-build vm-run vm-gui run sdcard \
-        selfhost selfhost-stage test-gcc-kernel \
+.PHONY: all build build-gcc build-lockorder image raspi4b applevz vm-build vm-run vm-gui run sdcard \
+        selfhost selfhost-stage test-gcc-kernel test-lockorder \
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
-        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-apps test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
@@ -208,6 +213,10 @@ build: docker-ensure
 build-gcc: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) build-gcc
 
+# The lock-order witness build: gcc with -DLOCK_ORDER into build-lockorder/
+build-lockorder: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) build-lockorder
+
 image: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) image
 
@@ -228,10 +237,10 @@ vm-build: applevz
 	$(MAKE) -C tools/malix-vm
 
 vm-run: vm-build
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128
 
 vm-gui: vm-build
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128 --net --gui
 
 # A disk with Malix installed on it, as make install writes it on Malix: the
 # image at the root of an ext2 disk with its sha256 beside it
@@ -242,7 +251,7 @@ vm-disk: docker-ensure
 # and reboot come back in the kernel Malix built
 vm-disk-gui: vm-disk
 	$(MAKE) -C tools/malix-vm
-	./build/malix-vm --disk build-applevz/malix.disk --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --disk build-applevz/malix.disk --cpus 4 --mem 128 --net --gui
 
 test-vm: vm-build
 	python3 scripts/test_vm.py
@@ -357,6 +366,15 @@ test-poll-sock: build
 test-signals: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-signals
 
+test-race: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-race
+
+test-slowdisk: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-slowdisk
+
+test-desktop-load: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-desktop-load
+
 test-smp: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-smp
 
@@ -403,6 +421,10 @@ test-selfhost-tools: build
 test-gcc-kernel: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-gcc-kernel
 
+# The kernel suites against the lock-order witness build (-DLOCK_ORDER)
+test-lockorder: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-lockorder
+
 test-mcc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-mcc
 
@@ -425,10 +447,11 @@ test-all: docker-ensure
 	fi
 
 clean:
-	rm -rf $(BUILD_DIR) $(GCC_DIR) $(SELFHOST_DIR)
+	rm -rf $(BUILD_DIR) $(GCC_DIR) $(LOCKORDER_DIR) $(SELFHOST_DIR)
 
 clean-all:
-	rm -rf build build-gcc build-raspi4b build-raspi4b-gcc build-applevz build-applevz-gcc \
+	rm -rf build build-gcc build-lockorder build-raspi4b build-raspi4b-gcc build-raspi4b-lockorder \
+	       build-applevz build-applevz-gcc build-applevz-lockorder \
 	       build-selfhost build-selfhost-raspi4b build-selfhost-applevz
 
 else
@@ -436,6 +459,9 @@ else
 build: $(KERNEL_ELF) $(KERNEL_IMG)
 
 build-gcc: $(GCC_ELF) $(GCC_IMG)
+
+build-lockorder:
+	$(MAKE) BOARD=$(BOARD) GCC_DIR=$(LOCKORDER_DIR) EXTRA_KCFLAGS=-DLOCK_ORDER EXTRA_KERNEL_C_SRCS=kernel/lockorder.c build-gcc
 
 image: $(KERNEL_IMG)
 
@@ -454,17 +480,17 @@ vm-build: applevz
 	@if [ "$(HOST_OS)" = "Darwin" ]; then $(MAKE) -C tools/malix-vm; else echo "Note: tools/malix-vm requires macOS host"; fi
 
 vm-run:
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128
 
 vm-gui:
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128 --net --gui
 
 vm-disk: applevz
 	python3 scripts/make_disk.py build-applevz/malix.disk build-applevz/malix.img
 
 vm-disk-gui: vm-disk
 	$(MAKE) -C tools/malix-vm
-	./build/malix-vm --disk build-applevz/malix.disk --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --disk build-applevz/malix.disk --cpus 4 --mem 128 --net --gui
 
 test-vm:
 	python3 scripts/test_vm.py
@@ -539,8 +565,8 @@ test-desktop: $(KERNEL_ELF)
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input virtio
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input usb
 
-# The desktop under -smp 2 with a stream of USB input: every poll wake from
-# one CPU must let a poller on the other sleep again (a livelock here froze
+# The desktop under -smp 4 with a stream of USB input: every poll wake from
+# one CPU must let a poller on another sleep again (a livelock here froze
 # the system), and the shell must keep answering throughout
 test-desktop-smp: $(KERNEL_ELF)
 	python3 scripts/test_desktop_smp.py $(KERNEL_ELF)
@@ -556,9 +582,32 @@ test-poll-sock: $(KERNEL_ELF)
 
 # Linux signal masks and waits (rt_sigprocmask, rt_sigaction sa_mask,
 # rt_sigpending, sigsuspend, pselect6, ppoll, epoll_pwait, nanosleep and
-# SIGSTOP/SIGCONT) and GNU make -j4's pipe job server, on 1 and 2 CPUs
+# SIGSTOP/SIGCONT) and GNU make -j4's pipe job server, on 1 and 4 CPUs
 test-signals: $(KERNEL_ELF)
 	python3 scripts/test_signals.py $(KERNEL_ELF)
+
+# Races on four CPUs: eight processes over one filesystem (files made,
+# truncated, removed and renamed; the same files read and mapped cold;
+# checked appends; fork and exec in a storm, reaped out of sigsuspend; a
+# pipe and a socketpair under pselect and a storm of signals), GNU make
+# -j4 over all of it, and the disk read back here with debugfs and e2fsck
+test-race: $(KERNEL_ELF)
+	python3 scripts/test_race.py $(KERNEL_ELF)
+
+# The desktop under a build on four CPUs: GNU make -j4 with Debian's gcc has
+# all four, and meanwhile keys, pointer moves and clicks go into the desktop,
+# the shell is pinged without a pause, and a program says how late each of its
+# sleeps of ten milliseconds was.  The same is measured first with nothing
+# else running, and is what the times under the build are held to
+test-desktop-load: $(KERNEL_ELF)
+	python3 scripts/test_desktop_load.py $(KERNEL_ELF)
+
+# A disk that answers slowly: QEMU's monitor lets the drive do one block in
+# two seconds, and a file of it is hashed in the guest; and one block in
+# sixteen, past what the block driver waits, after which nothing more is
+# asked of the disk and the machine still stops
+test-slowdisk: $(KERNEL_ELF)
+	python3 scripts/test_slowdisk.py $(KERNEL_ELF)
 
 test-smp: $(KERNEL_ELF)
 	python3 scripts/test_smp.py $(KERNEL_ELF)
@@ -673,9 +722,10 @@ test-sdcard: sdcard
 # The suites of test-all, by what a run of them costs.  Everything but the
 # two that are minutes of building under emulation is TEST_QUICK, split into
 # two balanced halves (TEST_QUICK_CORE and TEST_QUICK_TOOLS) so CI
-# (.github/workflows/ci.yml) runs eight jobs of similar length side by side
+# (.github/workflows/ci.yml) runs jobs of similar length side by side
 TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
-                    test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals
+                    test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals test-race test-slowdisk \
+                    test-desktop-load
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
                     test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard
@@ -693,10 +743,11 @@ $(DISK_IMG):
 	mke2fs -t ext2 -b 4096 -F -q $@
 
 clean:
-	rm -rf $(BUILD_DIR) $(GCC_DIR)
+	rm -rf $(BUILD_DIR) $(GCC_DIR) $(LOCKORDER_DIR)
 
 clean-all:
-	rm -rf build build-gcc build-raspi4b build-raspi4b-gcc build-applevz build-applevz-gcc
+	rm -rf build build-gcc build-lockorder build-raspi4b build-raspi4b-gcc build-raspi4b-lockorder \
+	       build-applevz build-applevz-gcc build-applevz-lockorder
 
 # --- The reference build, by gcc ---
 
@@ -833,12 +884,16 @@ selfhost: selfhost-stage $(MCC_HOST)
 # tools of the VM read a kernel from.  The build is asked every time, for it
 # knows what it has to do, and what it made is copied when it differs: a
 # build that changed nothing copies nothing.
+# The two files are named by their path here and not as KERNEL_ELF and
+# KERNEL_IMG: the targets below that run the suites on another build
+# (test-gcc-kernel, test-lockorder) give those two the kernel of that build,
+# and a rule written with them would copy the default image over it.
 $(SELFHOST_ELF) $(SELFHOST_IMG): selfhost
 
-$(KERNEL_ELF): selfhost $(SELFHOST_ELF)
+$(BUILD_DIR)/malix.elf: selfhost $(SELFHOST_ELF)
 	@cmp -s $(SELFHOST_ELF) $@ || cp $(SELFHOST_ELF) $@
 
-$(KERNEL_IMG): selfhost $(SELFHOST_IMG)
+$(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 	@cmp -s $(SELFHOST_IMG) $@ || cp $(SELFHOST_IMG) $@
 
 # Every suite that takes a kernel, against the image gcc builds of the same
@@ -846,10 +901,31 @@ $(KERNEL_IMG): selfhost $(SELFHOST_IMG)
 # test-mcc and test-bootstrap read the payload of the default image and are
 # not among them.
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
-                test-apps test-usb test-poll-sock test-signals test-busybox test-dyn test-python test-image
+                test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
+                test-python test-image
 
-test-gcc-kernel:
+# The reference is built first and told from the default image: it is gcc
+# that makes it, and it is never the same file
+test-gcc-kernel: $(GCC_ELF) $(GCC_IMG)
+	@! cmp -s $(GCC_ELF) $(KERNEL_ELF) || { \
+		echo "test-gcc-kernel: $(GCC_ELF) is the default image, not the one gcc builds" >&2; exit 1; }
 	$(MAKE) KERNEL_ELF=$(GCC_ELF) KERNEL_IMG=$(GCC_IMG) $(KERNEL_TESTS)
+
+LOCK_TESTS := $(KERNEL_TESTS)
+
+# The kernel is the witness build or the target stops: it is asked for a
+# symbol of the witness before (one the kernel calls, so the compiler keeps
+# it), and it is the same file after, for a rule that wrote another kernel
+# over it under the suites would have them run that one.
+test-lockorder: build-lockorder
+	@$(CROSS_COMPILE)nm $(LOCKORDER_ELF) | grep -q ' lo_check_swtch$$' || { \
+		echo "test-lockorder: $(LOCKORDER_ELF) does not have the witness in it" >&2; exit 1; }
+	@set -e; before=$$(md5sum < $(LOCKORDER_ELF)); \
+	echo "test-lockorder: the suites run $(LOCKORDER_ELF), md5 $$before"; \
+	$(MAKE) KERNEL_ELF=$(LOCKORDER_ELF) KERNEL_IMG=$(LOCKORDER_IMG) $(LOCK_TESTS); \
+	[ "$$before" = "$$(md5sum < $(LOCKORDER_ELF))" ] || { \
+		echo "test-lockorder: $(LOCKORDER_ELF) was written over while the suites ran: they did not all run the witness" >&2; \
+		exit 1; }
 
 # The claim itself.  The default image carries the tree in /src, the tools
 # in /bin and the runtime objects in /lib/mcc.  Booted with a disk, it runs

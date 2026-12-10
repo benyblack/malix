@@ -39,6 +39,10 @@ struct vfs_ops {
     int     (*create)(struct vfs_mount *mnt, const char *relpath, uint32_t type,
                       uint32_t mode, struct inode **out);
     int     (*unlink)(struct vfs_mount *mnt, const char *relpath);
+    /* rename(2) inside one mount: OLDREL is let go and NEWREL names its
+     * inode, in place of what NEWREL named.  Without it, or across two
+     * mounts, a rename is not done. */
+    int     (*rename)(struct vfs_mount *mnt, const char *oldrel, const char *newrel);
     ssize_t (*read)(struct inode *in, uint32_t off, void *dst, size_t len);
     ssize_t (*write)(struct inode *in, uint32_t off, const void *src, size_t len);
     int     (*truncate)(struct inode *in, uint32_t size);
@@ -50,6 +54,10 @@ struct vfs_ops {
     int     (*chmod)(struct inode *in, uint32_t mode);
     int     (*utime)(struct inode *in, uint64_t mtime_ns);
     void    (*release)(struct inode *in); /* optional cleanup for transient/ephemeral inodes */
+    /* What an inode let go of its name still holds goes now, though it is
+     * held: for when the machine stops with a descriptor, a mapping or a
+     * working directory still on a file deleted before. */
+    void    (*discard)(struct inode *in);
     bool    readonly; /* mutating ops are NULL and fail with -EROFS (not -EPERM) */
 };
 
@@ -78,6 +86,10 @@ struct inode {
     struct inode     *next_sibling;
     struct vfs_mount *mount;      /* Non-NULL for mounted filesystem inodes */
     char             *relpath;    /* Relative path within mount */
+    struct inode     *mnt_prev;   /* the mounted filesystems' inodes in one
+                                   * list: a rename gives those under its old
+                                   * name the new one */
+    struct inode     *mnt_next;
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
     uint32_t          mode;       /* permission bits, 07777; recorded and told, not enforced */
@@ -124,6 +136,14 @@ int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t m
 struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
 void          fs_inode_put(struct inode *in);
+/* The inodes held of the file INO of MNT are let go of their name, as an
+ * unlink lets a file go and a rename does of what was under the new name.
+ * Each is marked, and release lets go of what it holds when the last of them
+ * does.  How many are held.  fs_lock held. */
+int           fs_mount_inodes_detached(struct vfs_mount *mnt, uint32_t ino);
+/* What the files let go of their names still hold goes now: before the
+ * machine stops, as no holder will let go of its inode. */
+void          fs_let_go_of_detached(void);
 struct inode *fs_resolve(struct inode *cwd, const char *path);
 /* Like fs_resolve but the last name of the path is not followed through a
  * symlink: the FT_LNK inode itself is returned. */
@@ -155,8 +175,11 @@ int           fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns);
 int           fs_fchmod(struct file *f, uint32_t mode);
 int           fs_futime(struct file *f, uint64_t mtime_ns);
 int           fs_unlink(struct inode *cwd, const char *path);
-/* rename(2): ramfs only; mounted filesystems return -ENOSYS */
-int           fs_rename(struct inode *cwd, const char *oldpath, const char *newpath);
+/* rename(2): each name from its own directory.  Both in the kernel's tree
+ * of files in RAM, or both in one mounted filesystem that renames; a name
+ * in one and a name in the other is -EXDEV. */
+int           fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
+                        const char *newpath);
 int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
 int           fs_truncate_inode(struct inode *in, uint32_t size);
 uint64_t      inode_mtime_ns(struct inode *in);

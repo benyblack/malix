@@ -144,6 +144,10 @@ struct ext2_fs {
     uint32_t bgdt_block;
     bool     has_filetype;
     bool     mounted;
+    /* A bit for each block: the block was given to a file and its page was
+     * not written back since.  Made when the filesystem is mounted, and NULL
+     * when there was no room: then a fill reads a block as it is. */
+    uint8_t *fresh_bits;
 };
 
 static struct ext2_fs ext2_state;
@@ -326,10 +330,38 @@ static uint32_t ext2_alloc_block_u(struct ext2_fs *fs) {
     return 0;
 }
 
+/* A block the filesystem has just given a file holds, on the disk, what an
+ * earlier file left in it: the data written to it is in the page cache until
+ * the page is written back.  The block's number reaches the disk before that
+ * (at once, for a block beyond a file's twelfth), so a fill of the page made
+ * in between read the block: the mapper of a hole being written read the
+ * whole page as the bytes of a file deleted before.  Such a block has its
+ * bit here, from being given to being written back or given up, and a fill
+ * of a page leaves it zeros and does not read it.
+ *
+ * Called with ext2_io_lock held. */
+static void set_fresh(struct ext2_fs *fs, uint32_t blk, bool fresh) {
+    if (!fs->fresh_bits || blk >= fs->sb.s_blocks_count) {
+        return;
+    }
+    uint8_t mask = (uint8_t)(1U << (blk & 7U));
+    if (fresh) {
+        fs->fresh_bits[blk >> 3] |= mask;
+    } else {
+        fs->fresh_bits[blk >> 3] &= (uint8_t)~mask;
+    }
+}
+
+static bool is_fresh(const struct ext2_fs *fs, uint32_t blk) {
+    return fs->fresh_bits && blk < fs->sb.s_blocks_count &&
+           (fs->fresh_bits[blk >> 3] & (1U << (blk & 7U))) != 0;
+}
+
 static void ext2_free_block_u(struct ext2_fs *fs, uint32_t blk) {
     if (blk < fs->sb.s_first_data_block || blk >= fs->sb.s_blocks_count) {
         return;
     }
+    set_fresh(fs, blk, false);
     uint32_t rel = blk - fs->sb.s_first_data_block;
     uint32_t g   = rel / fs->sb.s_blocks_per_group;
     uint32_t bit = rel % fs->sb.s_blocks_per_group;
@@ -493,6 +525,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             di->i_block[lblock] = blk;
             di->i_blocks += fs->sectors_per_block;
             *newly_alloc = true;
+            set_fresh(fs, blk, true);
         }
         return di->i_block[lblock];
     }
@@ -528,6 +561,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             }
             di->i_blocks += fs->sectors_per_block;
             *newly_alloc = true;
+            set_fresh(fs, blk, true);
         }
         return ptrs[lblock];
     }
@@ -588,6 +622,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             }
             di->i_blocks += fs->sectors_per_block;
             *newly_alloc = true;
+            set_fresh(fs, blk, true);
         }
         return ptrs[i2];
     }
@@ -595,52 +630,111 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
     return 0;
 }
 
-static void ext2_free_all_blocks_u(struct ext2_fs *fs, struct ext2_inode *di) {
-    uint32_t ppb = fs->ptrs_per_block;
+/* The data blocks behind the indirect block INDBLK go, and the block with
+ * them: how many blocks went, that one among them.  (ext2_io_lock held.) */
+static uint32_t ext2_free_ind_u(struct ext2_fs *fs, uint32_t ind_blk) {
+    uint32_t gone = 1;
+    if (ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
+        const uint32_t *ptrs = (const uint32_t *)ind_buf;
+        for (uint32_t i = 0; i < fs->ptrs_per_block; i++) {
+            if (ptrs[i] != 0) {
+                ext2_free_block_u(fs, ptrs[i]);
+                gone++;
+            }
+        }
+    }
+    ext2_free_block_u(fs, ind_blk);
+    return gone;
+}
 
-    for (uint32_t i = 0; i < EXT2_NDIR_BLOCKS; i++) {
+/* The blocks of the file from its block FROM on go, and with them an
+ * indirect block that has nothing left to point at.  What the inode counts
+ * goes with them.  (ext2_io_lock held; bmap_buf is not touched before the
+ * first free.) */
+static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, uint64_t from) {
+    uint32_t ppb = fs->ptrs_per_block;
+    uint32_t gone = 0;
+
+    for (uint32_t i = from < EXT2_NDIR_BLOCKS ? (uint32_t)from : EXT2_NDIR_BLOCKS;
+         i < EXT2_NDIR_BLOCKS; i++) {
         if (di->i_block[i] != 0) {
             ext2_free_block_u(fs, di->i_block[i]);
             di->i_block[i] = 0;
+            gone++;
         }
     }
 
-    if (di->i_block[EXT2_IND_BLOCK] != 0) {
-        uint32_t ind_blk = di->i_block[EXT2_IND_BLOCK];
-        if (ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
-            const uint32_t *ptrs = (const uint32_t *)ind_buf;
-            for (uint32_t i = 0; i < ppb; i++) {
+    /* the blocks behind the single indirect block: the file's twelfth on */
+    uint32_t ind_blk = di->i_block[EXT2_IND_BLOCK];
+    if (ind_blk != 0) {
+        uint64_t first = from > EXT2_NDIR_BLOCKS ? from - EXT2_NDIR_BLOCKS : 0;
+        if (first == 0) {
+            gone += ext2_free_ind_u(fs, ind_blk);
+            di->i_block[EXT2_IND_BLOCK] = 0;
+        } else if (first < ppb && ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
+            uint32_t *ptrs = (uint32_t *)ind_buf;
+            for (uint64_t i = first; i < ppb; i++) {
                 if (ptrs[i] != 0) {
                     ext2_free_block_u(fs, ptrs[i]);
+                    ptrs[i] = 0;
+                    gone++;
                 }
             }
+            ext2_write_block_u(fs, ind_blk, ind_buf);
         }
-        ext2_free_block_u(fs, ind_blk);
-        di->i_block[EXT2_IND_BLOCK] = 0;
     }
 
-    if (di->i_block[EXT2_DIND_BLOCK] != 0) {
-        uint32_t dind_blk = di->i_block[EXT2_DIND_BLOCK];
-        if (ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
-            const uint32_t *dptrs = (const uint32_t *)dind_buf;
-            for (uint32_t i = 0; i < ppb; i++) {
-                if (dptrs[i] != 0) {
-                    if (ext2_read_block_u(fs, dptrs[i], ind_buf) == 0) {
-                        const uint32_t *ptrs = (const uint32_t *)ind_buf;
-                        for (uint32_t j = 0; j < ppb; j++) {
-                            if (ptrs[j] != 0) {
-                                ext2_free_block_u(fs, ptrs[j]);
-                            }
+    /* the blocks behind the double indirect block: the file's (12 + ppb)th
+     * on, behind indirect blocks of its own */
+    uint32_t dind_blk = di->i_block[EXT2_DIND_BLOCK];
+    if (dind_blk != 0) {
+        uint64_t base = EXT2_NDIR_BLOCKS + ppb;
+        if (from <= base) {
+            if (ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
+                const uint32_t *dptrs = (const uint32_t *)dind_buf;
+                for (uint32_t i = 0; i < ppb; i++) {
+                    if (dptrs[i] != 0) {
+                        gone += ext2_free_ind_u(fs, dptrs[i]);
+                    }
+                }
+            }
+            ext2_free_block_u(fs, dind_blk);
+            gone++;
+            di->i_block[EXT2_DIND_BLOCK] = 0;
+        } else if (from < base + (uint64_t)ppb * ppb &&
+                   ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
+            uint32_t *dptrs = (uint32_t *)dind_buf;
+            uint64_t d = from - base;
+            for (uint64_t i = d / ppb; i < ppb; i++) {
+                uint64_t first = i * ppb >= d ? 0 : d - i * ppb;
+                if (dptrs[i] == 0) {
+                    continue;
+                }
+                if (first == 0) {
+                    gone += ext2_free_ind_u(fs, dptrs[i]);
+                    dptrs[i] = 0;
+                } else if (ext2_read_block_u(fs, dptrs[i], ind_buf) == 0) {
+                    uint32_t *ptrs = (uint32_t *)ind_buf;
+                    for (uint64_t j = first; j < ppb; j++) {
+                        if (ptrs[j] != 0) {
+                            ext2_free_block_u(fs, ptrs[j]);
+                            ptrs[j] = 0;
+                            gone++;
                         }
                     }
-                    ext2_free_block_u(fs, dptrs[i]);
+                    ext2_write_block_u(fs, dptrs[i], ind_buf);
                 }
             }
+            ext2_write_block_u(fs, dind_blk, dind_buf);
         }
-        ext2_free_block_u(fs, dind_blk);
-        di->i_block[EXT2_DIND_BLOCK] = 0;
     }
 
+    uint32_t count = gone * fs->sectors_per_block;
+    di->i_blocks = di->i_blocks > count ? di->i_blocks - count : 0;
+}
+
+static void ext2_free_all_blocks_u(struct ext2_fs *fs, struct ext2_inode *di) {
+    ext2_free_blocks_from_u(fs, di, 0);
     di->i_blocks = 0;
 }
 
@@ -814,6 +908,7 @@ static int ext2_dir_add_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext2_i
     if (rc < 0) {
         return rc;
     }
+    set_fresh(fs, new_pblk, false); /* the disk has the block's first entry */
 
     parent_di->i_size = (num_blocks + 1U) * fs->block_size;
     return ext2_write_inode_u(fs, parent_ino, parent_di, false);
@@ -862,6 +957,74 @@ static int ext2_dir_remove_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext
         }
     }
     return -ENOENT;
+}
+
+/* The type a directory entry keeps for an inode: a file's, a directory's,
+ * or none where the filesystem has no others */
+static uint8_t ext2_dir_type_of(const struct ext2_inode *di) {
+    uint16_t fmt = di->i_mode & EXT2_S_IFMT;
+    if (fmt == EXT2_S_IFDIR) {
+        return EXT2_FT_DIR;
+    }
+    if (fmt == EXT2_S_IFREG) {
+        return EXT2_FT_REG_FILE;
+    }
+    return EXT2_FT_UNKNOWN;
+}
+
+/* The inode a directory's ".." names is set to PARENT.  A directory is made
+ * with "." and ".." first, so the first block has it. */
+static int ext2_dir_set_dotdot_u(const struct ext2_fs *fs, const struct ext2_inode *dir_di,
+                                 uint32_t parent) {
+    uint32_t pblk = ext2_get_block_u(fs, dir_di, 0);
+    if (pblk == 0) {
+        return -EIO;
+    }
+    int rc = ext2_read_block_u(fs, pblk, dir_buf);
+    if (rc < 0) {
+        return rc;
+    }
+    uint32_t off = 0;
+    while (off + 8U <= fs->block_size) {
+        struct ext2_dirent *de = (struct ext2_dirent *)(dir_buf + off);
+        if (de->rec_len < 8U || (de->rec_len & 3U) != 0U ||
+            off + de->rec_len > fs->block_size) {
+            break;
+        }
+        if (de->inode != 0 && de->name_len == 2U && de->name[0] == '.' && de->name[1] == '.') {
+            de->inode = parent;
+            return ext2_write_block_u(fs, pblk, dir_buf);
+        }
+        off += de->rec_len;
+    }
+    return -EIO;
+}
+
+/* Whether DIR is ANCESTOR or lies under it, by the ".." of each up to the
+ * root.  A directory that cannot be read counts as under: the caller is
+ * about to move ANCESTOR, and will not put it below a place it cannot see
+ * the end of. */
+static bool ext2_dir_is_under_u(const struct ext2_fs *fs, uint32_t dir, uint32_t ancestor) {
+    uint32_t cur = dir;
+    for (int depth = 0; depth < 64; depth++) {
+        if (cur == ancestor) {
+            return true;
+        }
+        if (cur == EXT2_ROOT_INO) {
+            return false;
+        }
+        struct ext2_inode di;
+        uint32_t up = 0;
+        if (ext2_read_inode_u(fs, cur, &di) < 0 ||
+            ext2_dir_find_u(fs, &di, "..", 2U, &up) < 0) {
+            return true;
+        }
+        if (up == 0 || up == cur) {
+            return false;
+        }
+        cur = up;
+    }
+    return true;
 }
 
 /* --- Path walking --- */
@@ -1158,6 +1321,49 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
     return 0;
 }
 
+/* The blocks, the number and the pages of the inode INO go: it is nobody's.
+ * A directory when IS_DIR.  DI is the inode as the disk has it, read there
+ * when NULL.  (ext2_io_lock held.) */
+static int ext2_inode_free_u(struct vfs_mount *mnt, uint32_t ino,
+                             struct ext2_inode *di, bool is_dir) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    struct ext2_inode read;
+    if (!di) {
+        int rc = ext2_read_inode_u(fs, ino, &read);
+        if (rc < 0) {
+            return rc;
+        }
+        di = &read;
+    }
+    ext2_free_all_blocks_u(fs, di);
+    memset(di, 0, sizeof(*di));
+    int rc = ext2_write_inode_u(fs, ino, di, false);
+    if (rc < 0) {
+        return rc;
+    }
+    ext2_free_inode_u(fs, ino, is_dir);
+    struct pc_key key = { mnt, ino };
+    pagecache_invalidate(key);
+    return 0;
+}
+
+/* An unlink lets the file go, and a rename does of what was under the new
+ * name: the inode INO, a directory when IS_DIR, which DI is as the disk has
+ * it.  An open descriptor, a mapping or a working directory may hold the
+ * inode, and then its blocks and its number wait for the last of them: till
+ * then it is a file deleted on the disk, with no name, and it reads and
+ * writes on.  (ext2_io_lock held.) */
+static int ext2_inode_let_go_u(struct vfs_mount *mnt, uint32_t ino,
+                               struct ext2_inode *di, bool is_dir) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (fs_mount_inodes_detached(mnt, ino) > 0) {
+        di->i_links_count = 0;
+        di->i_dtime = (uint32_t)timer_walltime_s();
+        return ext2_write_inode_u(fs, ino, di, false);
+    }
+    return ext2_inode_free_u(mnt, ino, di, is_dir);
+}
+
 static int ext2_unlink_l(struct vfs_mount *mnt, const char *relpath) {
 
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
@@ -1212,15 +1418,143 @@ static int ext2_unlink_l(struct vfs_mount *mnt, const char *relpath) {
         }
     }
 
-    ext2_free_all_blocks_u(fs, &target_di);
-    memset(&target_di, 0, sizeof(target_di));
-    ext2_write_inode_u(fs, target_ino, &target_di, false);
-    ext2_free_inode_u(fs, target_ino, is_dir);
-    {
-        struct pc_key key = { mnt, target_ino };
-        pagecache_invalidate(key);
+    return ext2_inode_let_go_u(mnt, target_ino, &target_di, is_dir);
+}
+
+/* rename(2): the file or directory OLDREL names is named NEWREL from now on,
+ * in place of what NEWREL named.  What was under the new name is let go as
+ * an unlink lets go a file: an empty directory too, and a directory only
+ * over a directory, a file only over a file.  A directory that changes
+ * parent keeps ".." right, and each parent's count.  The old entry is taken
+ * out after the new one is in, so a look in between finds the inode twice
+ * and never not at all.  When there is no room for the new name in its
+ * directory, the rename fails with what was under that name already gone. */
+static int ext2_rename_l(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (!fs || !fs->mounted) {
+        return -EIO;
     }
-    return 0;
+
+    uint32_t old_parent = 0;
+    uint32_t new_parent = 0;
+    char old_leaf[NAME_MAX];
+    char new_leaf[NAME_MAX];
+    int rc = ext2_resolve_parent(fs, oldrel, &old_parent, old_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = ext2_resolve_parent(fs, newrel, &new_parent, new_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+
+    struct ext2_inode old_pdi;
+    rc = ext2_read_inode_u(fs, old_parent, &old_pdi);
+    if (rc < 0) {
+        return rc;
+    }
+    uint32_t src_ino = 0;
+    rc = ext2_dir_find_u(fs, &old_pdi, old_leaf, strlen(old_leaf), &src_ino);
+    if (rc < 0) {
+        return rc;
+    }
+    if (src_ino == EXT2_ROOT_INO) {
+        return -EBUSY;
+    }
+    struct ext2_inode src_di;
+    rc = ext2_read_inode_u(fs, src_ino, &src_di);
+    if (rc < 0) {
+        return rc;
+    }
+    bool src_dir = ((src_di.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
+    bool same_parent = (old_parent == new_parent);
+    if (same_parent && strcmp(old_leaf, new_leaf) == 0) {
+        return 0; /* the same entry: nothing to do */
+    }
+
+    /* The new name's parent: the old one's inode when both names are in one
+     * directory, so that what one change makes the other sees */
+    struct ext2_inode new_pdi;
+    struct ext2_inode *npdi = &old_pdi;
+    if (!same_parent) {
+        rc = ext2_read_inode_u(fs, new_parent, &new_pdi);
+        if (rc < 0) {
+            return rc;
+        }
+        npdi = &new_pdi;
+    }
+    if (src_dir && ext2_dir_is_under_u(fs, new_parent, src_ino)) {
+        return -EINVAL; /* a directory does not go under itself */
+    }
+
+    uint32_t dst_ino = 0;
+    if (ext2_dir_find_u(fs, npdi, new_leaf, strlen(new_leaf), &dst_ino) == 0) {
+        struct ext2_inode dst_di;
+        rc = ext2_read_inode_u(fs, dst_ino, &dst_di);
+        if (rc < 0) {
+            return rc;
+        }
+        bool dst_dir = ((dst_di.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
+        if (dst_dir && !src_dir) {
+            return -EISDIR;
+        }
+        if (!dst_dir && src_dir) {
+            return -ENOTDIR;
+        }
+        if (dst_dir && !ext2_dir_is_empty_u(fs, &dst_di)) {
+            return -ENOTEMPTY;
+        }
+        rc = ext2_dir_remove_u(fs, new_parent, npdi, new_leaf);
+        if (rc < 0) {
+            return rc;
+        }
+        if (dst_dir && npdi->i_links_count > 0) {
+            npdi->i_links_count--; /* its ".." named the parent */
+        }
+        rc = ext2_inode_let_go_u(mnt, dst_ino, &dst_di, dst_dir);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+
+    uint32_t now = (uint32_t)timer_walltime_s();
+    rc = ext2_dir_add_u(fs, new_parent, npdi, new_leaf, src_ino,
+                        ext2_dir_type_of(&src_di));
+    if (rc < 0) {
+        return rc;
+    }
+    rc = ext2_dir_remove_u(fs, old_parent, &old_pdi, old_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+    if (src_dir && !same_parent) {
+        rc = ext2_dir_set_dotdot_u(fs, &src_di, new_parent);
+        if (rc < 0) {
+            return rc;
+        }
+        if (old_pdi.i_links_count > 0) {
+            old_pdi.i_links_count--;
+        }
+        npdi->i_links_count++; /* the directory's ".." names it now */
+    }
+
+    src_di.i_ctime = now;
+    old_pdi.i_mtime = now;
+    old_pdi.i_ctime = now;
+    npdi->i_mtime = now;
+    npdi->i_ctime = now;
+    rc = ext2_write_inode_u(fs, src_ino, &src_di, false);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = ext2_write_inode_u(fs, old_parent, &old_pdi, false);
+    if (rc < 0) {
+        return rc;
+    }
+    if (same_parent) {
+        return 0; /* the one parent's inode is written */
+    }
+    return ext2_write_inode_u(fs, new_parent, &new_pdi, false);
 }
 
 /* Page-cache fill callback: read one 4 KiB page of file data (blocks beyond
@@ -1240,6 +1574,17 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
         return rc;
     }
 
+    /* A page that lies whole beyond the end of the file is not the file's.  A
+     * reader that asks for one saw the file's size before a cut came, and is
+     * told: the zeros of a page the file no longer has are not put in the
+     * cache as its page.  (They were, and a mapping made when the file was
+     * whole read them.)  A write is given the page of zeros, and makes from it
+     * the file's page. */
+    if (di.i_size <= (uint64_t)pgidx * PAGE_SIZE) {
+        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        return PC_PAGE_GONE;
+    }
+
     memset(page_va, 0, PAGE_SIZE);
     uint32_t blocks_per_page = PAGE_SIZE / fs->block_size;
     int err = 0;
@@ -1249,10 +1594,25 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
         if (pblk == 0) {
             continue; /* hole reads as zeros */
         }
+        if (is_fresh(fs, pblk)) {
+            /* Given to the file and not written back: the data is in the page
+             * cache, and the disk holds what an earlier file left. */
+            continue;
+        }
         rc = ext2_read_block_u(fs, pblk, (uint8_t *)page_va + i * fs->block_size);
         if (rc < 0) {
             err = rc;
             break;
+        }
+    }
+    /* What lies past the end of the file on the page reads as zeros, as it
+     * does on Linux: a block may hold what an earlier, longer file left */
+    if (err == 0) {
+        uint64_t page_end = ((uint64_t)pgidx + 1U) * PAGE_SIZE;
+        if (di.i_size < page_end) {
+            uint32_t from = di.i_size > pgidx * PAGE_SIZE
+                                ? (uint32_t)(di.i_size - pgidx * PAGE_SIZE) : 0U;
+            memset((uint8_t *)page_va + from, 0, PAGE_SIZE - from);
         }
     }
     spin_unlock_irqrestore(&ext2_io_lock, daif);
@@ -1260,16 +1620,30 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
 }
 
 /* Page-cache writeback callback: write one dirty 4 KiB page through the
- * block map.  Called with no locks held by the page cache.  A dirty page that
- * starts at or beyond the current EOF extends the file to the page end
- * (documented MAP_SHARED beyond-EOF behaviour). */
+ * block map.  The page cache holds no lock when it calls, and the page it
+ * hands over holds nothing of the file's: between its taking the page and
+ * this, the file may have been cut, or let go of its name and its number
+ * given to another file.  A file is cut and let go of under ext2_io_lock, so
+ * under it the page is asked for again, and is written only if it is still
+ * the file's page.  (A writeback that did not ask wrote an old page of a
+ * file cut to nothing back into it, and made it two pages of a hole.)  The
+ * file's size is not touched: a write says it a moment after it makes its
+ * page dirty, and the page may be flushed in that moment.  Nor are a file's
+ * first twelve blocks, which a write keeps in its own copy of the inode till
+ * it is done: a page flushed in between has no block on the disk yet, and is
+ * left dirty (-EAGAIN) for the flush after the write. */
 static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
                                void *page_va) {
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
     if (!fs || !fs->mounted) {
         return -EIO;
     }
+    struct pc_key key = { mnt, ino };
     uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    if (!pagecache_page_is_current(key, pgidx, page_va)) {
+        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        return 0;
+    }
     struct ext2_inode di;
     int rc = ext2_read_inode_u(fs, ino, &di);
     if (rc < 0) {
@@ -1279,28 +1653,26 @@ static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgi
 
     uint32_t blocks_per_page = PAGE_SIZE / fs->block_size;
     int err = 0;
+    bool placed = false; /* a block of the page is on the disk */
     for (uint32_t i = 0; i < blocks_per_page; i++) {
         uint32_t lblock = pgidx * blocks_per_page + i;
         uint32_t pblk = ext2_get_block_u(fs, &di, lblock);
         if (pblk == 0) {
             continue; /* never allocated: leave as a hole */
         }
+        placed = true;
         rc = ext2_write_block_u(fs, pblk, (const uint8_t *)page_va + i * fs->block_size);
         if (rc < 0) {
             err = rc;
             break;
         }
+        set_fresh(fs, pblk, false); /* the disk has the file's bytes now */
     }
 
-    uint64_t page_start = (uint64_t)pgidx * PAGE_SIZE;
-    if (err == 0 && page_start >= di.i_size) {
-        di.i_size = page_start + PAGE_SIZE;
-        rc = ext2_write_inode_u(fs, ino, &di, false);
-        if (rc < 0) {
-            err = rc;
-        }
-    }
     spin_unlock_irqrestore(&ext2_io_lock, daif);
+    if (err == 0 && !placed) {
+        return -EAGAIN;
+    }
     return err;
 }
 
@@ -1338,8 +1710,15 @@ static ssize_t ext2_read(struct inode *in, uint32_t off, void *dst, size_t len) 
             chunk = len - done;
         }
 
-        void *pg = pagecache_get_page(key, pgidx, true);
+        /* A page the file has no longer is the end of what is to be read.
+         * (A cut cannot come while a read goes on: both hold fs_lock.  The
+         * page cache answers so to any caller, and this is what it means.) */
+        bool gone = false;
+        void *pg = pagecache_get_page(key, pgidx, true, &gone);
         if (!pg) {
+            if (gone) {
+                return (ssize_t)done;
+            }
             return done > 0 ? (ssize_t)done : -EIO;
         }
         memcpy(d + done, (uint8_t *)pg + poff, chunk);
@@ -1400,7 +1779,11 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
          * takes ext2_io_lock itself on a fill miss). */
         spin_unlock_irqrestore(&ext2_io_lock, daif);
 
-        void *pg = pagecache_get_page(key, pos / PAGE_SIZE, true);
+        /* A hole filled with a block of the file's own: the page goes into the
+         * cache as zeros, and is not handed out as the file's until the bytes
+         * are in it. */
+        void *pg = newly_alloc ? pagecache_get_page_to_write(key, pos / PAGE_SIZE)
+                               : pagecache_get_page(key, pos / PAGE_SIZE, true, NULL);
         if (!pg) {
             return done > 0 ? (ssize_t)done : -ENOMEM;
         }
@@ -1411,6 +1794,9 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
         }
         memcpy((uint8_t *)pg + (pos % PAGE_SIZE), s + done, chunk);
         pagecache_mark_dirty(pg);
+        if (newly_alloc) {
+            pagecache_filled(pg);
+        }
         pagecache_put_page(pg);
 
         daif = spin_lock_irqsave(&ext2_io_lock);
@@ -1453,13 +1839,32 @@ static int ext2_truncate_l(struct inode *in, uint32_t size) {
         return -EISDIR;
     }
 
+    struct pc_key key = { in->mount, in->ino };
     if (size == 0) {
         ext2_free_all_blocks_u(fs, &di);
         di.i_size   = 0;
         di.i_blocks = 0;
         /* Drop cached pages: dirty data beyond the new EOF is discarded */
-        struct pc_key key = { in->mount, in->ino };
         pagecache_invalidate(key);
+    } else if (size < di.i_size) {
+        /* What lies past the new end goes: the blocks after the one the new
+         * end lies in, and in that one, from the end on.  (It was only the
+         * size that changed: the blocks and the pages stayed, and a file made
+         * longer again read what it had before.)  The disk's tail is zeros
+         * first, whatever the cache has: a page filled in the meantime has
+         * them, and the page in the cache is written back over it. */
+        uint32_t last = (size - 1U) / fs->block_size;
+        uint32_t off = size % fs->block_size;
+        if (off != 0) {
+            uint32_t pblk = ext2_get_block_u(fs, &di, last);
+            if (pblk != 0 && ext2_read_block_u(fs, pblk, bmap_buf) == 0) {
+                memset(bmap_buf + off, 0, fs->block_size - off);
+                ext2_write_block_u(fs, pblk, bmap_buf);
+            }
+        }
+        ext2_free_blocks_from_u(fs, &di, (uint64_t)last + 1U);
+        pagecache_zero_from(key, size);
+        di.i_size = size;
     } else {
         di.i_size = size;
     }
@@ -1586,8 +1991,25 @@ static void ext2_release(struct inode *in) {
     if (!in) {
         return;
     }
+    if (in->unlinked) {
+        /* the last to hold a file let go of its name: what it holds goes now */
+        uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+        ext2_inode_free_u(in->mount, in->ino, NULL, in->type == FT_DIR);
+        spin_unlock_irqrestore(&ext2_io_lock, daif);
+    }
     /* in->fs_priv points to static ext2_state; do not free it */
     kfree(in);
+}
+
+/* What an inode let go of its name still holds goes now, though it is held:
+ * the machine is stopping */
+static void ext2_discard(struct inode *in) {
+    if (!in) {
+        return;
+    }
+    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    ext2_inode_free_u(in->mount, in->ino, NULL, in->type == FT_DIR);
+    spin_unlock_irqrestore(&ext2_io_lock, daif);
 }
 
 
@@ -1631,6 +2053,13 @@ static int ext2_unlink(struct vfs_mount *mnt, const char *relpath) {
     return rc;
 }
 
+static int ext2_rename(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
+    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    int rc = ext2_rename_l(mnt, oldrel, newrel);
+    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    return rc;
+}
+
 static int ext2_truncate(struct inode *in, uint32_t size) {
     uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
     int rc = ext2_truncate_l(in, size);
@@ -1657,6 +2086,7 @@ static const struct vfs_ops ext2_ops = {
     .lookup   = ext2_lookup,
     .create   = ext2_create,
     .unlink   = ext2_unlink,
+    .rename   = ext2_rename,
     .read     = ext2_read,
     .write    = ext2_write,
     .truncate = ext2_truncate,
@@ -1665,6 +2095,7 @@ static const struct vfs_ops ext2_ops = {
     .chmod    = ext2_chmod,
     .utime    = ext2_utime,
     .release  = ext2_release,
+    .discard  = ext2_discard,
 };
 
 /* Pick the block device whose superblock (byte offset 1024 into the device)
@@ -1754,6 +2185,14 @@ void ext2_init(void) {
     if (ext2_state.num_groups == 0 || ext2_state.sb.s_inodes_per_group == 0) {
         kprintf("[ext2] invalid filesystem geometry\n");
         return;
+    }
+
+    /* The bits are had now, before any file is written, and kept: a page
+     * taken while the system runs would be a page the free count loses */
+    ext2_state.fresh_bits = kzalloc((ext2_state.sb.s_blocks_count + 7U) / 8U);
+    if (!ext2_state.fresh_bits) {
+        kprintf("[ext2] no room for the bits of the blocks just given: "
+                "a page of such a block is read from the disk as it is\n");
     }
 
     ext2_state.mounted = true;

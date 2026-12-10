@@ -12,9 +12,15 @@ import tempfile
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 class QemuSession:
-    def __init__(self, cmd: list[str]) -> None:
+    def __init__(self, cmd: list[str], kernel_path: str | None = None) -> None:
+        self.kernel_path = kernel_path
+        self.gdb_port = qemu_hang.pick_gdb_port()
+        cmd = list(cmd) + qemu_hang.gdb_args(self.gdb_port)
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         self.proc = subprocess.Popen(
@@ -47,10 +53,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}"
-        )
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_path, proc=self.proc,
+        ))
 
     def send(self, line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -84,8 +91,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_path, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -279,7 +290,7 @@ def main() -> int:
         "-nographic",
         "-monitor", "none",
     ]
-    sess = QemuSession(cmd_default)
+    sess = QemuSession(cmd_default, kernel_path=img_path)
     try:
         print("[test-raspi4] Booting Malix on QEMU raspi4b (no -dtb, board defaults)...")
         boot = sess.read_until("malix:/# ", timeout=25.0)
@@ -340,7 +351,7 @@ def main() -> int:
             "-nographic",
             "-monitor", "none",
         ]
-        sess2 = QemuSession(cmd_dtb)
+        sess2 = QemuSession(cmd_dtb, kernel_path=img_path)
         try:
             print("[test-raspi4] Booting Malix on QEMU raspi4b with live BCM2711 -dtb + semihosting...")
             boot2 = sess2.read_until("malix:/# ", timeout=25.0)

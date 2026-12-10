@@ -25,6 +25,15 @@ struct inode;
 #define VMA_MAP_PRIVATE 0x02U /* writes break COW into a private anon page */
 #define VMA_STACK 0x04U       /* grows on demand; guard page below start */
 #define VMA_HEAP  0x08U       /* the brk heap: never merged with neighbours */
+#define VMA_TAIL_ZERO 0x10U    /* past the file data of the mapping, pages are
+                               * zeros: the BSS of a loaded segment.  A mapping
+                               * a program made gives SIGBUS there, when the
+                               * file has no page there (Linux) */
+
+/* What vm_handle_fault answers for a fault it left alone on purpose: the
+ * address is in a mapping of a file, but on a page the file does not have,
+ * it having been cut since the mapping was made.  The thread takes SIGBUS. */
+#define VM_FAULT_SIGBUS 1
 
 /* A VM area.  Areas are owned by their process and are only touched from that
  * process's own thread (syscall or its page faults), so no extra lock beyond

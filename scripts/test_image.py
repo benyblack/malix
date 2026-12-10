@@ -12,9 +12,15 @@ import tempfile
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 class QemuSession:
-    def __init__(self, cmd: list[str]) -> None:
+    def __init__(self, cmd: list[str], kernel_path: str | None = None) -> None:
+        self.kernel_path = kernel_path
+        self.gdb_port = qemu_hang.pick_gdb_port()
+        cmd = list(cmd) + qemu_hang.gdb_args(self.gdb_port)
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         self.proc = subprocess.Popen(
@@ -47,10 +53,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}"
-        )
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_path, proc=self.proc,
+        ))
 
     def send(self, line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -84,8 +91,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_path, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -122,7 +133,8 @@ def verify_image_header(img_path: str) -> None:
 
 def run_virt_boot(img_path: str, label: str, extra_machine: str = "",
                   expect_el: str = "entry=EL1", expect_psci: str = "psci=hvc",
-                  expect_reloc: str | None = None) -> None:
+                  expect_reloc: str | None = None,
+                  sym_path: str | None = None) -> None:
     machine = "virt,gic-version=2" + (f",{extra_machine}" if extra_machine else "")
     cmd = [
         "qemu-system-aarch64",
@@ -135,7 +147,7 @@ def run_virt_boot(img_path: str, label: str, extra_machine: str = "",
         "-monitor", "none",
         "-kernel", img_path,
     ]
-    sess = QemuSession(cmd)
+    sess = QemuSession(cmd, kernel_path=sym_path or img_path)
     try:
         print(f"[test-image] Booting {label}...")
         boot = sess.read_until("malix:/# ", timeout=20.0)
@@ -213,6 +225,7 @@ def main() -> int:
             expect_el="entry=EL1",
             expect_psci="psci=hvc",
             expect_reloc="relocated image 0x40080000 -> 0x40200000",
+            sym_path=img_path,
         )
     finally:
         if os.path.exists(reloc_path):

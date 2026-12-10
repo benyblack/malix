@@ -4,6 +4,7 @@
 #include "kprintf.h"
 #include "kstring.h"
 #include "spinlock.h"
+#include "timer.h"
 #include "virtio.h"
 
 #define VIRTIO_BLK_T_IN      0U
@@ -15,7 +16,14 @@
 #define VIRTIO_BLK_S_UNSUPP  2U
 
 #define BLK_BOUNCE_SECTORS   8U /* 4 KiB bounce buffer = 1 ext2 block */
-#define BLK_POLL_MAX_ITERS   10000000U
+
+/* How long one request waits for the device's answer.  The machine is often
+ * a machine on a machine, and when the host is busy the answer is late: a
+ * late answer is not a failed one.  (It was a count of polls, ten million,
+ * which is a third of a second on a machine under emulation.) */
+#define BLK_ANSWER_MS 10000ULL
+/* An answer that took longer than this is said on the console. */
+#define BLK_SLOW_MS   1000ULL
 
 struct virtio_blk_req {
     uint32_t type;
@@ -28,6 +36,10 @@ static struct virtio_dev    *blk_dev;
 static struct virtqueue      blk_vq;
 static uint64_t              blk_capacity;
 static bool                  blk_ready;
+/* A request was sent that the device never answered.  It is still the
+ * device's: were another sent, this one's answer would be taken for that
+ * one's, and its data for that one's data.  Nothing more is asked of it. */
+static bool                  blk_failed;
 
 /* Static DMA-safe buffers in direct-mapped kernel BSS */
 static struct virtio_blk_req blk_req_hdr __attribute__((aligned(64)));
@@ -57,6 +69,7 @@ int virtio_blk_init(void) {
     blk_dev      = NULL;
     blk_capacity = 0;
     blk_ready    = false;
+    blk_failed   = false;
 
     struct virtio_dev *dev = virtio_find_device(VIRTIO_DEV_BLK);
     if (!dev) {
@@ -109,6 +122,10 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
     size_t bytes = (size_t)count * VIRTIO_BLK_SECTOR_SIZE;
 
     uint64_t daif = spin_lock_irqsave(&blk_lock);
+    if (blk_failed) {
+        spin_unlock_irqrestore(&blk_lock, daif);
+        return -EIO;
+    }
 
     int d0 = virtq_alloc_desc(&blk_vq);
     int d1 = virtq_alloc_desc(&blk_vq);
@@ -151,27 +168,48 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
     bool completed = false;
     uint16_t used_id = 0;
     uint32_t used_len = 0;
-    for (uint32_t iter = 0; iter < BLK_POLL_MAX_ITERS; iter++) {
+    uint64_t t0 = timer_mono_ns();
+    for (;;) {
         blk_mb();
         if (virtq_poll_used(&blk_vq, &used_id, &used_len)) {
             completed = true;
             break;
         }
+        if (timer_mono_ns() - t0 >= BLK_ANSWER_MS * 1000000ULL) {
+            break;
+        }
     }
+    uint64_t took_ms = (timer_mono_ns() - t0) / 1000000ULL;
 
     (void)virtio_ack_irq(blk_dev);
 
-    virtq_free_chain(&blk_vq, (uint16_t)d0);
-
     blk_mb();
     uint8_t status = blk_status;
-    if (completed && status == VIRTIO_BLK_S_OK && !is_write) {
-        memcpy(buf, blk_bounce, bytes);
+    if (completed) {
+        virtq_free_chain(&blk_vq, (uint16_t)d0);
+        if (status == VIRTIO_BLK_S_OK && !is_write) {
+            memcpy(buf, blk_bounce, bytes);
+        }
+    } else {
+        /* The request stays the device's: its descriptors are not given out again. */
+        blk_failed = true;
     }
 
     spin_unlock_irqrestore(&blk_lock, daif);
 
-    if (!completed || status != VIRTIO_BLK_S_OK) {
+    if (!completed) {
+        kprintf("[virtio-blk] a %s of %u sectors at %lu had no answer in %lu ms: "
+                "nothing more is asked of the disk\n",
+                is_write ? "write" : "read", count, sector, took_ms);
+        return -EIO;
+    }
+    if (took_ms >= BLK_SLOW_MS) {
+        kprintf("[virtio-blk] a %s of %u sectors at %lu was answered after %lu ms\n",
+                is_write ? "write" : "read", count, sector, took_ms);
+    }
+    if (status != VIRTIO_BLK_S_OK) {
+        kprintf("[virtio-blk] a %s of %u sectors at %lu was refused (status %u)\n",
+                is_write ? "write" : "read", count, sector, status);
         return -EIO;
     }
     return 0;

@@ -26,12 +26,34 @@ struct pc_key {
 void     pagecache_init(void);
 void     pagecache_set_flush(struct vfs_mount *mnt, pc_flush_fn flush);
 
+/* What a fill callback answers when the file has no such page now: a page
+ * that lies whole beyond the end of a file that was cut.  Nothing goes into
+ * the cache for it. */
+#define PC_PAGE_GONE (-1024)
+
 /* Get a cache page reference.  On a miss with create=true the page is
  * allocated and filled: for persistent mounts via the registered fill callback
  * (see pagecache_set_fill), for ramfs by zeroing.  create=false returns NULL
- * when the page is not cached (readers of absent ramfs pages use zeros). */
-void    *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create);
+ * when the page is not cached (readers of absent ramfs pages use zeros).
+ *
+ * NULL comes back when the page could not be had, and GONE, which may be
+ * NULL, says when it is because the file has no such page now: a caller that
+ * looked at the file's size before, as a mapping's fault does, looked at the
+ * file as it was before a cut, and asks again.  (The zeros such a page was
+ * filled with were put into the cache as the file's page, and were read
+ * through a mapping made when the file was whole.) */
+void    *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create, bool *gone);
 void     pagecache_put_page(void *page_va);   /* drop one reference from get */
+
+/* The page of a file for a write that fills a hole in it with a block of the
+ * file's own: the page the cache has, or one put in the cache now, as zeros,
+ * where the file had none.  Such a page is marked as being made until the
+ * write has copied its bytes in and says so with pagecache_filled: until then
+ * it is not the file's, and a reader that meets it (pagecache_page_filling)
+ * asks the file's size again. */
+void    *pagecache_get_page_to_write(struct pc_key key, uint32_t pgidx);
+void     pagecache_filled(void *page_va);
+bool     pagecache_page_filling(void *page_va);
 /* Take one reference on a cached page identified by physical address (used by
  * fork: every user PTE mapping of a cache page holds exactly one ref) */
 void     pagecache_ref_pa(uint64_t pa);
@@ -43,12 +65,22 @@ int      pagecache_sync_page(void *page_va);  /* writeback one page if dirty */
 int      pagecache_sync_key(struct pc_key key);
 int      pagecache_sync_range(struct pc_key key, uint32_t first, uint32_t last);
 int      pagecache_flush_all(void);           /* poweroff/reboot path */
+/* Whether PAGE_VA is the page the cache holds now for the page PGIDX of the
+ * file: false when the file was cut or let go of its name since the page was
+ * handed out, and the cache has another page there, or none.  A filesystem
+ * asks before it writes a page back. */
+bool     pagecache_page_is_current(struct pc_key key, uint32_t pgidx, void *page_va);
 /* Syscall-driven periodic flush tick (~2 s dirty age) + clean-page eviction */
 void     pagecache_maybe_flush(void);
 
 /* Invalidate (drop, freeing clean unreferenced pages and discarding dirty
  * ones) every cached page of an inode: truncate + unlink paths. */
 void     pagecache_invalidate(struct pc_key key);
+/* A file was cut to FROM bytes.  The page the new end lies in keeps what it
+ * has of the file and is zeros from there to the page's end, to be written
+ * back; the pages after it are not the file's any more, and go as
+ * pagecache_invalidate sends them. */
+void     pagecache_zero_from(struct pc_key key, uint32_t from);
 /* Drop clean, cache-only (refcnt == 1) pages of a persistent inode: called on
  * close of the last file descriptor and on exec'ed-inode exit so MemFree
  * accounting returns to the pre-operation value. */

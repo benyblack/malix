@@ -18,9 +18,13 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import tty
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
 
 DISK = "/disk"
 BINUTILS = ["as", "ld", "objcopy", "readelf", "strip", "nm", "ar", "ranlib"]
@@ -200,7 +204,11 @@ def run(cmd, cwd=None):
 
 class QemuDiskSession:
     def __init__(self, kernel_elf: str, disk_img: str, mem_mb: int = 512,
-                 cmdline: str = "", ncpus: int = 1) -> None:
+                 cmdline: str = "", ncpus: int = 0) -> None:
+        if ncpus <= 0:
+            ncpus = qemu_hang.default_cpus()
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -212,6 +220,7 @@ class QemuDiskSession:
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-kernel", kernel_elf,
             "-drive", f"file={disk_img},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
@@ -244,9 +253,10 @@ class QemuDiskSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
-            f"Timed out or died waiting for {marker!r}.\n--- Last of what came ---\n{buf[-3000:]}\n"
-        )
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timed out or died waiting for {marker!r}.\n--- Last of what came ---\n{buf[-3000:]}\n",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def send(self, line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -274,7 +284,10 @@ class QemuDiskSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def close(self) -> None:
         if self.proc.poll() is None:

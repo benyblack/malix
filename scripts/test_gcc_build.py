@@ -19,9 +19,10 @@ to do.  The image and the ELF are copied to the disk with cp, read back on
 the host, compared to the host's to the byte, and the kernel Malix built
 boots through the smoke suite.
 
-The guest has three CPUs and builds with make -j3; on a four-core host under
-emulation the build takes about five minutes (where on one CPU it took eleven
-to twenty); on the native VM of Apple Silicon it takes two.
+The guest has four CPUs and builds with make -j3, as the build guests of CI
+do; on a four-core host under emulation the build takes from five to nine
+minutes (where on one CPU it took eleven to twenty); on the native VM of
+Apple Silicon it takes two.
 
 Runs inside the build container:  make test-gcc-build
   or directly:  python3 scripts/test_gcc_build.py <build/malix.elf>
@@ -100,10 +101,11 @@ def main() -> int:
         dt.make_disk(disk_img, parts, tree=[(src, "malix/" + rel) for src, rel in tree],
                      size_mib=1024)
 
-        # three CPUs and make -j3: the jobs of the Makefile are its compiles
-        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024, ncpus=3)
+        # four CPUs and make -j3, as the build guests of CI: the jobs of the
+        # Makefile are its compiles
+        sess = dt.QemuDiskSession(kernel_elf, disk_img, mem_mb=1024)
         print("[test-gcc-build] Booting Malix with the toolchain and its own sources on the "
-              "disk (3 CPUs)...", flush=True)
+              "disk (4 CPUs)...", flush=True)
         boot = sess.read_until("malix:/# ", timeout=20.0)
         assert "[ext2]" in boot, f"The disk was not mounted:\n{boot}"
         sess.check_kernel_log("the boot")

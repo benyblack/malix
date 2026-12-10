@@ -8,6 +8,7 @@
 #include "proc.h"
 #include "psci.h"
 #include "syscall.h"
+#include "smp.h"
 #include "timer.h"
 #include "uart.h"
 #include "virtio.h"
@@ -48,6 +49,10 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         }
         proc_check_signals(tf);
         proc_check_kstack(p);
+        /* a process was woken while this one was in the kernel: it runs now */
+        if (smp_cpu()->need_resched) {
+            proc_yield();
+        }
         return;
     }
 
@@ -60,8 +65,18 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         bool permission = (dfsc >= 0x0CU && dfsc <= 0x0FU);
         if (translation || permission) {
             struct proc *p = proc_current();
-            if (p && vm_handle_fault(p, far, is_write, false) == 0) {
-                return;
+            if (p) {
+                int rc = vm_handle_fault(p, far, is_write, false);
+                if (rc == 0) {
+                    return;
+                }
+                if (rc == VM_FAULT_SIGBUS) {
+                    /* a page of a file that the file no longer has: the
+                     * thread's own fault, and SIGBUS */
+                    proc_force_sig(p, SIGBUS);
+                    proc_check_signals(tf);
+                    return;
+                }
             }
         }
     } else if (from_el0 && ec == ESR_EC_IABT_LOWER) {
@@ -101,7 +116,7 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
                 spin_unlock_irqrestore(&p->mm->lock, daif2);
             }
         }
-        proc_exit(128 + 11);
+        proc_exit(DEATH_STATUS(SIGSEGV));
     }
 
     if (psci_is_halting()) {
@@ -142,6 +157,9 @@ void trap_irq_handler(struct trap_frame *tf, uint64_t from_el0) {
     gic_eoi_irq(iar);
 
     if (do_yield) {
+        proc_yield();
+    } else if (from_el0 && smp_cpu()->need_resched) {
+        /* an interrupt woke a process: the one running gives way to it now */
         proc_yield();
     }
     if (from_el0) {

@@ -1,3 +1,4 @@
+#define LOCKORDER_IMPL
 #include "spinlock.h"
 #include "arch.h"
 #include "smp.h"
@@ -5,6 +6,7 @@
 /* AArch64 DAIF.I bit (bit 7 in PSTATE/DAIF) */
 #define DAIF_IRQ_BIT (1UL << 7)
 
+#ifndef LOCK_ORDER
 static inline void spin_acquire_raw(volatile uint32_t *locked) {
     uint32_t tmp;
     uint32_t status;
@@ -31,6 +33,7 @@ static inline void spin_release_raw(volatile uint32_t *locked) {
         : "memory"
     );
 }
+#endif
 
 static void push_off(void) {
     /* Reads the previous IRQ state and MASKS interrupts: a plain spin_lock
@@ -55,6 +58,15 @@ static void pop_off(void) {
     }
 }
 
+#ifdef LOCK_ORDER
+void spin_push_off(void) {
+    push_off();
+}
+
+void spin_pop_off(void) {
+    pop_off();
+}
+#else
 void spin_init(struct spinlock *lk) {
     lk->locked = 0U;
     lk->owner_cpu = -1;
@@ -94,3 +106,4 @@ void spin_unlock_raw(struct spinlock *lk) {
     lk->owner_cpu = -1;
     spin_release_raw(&lk->locked);
 }
+#endif

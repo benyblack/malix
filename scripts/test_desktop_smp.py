@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Desktop under two CPUs, for Malix.
+"""Desktop under four CPUs, for Malix.
 
 The poll engine keeps one generation counter for every pollable object of
 every process, so a process is woken for changes it has no interest in.  A
@@ -7,9 +7,9 @@ wake that landed between another process's scan and its re-check used to
 send that process into a busy loop that never slept again; inside a syscall
 that stops the CPU's timer tick, so a desktop on CPU 0 froze the whole
 system.  Only a second CPU can hit the window, so this test runs the
-desktop with -smp 2, streams keys, pointer moves and clicks into it through
-QEMU's monitor, and pings the serial shell throughout: a guest that stopped
-answering fails here within seconds.
+desktop with the default count, four: it streams keys, pointer moves and
+clicks into it through QEMU's monitor, and pings the serial shell
+throughout: a guest that stopped answering fails here within seconds.
 
 Input is qemu-xhci + usb-kbd + usb-tablet, so the USB driver is on the path
 too.  Do NOT put `desktop` on the kernel cmdline: init would start a second
@@ -26,6 +26,9 @@ import subprocess
 import sys
 import time
 import tty
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
 
 MON_SOCK = "/tmp/malix_desktop_smp_mon.sock"
 QMP_SOCK = "/tmp/malix_desktop_smp_qmp.sock"
@@ -89,17 +92,19 @@ def main() -> int:
 
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
         "-cpu", "cortex-a53",
         "-m", "256M",
-        "-smp", "2",
+        "-smp", str(qemu_hang.default_cpus()),
         "-nic", "none",
         "-display", "none",
         "-serial", "stdio",
         "-monitor", f"unix:{MON_SOCK},server,nowait",
         "-qmp", f"unix:{QMP_SOCK},server,nowait",
+        *qemu_hang.gdb_args(gdb_port),
         "-device", "virtio-gpu-device,xres=1024,yres=768",
         "-device", "qemu-xhci",
         "-device", "usb-kbd",
@@ -136,9 +141,11 @@ def main() -> int:
                     return buf[start:]
             elif proc.poll() is not None:
                 break
-        raise AssertionError(
+        raise AssertionError(qemu_hang.format_timeout(
             f"the guest stopped answering: no {marker!r} within {timeout:.0f}s. "
-            f"Last serial output:\n{buf[-1500:]}")
+            f"Last serial output:\n{buf[-1500:]}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -146,7 +153,8 @@ def main() -> int:
             time.sleep(0.001)
 
     try:
-        print("[test-desktop-smp] Booting Malix with 2 CPUs, qemu-xhci + usb-kbd + usb-tablet...")
+        print(f"[test-desktop-smp] Booting Malix with {qemu_hang.default_cpus()} CPUs, "
+              "qemu-xhci + usb-kbd + usb-tablet...")
         read_until("malix:/# ", 40.0)
         assert "[KERNEL PANIC]" not in buf, f"Kernel panic during boot:\n{buf[-3000:]}"
         assert "-> HID keyboard (report protocol)" in buf, f"No HID keyboard:\n{buf[-1500:]}"
@@ -154,7 +162,7 @@ def main() -> int:
 
         send("desktop -v gterm gmon &")
         read_until(r"window 2 'Monitor'", 20.0)
-        print("[pass] desktop started on 2 CPUs with USB keyboard and tablet")
+        print(f"[pass] desktop started on {qemu_hang.default_cpus()} CPUs with USB keyboard and tablet")
 
         # A stream of input -- a key, a pointer move, and every fourth step a
         # click -- while the shell is pinged: each echo must come back.
@@ -198,10 +206,16 @@ def main() -> int:
               f"and {clicks} clicks")
 
         send("poweroff")
-        proc.wait(timeout=15.0)
+        try:
+            proc.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0, f"poweroff exit code {proc.returncode}"
         print("[pass] clean PSCI poweroff")
-        print("\nAll desktop-on-2-CPUs tests passed!")
+        print("\nAll desktop-on-4-CPUs tests passed!")
         return 0
     finally:
         if proc.poll() is None:

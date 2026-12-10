@@ -12,6 +12,9 @@ import time
 import tty
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 class TestHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -38,14 +41,16 @@ def main() -> int:
 
     master_fd, slave_fd = pty.openpty()
     tty.setraw(slave_fd)
+    gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64",
         "-M", "virt,gic-version=2",
         "-cpu", "cortex-a53",
         "-m", "128M",
-        "-smp", "1",
+        "-smp", str(qemu_hang.default_cpus()),
         "-nographic",
         "-monitor", "none",
+        *qemu_hang.gdb_args(gdb_port),
         "-netdev", "user,id=net0,hostfwd=tcp::18080-:80",
         "-device", "virtio-net-device,netdev=net0",
         "-kernel", kernel_elf,
@@ -69,7 +74,10 @@ def main() -> int:
                     return buf
             elif proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}. Output:\n{buf}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}. Output:\n{buf}",
+            gdb_port, kernel_path=kernel_elf, proc=proc,
+        ))
 
     def send(line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -117,7 +125,13 @@ def main() -> int:
         print("[pass] Inbound TCP HTTP GET /motd served /etc/motd from Malix VFS")
 
         send("poweroff")
-        proc.wait(timeout=10.0)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                gdb_port, kernel_path=kernel_elf, proc=proc,
+            ))
         assert proc.returncode == 0
         print("[pass] clean PSCI poweroff")
         print("\nAll VirtIO-Net & TCP/IP tests passed!")

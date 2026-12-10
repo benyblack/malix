@@ -82,6 +82,9 @@ static struct inode *inode_get_locked(struct inode *in) {
     return in;
 }
 
+/* The inodes held of mounted filesystems, the last made first */
+static struct inode *mnt_inodes;
+
 static void inode_put_locked(struct inode *in) {
     if (!in || in->refcnt == 0) {
         return;
@@ -89,6 +92,18 @@ static void inode_put_locked(struct inode *in) {
     in->refcnt--;
     if (in->refcnt > 0) {
         return;
+    }
+    if (in->mnt_prev || mnt_inodes == in) {
+        if (in->mnt_prev) {
+            in->mnt_prev->mnt_next = in->mnt_next;
+        } else {
+            mnt_inodes = in->mnt_next;
+        }
+        if (in->mnt_next) {
+            in->mnt_next->mnt_prev = in->mnt_prev;
+        }
+        in->mnt_prev = NULL;
+        in->mnt_next = NULL;
     }
     if (in->relpath) {
         kfree(in->relpath);
@@ -376,7 +391,78 @@ static struct inode *attach_mount_inode_locked(struct vfs_mount *mnt, const char
             return NULL;
         }
     }
+    if (!in->mnt_prev && mnt_inodes != in) {
+        in->mnt_next = mnt_inodes;
+        if (mnt_inodes) {
+            mnt_inodes->mnt_prev = in;
+        }
+        mnt_inodes = in;
+    }
     return in;
+}
+
+/* The inodes held of the file INO of MNT are let go of their name, as an
+ * unlink lets a file go and a rename does of what was under the new name.
+ * Each is marked: a filesystem's release lets go of what it holds when the
+ * last of them does.  How many are held.  (fs_lock held.) */
+int fs_mount_inodes_detached(struct vfs_mount *mnt, uint32_t ino) {
+    int held = 0;
+    for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
+        if (in->mount == mnt && in->ino == ino) {
+            in->unlinked = true;
+            held++;
+        }
+    }
+    return held;
+}
+
+/* What the files let go of their names still hold goes now.  A descriptor, a
+ * mapping or a working directory may hold a file deleted before when the
+ * machine stops, and none will let go of it: the disk is left as when every
+ * one of them was closed first.  (Called before the machine stops.) */
+void fs_let_go_of_detached(void) {
+    spin_lock(&fs_lock);
+    for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
+        if (in->unlinked && in->mount && in->mount->ops && in->mount->ops->discard) {
+            in->unlinked = false; /* let go now: release finds nothing to do */
+            in->mount->ops->discard(in);
+        }
+    }
+    spin_unlock(&fs_lock);
+}
+
+/* After OLDREL was renamed to NEWREL in MNT: an inode is made for each
+ * lookup and keeps the path of then, and a working directory is one that
+ * stays.  Those of the old name and of what lies under it are given the new
+ * one.  (fs_lock held.) */
+static void rename_follow(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
+    size_t olen = strlen(oldrel);
+    size_t nlen = strlen(newrel);
+    for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
+        if (in->mount != mnt || !in->relpath) {
+            continue;
+        }
+        size_t rlen = strlen(in->relpath);
+        const char *tail = NULL; /* what follows the old name in the path */
+        if (rlen == olen && memcmp(in->relpath, oldrel, olen) == 0) {
+            tail = "";
+        } else if (rlen > olen && in->relpath[olen] == '/' &&
+                   memcmp(in->relpath, oldrel, olen) == 0) {
+            tail = in->relpath + olen;
+        }
+        if (!tail || nlen + strlen(tail) >= PATH_MAX) {
+            continue;
+        }
+        char nbuf[PATH_MAX];
+        memcpy(nbuf, newrel, nlen);
+        memcpy(nbuf + nlen, tail, strlen(tail) + 1);
+        char *np = kstrdup(nbuf);
+        if (!np) {
+            continue; /* no room: the inode keeps the path of then */
+        }
+        kfree(in->relpath);
+        in->relpath = np;
+    }
 }
 
 static struct inode *ramfs_resolve_canon(const char *canon) {
@@ -456,7 +542,7 @@ static ssize_t symlink_target_locked(struct inode *in, char *buf, size_t bufsz) 
         if (chunk > len - done) {
             chunk = len - done;
         }
-        void *pg = pagecache_get_page(key, pIdx, false);
+        void *pg = pagecache_get_page(key, pIdx, false, NULL);
         if (pg) {
             memcpy(d + done, (uint8_t *)pg + pOff, chunk);
             pagecache_put_page(pg);
@@ -573,7 +659,7 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
         uint32_t pIdx = pos / PAGE_SIZE;
         uint32_t pOff = pos % PAGE_SIZE;
 
-        void *pg = pagecache_get_page(key, pIdx, true);
+        void *pg = pagecache_get_page(key, pIdx, true, NULL);
         if (!pg) {
             return written > 0 ? (ssize_t)written : -ENOMEM;
         }
@@ -621,7 +707,7 @@ static ssize_t read_inode_locked(struct inode *in, uint32_t off, void *dst, size
         if (chunk > len - done) {
             chunk = len - done;
         }
-        void *pg = pagecache_get_page(key, pIdx, false);
+        void *pg = pagecache_get_page(key, pIdx, false, NULL);
         if (pg) {
             memcpy(d + done, (uint8_t *)pg + pOff, chunk);
             pagecache_put_page(pg);
@@ -1447,7 +1533,9 @@ void fs_close(struct file *f) {
          * returns to its pre-operation value (also done at process exit for
          * exec'ed inodes). */
         struct pc_key key = { inode->mount, inode->ino };
-        if (acc != O_RDONLY) {
+        /* a file let go of its name is not written back: what it holds goes
+         * with the last that holds it */
+        if (acc != O_RDONLY && !inode->unlinked) {
             pagecache_sync_key(key);
         }
         pagecache_evict_clean(key);
@@ -1529,18 +1617,18 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock)
     if (count == 0) {
         return 0;
     }
-    spin_lock(&pipe_lock);
+    uint64_t daif = spin_lock_irqsave(&pipe_lock);
     while (p->rpos == p->wpos) {
         if (p->writers == 0) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return 0; /* EOF */
         }
         if (nonblock) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return -EAGAIN;
         }
         if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return -EINTR;
         }
         proc_sleep_unlock(p, &pipe_lock);
@@ -1552,26 +1640,26 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t count, bool nonblock)
     }
     proc_wakeup(p);
     poll_wake(); /* write space freed */
-    spin_unlock(&pipe_lock);
+    spin_unlock_irqrestore(&pipe_lock, daif);
     return (ssize_t)n;
 }
 
 static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool nonblock) {
     const uint8_t *s = (const uint8_t *)buf;
     size_t n = 0;
-    spin_lock(&pipe_lock);
+    uint64_t daif = spin_lock_irqsave(&pipe_lock);
     while (n < count) {
         if (p->readers == 0) {
-            spin_unlock(&pipe_lock);
+            spin_unlock_irqrestore(&pipe_lock, daif);
             return n > 0 ? (ssize_t)n : -EPIPE;
         }
         if (p->wpos - p->rpos == PIPE_BUF_SIZE) {
             if (nonblock) {
-                spin_unlock(&pipe_lock);
+                spin_unlock_irqrestore(&pipe_lock, daif);
                 return n > 0 ? (ssize_t)n : -EAGAIN;
             }
             if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
-                spin_unlock(&pipe_lock);
+                spin_unlock_irqrestore(&pipe_lock, daif);
                 return n > 0 ? (ssize_t)n : -EINTR;
             }
             proc_wakeup(p);
@@ -1583,7 +1671,7 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t count, bool no
     }
     proc_wakeup(p);
     poll_wake(); /* data arrived for readers */
-    spin_unlock(&pipe_lock);
+    spin_unlock_irqrestore(&pipe_lock, daif);
     return (ssize_t)n;
 }
 
@@ -1708,7 +1796,18 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
                 return rc;
             }
             if (f->flags & O_APPEND) {
-                f->offset = f->inode->size;
+                /* The end of the file as it is now, asked of the filesystem:
+                 * the inode of a file on a disk is made for each lookup and
+                 * keeps the size of then.  An append went on from where its
+                 * own descriptor's records ended, and two that appended at
+                 * once wrote over each other's.  fs_lock is held across the
+                 * write, so no two take the same place. */
+                struct malix_stat st;
+                if (!f->inode->mount->ops->stat ||
+                    f->inode->mount->ops->stat(f->inode, &st) < 0) {
+                    st.size = f->inode->size;
+                }
+                f->offset = st.size;
             }
             ssize_t n = f->inode->mount->ops->write(f->inode, f->offset, buf, count);
             if (n > 0) {
@@ -2144,21 +2243,43 @@ uint64_t inode_mtime_ns(struct inode *in) {
     return in ? in->mtime_ns : 0;
 }
 
-/* rename(2)/rename(3) for the ramfs tree only: move (or overwrite) an
- * inode within the same ramfs parent scope.  Mounted filesystems return
- * -ENOSYS (documented; ext2 rename is out of scope). */
-int fs_rename(struct inode *cwd, const char *oldpath, const char *newpath) {
+/* rename(2)/rename(3): an inode under a new name, in place of the one there,
+ * in the kernel's tree of files in RAM; or, for two names in one mounted
+ * filesystem that renames, the filesystem's own. */
+int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
+              const char *newpath) {
     spin_lock(&fs_lock);
     char canon_old[PATH_MAX];
     char canon_new[PATH_MAX];
-    if (vfs_normalize_path_locked(cwd, oldpath, canon_old, sizeof(canon_old)) < 0 ||
-        vfs_normalize_path_locked(cwd, newpath, canon_new, sizeof(canon_new)) < 0) {
+    if (vfs_normalize_path_locked(cwd_old, oldpath, canon_old, sizeof(canon_old)) < 0 ||
+        vfs_normalize_path_locked(cwd_new, newpath, canon_new, sizeof(canon_new)) < 0) {
         spin_unlock(&fs_lock);
         return -EINVAL;
     }
-    if (vfs_find_mount(canon_old, NULL) || vfs_find_mount(canon_new, NULL)) {
+
+    const char *rel_old = "";
+    const char *rel_new = "";
+    struct vfs_mount *mnt_old = vfs_find_mount(canon_old, &rel_old);
+    struct vfs_mount *mnt_new = vfs_find_mount(canon_new, &rel_new);
+    if (mnt_old != NULL || mnt_new != NULL) {
+        if (mnt_old != mnt_new) {
+            spin_unlock(&fs_lock);
+            return -EXDEV; /* a name in each of two filesystems */
+        }
+        if (rel_old[0] == '\0' || rel_new[0] == '\0') {
+            spin_unlock(&fs_lock);
+            return -EPERM; /* a mount point is not renamed */
+        }
+        if (!mnt_old->ops || !mnt_old->ops->rename) {
+            spin_unlock(&fs_lock);
+            return vfs_readonly_err(mnt_old);
+        }
+        int rc = mnt_old->ops->rename(mnt_old, rel_old, rel_new);
+        if (rc == 0) {
+            rename_follow(mnt_old, rel_old, rel_new);
+        }
         spin_unlock(&fs_lock);
-        return -ENOSYS; /* persistent mounts: rename not implemented */
+        return rc;
     }
 
     char leaf_old[NAME_MAX];

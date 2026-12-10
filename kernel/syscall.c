@@ -422,7 +422,7 @@ void syscall_dispatch(struct trap_frame *tf) {
 
     switch (num) {
     case SYS_EXIT:
-        proc_exit((int)a0);
+        proc_exit(EXIT_STATUS((int)a0));
         break;
 
     case SYS_FORK:
@@ -443,6 +443,14 @@ void syscall_dispatch(struct trap_frame *tf) {
         int status = 0;
         pid_t r = proc_waitpid((pid_t)a0, a1 ? &status : NULL, (int)a2);
         if (r > 0 && a1 != 0) {
+            /* Malix's own ABI is told the code itself, and 128 + the signal
+             * for a death, as its WIF* macros read it (types.h); a stop
+             * (0x7f00 | signal) and a continuation (0xffff) are the kernel's
+             * own words already */
+            bool stopped = (status & 0xFF00) == 0x7F00 && (status & 0x7F) != 0;
+            if (status != 0xFFFF && !stopped) {
+                status = (status & 0x7F) ? 128 + (status & 0x7F) : (status >> 8) & 0xFF;
+            }
             if (copy_to_user(p, a1, &status, sizeof(status)) < 0) {
                 ret = -EFAULT;
                 break;
@@ -1131,6 +1139,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             /* Crash-consistency: flush all dirty page-cache pages before the
              * PSCI call so the disk always survives a clean poweroff */
             pagecache_flush_all();
+            fs_let_go_of_detached();
             if (a0 == MALIX_REBOOT_POWEROFF) {
                 psci_poweroff();
             } else {

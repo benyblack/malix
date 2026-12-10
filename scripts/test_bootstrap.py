@@ -40,6 +40,9 @@ import tempfile
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 BOOT_TIMEOUT = 60
 SELFHOST_TIMEOUT = 3600  # ten seconds each under emulation; the rest is room for a slow host
 CMD_TIMEOUT = 300
@@ -125,11 +128,15 @@ class Session:
     checks = 0  # numbers the status files of run_checked
 
     def __init__(self, kernel, disk):
+        self.kernel = kernel
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = ["qemu-system-aarch64", "-M", "virt,gic-version=2",
-               "-cpu", "cortex-a53", "-m", "128M", "-smp", "1", "-nic", "none",
+               "-cpu", "cortex-a53", "-m", "128M",
+               "-smp", str(qemu_hang.default_cpus()), "-nic", "none",
                "-nographic", "-monitor", "none",
+               *qemu_hang.gdb_args(self.gdb_port),
                "-drive", "file=%s,if=none,format=raw,id=hd0" % disk,
                "-device", "virtio-blk-device,drive=hd0",
                "-kernel", kernel]
@@ -154,7 +161,10 @@ class Session:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError("timeout waiting for %r; tail=%s" % (marker, buf[-400:]))
+        raise RuntimeError(qemu_hang.format_timeout(
+            "timeout waiting for %r; tail=%s" % (marker, buf[-400:]),
+            self.gdb_port, kernel_path=self.kernel, proc=self.proc,
+        ))
 
     def send(self, line):
         for ch in (line + "\n").encode():
@@ -334,7 +344,13 @@ def main():
               % after, flush=True)
 
         sess.send("poweroff")
-        sess.proc.wait(timeout=60)
+        try:
+            sess.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(qemu_hang.format_timeout(
+                "QEMU did not exit after poweroff",
+                sess.gdb_port, kernel_path=sess.kernel, proc=sess.proc,
+            ))
         assert sess.proc.returncode == 0, "poweroff exit %d" % sess.proc.returncode
         print("[pass] clean poweroff (exit 0)", flush=True)
     finally:

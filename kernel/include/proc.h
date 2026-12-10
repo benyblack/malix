@@ -30,6 +30,15 @@
                              * lookups treat it like DEAD, the slot is still
                              * in use until its final swtch */
 
+/* What wait tells of how a process ended, in the encoding Linux uses: the
+ * code of an exit in bits 15..8, the signal of a death in bits 6..0.  The
+ * kernel kept an exit's code as it came and a death as 128 + the signal,
+ * and so could not tell a process that left with 128 or more from one
+ * killed by a signal: a program of Linux saw a third of all exit codes as
+ * deaths. */
+#define EXIT_STATUS(code) ((((int)(code)) & 0xFF) << 8)
+#define DEATH_STATUS(sig) ((sig) & 0x7F)
+
 /* rt_sigaction flags (Linux values) */
 #define SA_NOCLDSTOP    0x00000001UL
 #define SA_NOCLDWAIT    0x00000002UL
@@ -151,7 +160,7 @@ struct proc {
     uint32_t           state;
     uint32_t           abi;
     uint32_t           cpu_id;
-    int                exit_code; /* thread exit code; leader: group status */
+    int                exit_code; /* EXIT_STATUS or DEATH_STATUS; leader: of the group */
     uint8_t            stop_sig;      /* signal that stopped us (PSTATE_STOPPED) */
     uint8_t            group_stop_sig; /* leader: pending whole-group stop signal*/
     bool               stop_reported; /* stop already returned by waitpid */
@@ -159,6 +168,7 @@ struct proc {
     bool               dying;     /* exit_group in flight: die at next check */
     bool               exec_orphan; /* detached from group by execve-from-thread */
     bool               group_exiting; /* leader: exit_group code recorded */
+    bool               woke;      /* made runnable since it last gave way at a tick: it goes before the rest */
     void              *sleep_chan;
     uint64_t           wake_tick;
     uint64_t           ticks;
@@ -251,8 +261,10 @@ pid_t        proc_fork(struct trap_frame *tf);
  * (0 in the child when it runs, like fork) or a negative errno. */
 pid_t        proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
                         uint64_t parent_tid, uint64_t tls, uint64_t child_tid);
-void         proc_exit(int code) __attribute__((noreturn));  /* exit_group semantics */
-void         proc_thread_exit(int code) __attribute__((noreturn)); /* exit(2) */
+/* Both take the status wait will tell, EXIT_STATUS(code) for a program's
+ * exit and DEATH_STATUS(sig) where the kernel kills for a fault or a signal */
+void         proc_exit(int status) __attribute__((noreturn));  /* exit_group semantics */
+void         proc_thread_exit(int status) __attribute__((noreturn)); /* exit(2) */
 void         proc_exec_becomes_leader(void); /* execve from a sub-thread */
 pid_t        proc_waitpid(pid_t pid, int *status_out, int options);
 int          proc_kill(pid_t pid, int sig);
@@ -263,6 +275,11 @@ bool         proc_session_leader_alive(pid_t sid);
 void         proc_hangup_session(pid_t sid);
 int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
 void         proc_check_signals(struct trap_frame *tf);
+/* A fault of the thread's own doing, as a page of a file that the file no
+ * longer has: the signal is the thread's, and a thread that has it blocked
+ * or ignores it dies of it at once, as the faulting instruction would only
+ * fault again */
+void         proc_force_sig(struct proc *p, int sig);
 int          proc_sigreturn(struct trap_frame *tf);
 /* Signals currently actionable: thread+group pending, not blocked, not IGN'd */
 uint64_t     sig_actionable_mask(struct proc *p);

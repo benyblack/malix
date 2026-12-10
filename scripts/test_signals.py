@@ -3,7 +3,7 @@
 
 Compiles a small C program against Debian's glibc on the build host and stages
 it on a minimal ext2 disk beside GNU make, dash, sleep and libc.so.6.  On a
-booted Malix (once on 1 CPU, once on 2 CPUs), the program checks:
+booted Malix (once on 1 CPU, once on 4 CPUs), the program checks:
 
   1. rt_sigprocmask / rt_sigaction sa_mask / rt_sigpending bit alignment
      (Linux sigset_t keeps signal 1 in bit 0, the kernel keeps signal n in
@@ -34,6 +34,7 @@ import time
 import tty
 
 import debian_toolchain as dt
+import qemu_hang
 
 
 SIGTEST_C = r"""
@@ -378,6 +379,37 @@ int main(void) {
           r == -1 && errno == EINTR && chld_calls == 1 &&
           dt_s >= 0.10 && dt_s < 1.5 && wp == pid && WIFSTOPPED(stop_status));
 
+    /* 7. What wait tells of how a child ended: one made to leave with each
+     * code from 0 to 255 comes back as an exit with that code (the kernel
+     * once told 128 and more as a death by a signal of that number less
+     * 128), and one killed by a signal as killed by it */
+    int wrong = 0;
+    for (int code = 0; code < 256; code++) {
+        pid = fork();
+        if (pid == 0)
+            _exit(code);
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != code)
+            wrong++;
+    }
+    check("a child that leaves with each code from 0 to 255 comes back as an exit with that code",
+          wrong == 0);
+    const int sigs[] = { SIGHUP, SIGINT, SIGKILL, SIGSEGV, SIGTERM };
+    int sig_wrong = 0;
+    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        pid = fork();
+        if (pid == 0) {
+            signal(sigs[i], SIG_DFL);
+            raise(sigs[i]);
+            _exit(99);
+        }
+        if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) ||
+            WTERMSIG(status) != sigs[i])
+            sig_wrong++;
+    }
+    check("a child killed by a signal comes back as killed by that signal",
+          sig_wrong == 0);
+
     close(p[0]);
     close(p[1]);
     printf("== %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
@@ -434,6 +466,8 @@ def build_disk(disk_path: str, sigtest_bin: str) -> None:
 
 class QemuSession:
     def __init__(self, kernel_elf: str, disk_path: str, ncpus: int = 1) -> None:
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -445,6 +479,7 @@ class QemuSession:
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
             "-kernel", kernel_elf,
@@ -475,7 +510,10 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(f"Timeout waiting for {marker!r}.\n--- Output ---\n{buf[-3000:]}")
+        raise RuntimeError(qemu_hang.format_timeout(
+            f"Timeout waiting for {marker!r}.\n--- Output ---\n{buf[-3000:]}",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def run(self, cmd: str, timeout: float = 30.0) -> str:
         os.write(self.master_fd, (cmd + "\n").encode())
@@ -495,8 +533,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     time.sleep(0.05)
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def said(self) -> str:
         return "".join(self.transcript)
@@ -532,7 +574,7 @@ def main() -> int:
         assert code == 0, f"failed to compile sigtest:\n{out}{err}"
         build_disk(disk, exe)
 
-        for ncpus in (1, 2):
+        for ncpus in (1, 4):
             vm = QemuSession(kernel_elf, disk, ncpus=ncpus)
             try:
                 boot = vm.read_until("malix:/# ", timeout=30.0)

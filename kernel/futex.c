@@ -78,7 +78,7 @@ static uint64_t futex_pa_key(struct proc *p, uint64_t uaddr) {
     }
     uint64_t pa = mmu_lookup_pa_write(p->mm->pagetable, uaddr);
     if (!pa) {
-        if (vm_handle_fault(p, uaddr, true, false) < 0) {
+        if (vm_handle_fault(p, uaddr, true, false) != 0) {
             return 0;
         }
         pa = mmu_lookup_pa_write(p->mm->pagetable, uaddr);
@@ -114,7 +114,7 @@ static volatile uint32_t *futex_word(struct proc *p, uint64_t key, uint64_t uadd
     uint64_t pa = write ? mmu_lookup_pa_write(p->mm->pagetable, uaddr)
                         : mmu_lookup_pa(p->mm->pagetable, uaddr);
     if (!pa) {
-        if (vm_handle_fault(p, uaddr, write, false) < 0) {
+        if (vm_handle_fault(p, uaddr, write, false) != 0) {
             return NULL;
         }
         pa = write ? mmu_lookup_pa_write(p->mm->pagetable, uaddr)

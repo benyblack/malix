@@ -991,20 +991,88 @@ static uint32_t vma_pte_flags(const struct vma *v, bool want_rw) {
     return flags;
 }
 
-/* Map a page of a file-backed VMA at va.  mm->lock held. */
+/* The size of a file now.  An inode of a filesystem on a disk is made for
+ * each lookup and keeps the size of that moment, so the filesystem is
+ * asked; the inode of a file in RAM is the file's own. */
+static uint64_t file_size_now(struct inode *in) {
+    if (in->mount && in->mount->ops && in->mount->ops->stat) {
+        struct malix_stat st;
+        if (in->mount->ops->stat(in, &st) == 0) {
+            return st.size;
+        }
+    }
+    return in->size;
+}
+
+/* Map a page of a file-backed VMA at va.  mm->lock held.
+ *
+ * A page is the file's or it is not.  The mapping covers as much of the
+ * file as it did when it was made (file_len), and the file may have been
+ * cut since: a page it no longer has is not mapped, and the fault is
+ * SIGBUS, as on Linux.  (It was a page of zeros.)  Past file_len, a loaded
+ * segment keeps zeros for its BSS (VMA_TAIL_ZERO), and a mapping a program
+ * made has the file's page, or SIGBUS where the file has none. */
 static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool write) {
     uint32_t pgidx_in_vma = (uint32_t)((va - v->start) >> PAGE_SHIFT);
     uint64_t page_file_start = v->file_off + ((uint64_t)pgidx_in_vma << PAGE_SHIFT);
+    /* how much of the mapping's file data is on the page, as it was made */
     int64_t data_avail = (int64_t)(v->file_off + v->file_len) - (int64_t)page_file_start;
+    struct pc_key key = { v->file->mount, v->file->ino };
+    uint32_t pgidx = (uint32_t)(page_file_start >> PAGE_SHIFT);
 
-    if (data_avail >= (int64_t)PAGE_SIZE) {
-        /* Full page of file data: shared page-cache page */
-        struct pc_key key = { v->file->mount, v->file->ino };
-        uint32_t pgidx = (uint32_t)(page_file_start >> PAGE_SHIFT);
-        void *pg = pagecache_get_page(key, pgidx, true);
-        if (!pg) {
-            return -ENOMEM;
+    if (data_avail <= 0 && (v->flags & VMA_TAIL_ZERO)) {
+        /* past the file data of a loaded segment: anonymous zero page (BSS) */
+        if (write) {
+            void *anon = palloc_zero();
+            if (!anon) {
+                return -ENOMEM;
+            }
+            mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(anon),
+                        vma_pte_flags(v, true), false);
+        } else {
+            mmu_set_pte(m->pagetable, va, mmu_zero_page_pa(), vma_pte_flags(v, false),
+                        false);
         }
+        tlb_flush_all();
+        return 0;
+    }
+
+    /* A page that the mapping's data covers whole and that the cache has is
+     * the file's, or one a write is making (asked of below): what a truncate
+     * or an unlink took out of a file is not in the cache.  So the file is
+     * not asked here, and the faults of a program's own pages cost what they
+     * did. */
+    void *pg = NULL;
+    int64_t have = (int64_t)PAGE_SIZE;
+    if (data_avail >= (int64_t)PAGE_SIZE) {
+        pg = pagecache_get_page(key, pgidx, false, NULL);
+    }
+    if (!pg) {
+        /* how much of the file is on the page now */
+        have = (int64_t)file_size_now(v->file) - (int64_t)page_file_start;
+        if (have <= 0) {
+            return VM_FAULT_SIGBUS;
+        }
+        if (data_avail > 0 && data_avail < have) {
+            have = data_avail; /* the BSS of the segment starts on this page */
+        }
+        bool gone = false;
+        pg = pagecache_get_page(key, pgidx, true, &gone);
+        if (!pg) {
+            /* the file was cut since its size was read a moment ago */
+            return gone ? VM_FAULT_SIGBUS : -ENOMEM;
+        }
+    }
+    /* A write is making the page and has not said the file's new size: the
+     * page is not the file's yet.  What the file has now is asked, and a page
+     * past that is not mapped. */
+    if (pagecache_page_filling(pg) &&
+        (int64_t)file_size_now(v->file) <= (int64_t)page_file_start) {
+        pagecache_put_page(pg);
+        return VM_FAULT_SIGBUS;
+    }
+    if (have >= (int64_t)PAGE_SIZE) {
+        /* Full page of file data: shared page-cache page */
         if (v->flags & VMA_MAP_SHARED) {
             bool rw = (v->prot & PROT_WRITE) != 0;
             if (rw) {
@@ -1036,25 +1104,19 @@ static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool wri
                         false);
         }
     } else {
-        /* Page straddles the file-data boundary: private copy with the tail
-         * zeroed so BSS semantics hold (the cache page may contain unrelated
-         * file bytes in its tail).  Writes to this anon copy of a MAP_SHARED
-         * mapping are not written back (documented limitation). */
-        struct pc_key key = { v->file->mount, v->file->ino };
-        uint32_t pgidx = (uint32_t)(page_file_start >> PAGE_SHIFT);
-        void *cached = pagecache_get_page(key, pgidx, true);
-        if (!cached) {
+        /* The page straddles the end of the file data: private copy with the
+         * tail zeroed so BSS semantics hold (the cache page may hold the
+         * file's next bytes in its tail).  Writes to this anon copy of a
+         * MAP_SHARED mapping are not written back (documented limitation). */
+        void *copy = palloc();
+        if (!copy) {
+            pagecache_put_page(pg);
             return -ENOMEM;
         }
-        void *pg = palloc();
-        if (!pg) {
-            pagecache_put_page(cached);
-            return -ENOMEM;
-        }
-        memcpy(pg, cached, PAGE_SIZE);
-        memset((uint8_t *)pg + data_avail, 0, (size_t)(PAGE_SIZE - (uint64_t)data_avail));
-        pagecache_put_page(cached);
-        mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(pg),
+        memcpy(copy, pg, PAGE_SIZE);
+        memset((uint8_t *)copy + have, 0, (size_t)(PAGE_SIZE - (uint64_t)have));
+        pagecache_put_page(pg);
+        mmu_set_pte(m->pagetable, va, VIRT_TO_PHYS(copy),
                     vma_pte_flags(v, (v->prot & PROT_WRITE) != 0), false);
     }
     tlb_flush_all();
@@ -1216,7 +1278,9 @@ int vm_ensure_mapped(struct proc *p, uint64_t va, bool write) {
     }
     int rc = vm_handle_fault_locked(m, page, write, false);
     spin_unlock_irqrestore(&m->lock, daif);
-    return rc;
+    /* The kernel reached for the page itself, for a syscall or a futex: the
+     * address is not one it can use, which is all the caller is told */
+    return rc == VM_FAULT_SIGBUS ? -1 : rc;
 }
 
 /* --- shared mm lifecycle --- */

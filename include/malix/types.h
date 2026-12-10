@@ -90,6 +90,7 @@ typedef uint32_t mode_t;
 #define SIGHUP        1
 #define SIGINT        2
 #define SIGQUIT       3
+#define SIGBUS        7
 #define SIGKILL       9
 #define SIGSEGV       11
 #define SIGPIPE       13
@@ -118,7 +119,9 @@ typedef void (*sighandler_t)(int);
 #define EAGAIN     11
 #define ENOMEM     12
 #define EFAULT     14
+#define EBUSY      16
 #define EEXIST     17
+#define EXDEV      18
 #define ENOTDIR    20
 #define EISDIR     21
 #define EINVAL     22

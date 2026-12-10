@@ -10,9 +10,16 @@ import sys
 import time
 import tty
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_hang  # noqa: E402
+
 
 class QemuSession:
-    def __init__(self, kernel_elf: str, ncpus: int = 1) -> None:
+    def __init__(self, kernel_elf: str, ncpus: int = 0) -> None:
+        if ncpus <= 0:
+            ncpus = qemu_hang.default_cpus()
+        self.kernel_elf = kernel_elf
+        self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = [
@@ -24,6 +31,7 @@ class QemuSession:
             "-nic", "none",
             "-nographic",
             "-monitor", "none",
+            *qemu_hang.gdb_args(self.gdb_port),
             "-kernel", kernel_elf,
         ]
         self.proc = subprocess.Popen(
@@ -56,10 +64,11 @@ class QemuSession:
                     return buf
             elif self.proc.poll() is not None:
                 break
-        raise RuntimeError(
+        raise RuntimeError(qemu_hang.format_timeout(
             f"Timed out waiting for {marker!r}.\n--- Captured chunk ---\n{buf}\n"
-            f"--- Full transcript ---\n{''.join(self.transcript)}"
-        )
+            f"--- Full transcript ---\n{''.join(self.transcript)}",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        ))
 
     def send(self, line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -96,8 +105,12 @@ class QemuSession:
                         self.transcript.append(chunk.decode("utf-8", errors="replace"))
                 except OSError:
                     pass
+        msg = qemu_hang.format_timeout(
+            "QEMU did not exit after poweroff",
+            self.gdb_port, kernel_path=self.kernel_elf, proc=self.proc,
+        )
         self.proc.kill()
-        raise RuntimeError("QEMU did not exit after poweroff")
+        raise RuntimeError(msg)
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -145,9 +158,12 @@ def main() -> int:
             "[t2test] PASS msync_persist",
             "[t2test] PASS madvise_dontneed",
             "[t2test] PASS fork_cow_lazy",
+            "[t2test] PASS rewrite_under_mapping",
+            "[t2test] PASS cut_page_sigbus",
             "[t2test] ALL PASS",
         ], timeout=40.0)
-        print("[pass] t2test (lazy mmap/brk/stack, shared+private file mmap, msync, madvise, COW fork)")
+        print("[pass] t2test (lazy mmap/brk/stack, shared+private file mmap, msync, madvise, "
+              "COW fork, a file written again under a mapping, SIGBUS on a cut page)")
 
         free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
         assert free_before == free_after, (
@@ -205,9 +221,20 @@ def main() -> int:
         print("[pass] Ctrl-C kills only the foreground job (background sleep survived)")
 
         # --- kill -9 %n by job spec, then by pid ---
-        sess.run_cmd("kill -9 %1", [])
-        reap_out = sess.run_cmd("echo reaped_killed", ["reaped_killed"])
-        assert f"[1]+ Done sleep 30" in reap_out, (
+        # The shell reports a finished job before a prompt, and no sooner:
+        # the killed one has to have had its turn on a CPU first.  The notice
+        # comes with the prompt after a command line: mostly the next one;
+        # one after it, when the line's own echo and the shell ran before
+        # the killed one (one run in sixteen, once, before this asked with
+        # more lines); or the one after the kill itself, when a timer tick
+        # gave the killed one its turn in between (2 of 900 kills in one
+        # boot).  All of them are read.
+        reap_out = sess.run_cmd("kill -9 %1", [])
+        for _ in range(10):
+            reap_out += sess.run_cmd("echo reaped_killed", ["reaped_killed"])
+            if "[1]+ Done sleep 30" in reap_out:
+                break
+        assert "[1]+ Done sleep 30" in reap_out, (
             f"Expected async Done notification:\n{reap_out}"
         )
         print("[pass] kill -9 %1 + async '[1]+ Done sleep 30' notification")
