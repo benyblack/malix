@@ -86,9 +86,11 @@ static int put(const char *path, int off, int trunc) {
     return w == PAGE ? 0 : -1;
 }
 
-/* Up to five seconds for a word to hold WANT: 0 when it never does */
+/* Up to a minute for a word to hold WANT: 0 when it never does.  (It was
+ * five seconds: on a host under a load of 80 the other process had not made
+ * its forty files in that time, and the holder gave up on it.) */
 static int wait_word(volatile uint64_t *f, uint64_t want) {
-    double until = now_us() + 5e6;
+    double until = now_us() + 60e6;
     while (*f != want) {
         if (now_us() > until) {
             return 0;
@@ -587,9 +589,11 @@ static double now_us(void) {
     return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
 }
 
-/* Up to five seconds for a word to hold WANT: 0 when it never does */
+/* Up to a minute for a word to hold WANT: 0 when it never does.  (It was
+ * five seconds: on a host under a load of 80 the other process had not made
+ * its forty files in that time, and the holder gave up on it.) */
 static int wait_word(volatile uint64_t *f, uint64_t want) {
-    double until = now_us() + 5e6;
+    double until = now_us() + 60e6;
     while (*f != want) {
         if (now_us() > until) {
             return 0;
@@ -869,9 +873,11 @@ static double now_us(void) {
     return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
 }
 
-/* Up to five seconds for a word to hold WANT: 0 when it never does */
+/* Up to a minute for a word to hold WANT: 0 when it never does.  (It was
+ * five seconds: on a host under a load of 80 the other process had not made
+ * its forty files in that time, and the holder gave up on it.) */
 static int wait_word(volatile uint64_t *f, uint64_t want) {
-    double until = now_us() + 5e6;
+    double until = now_us() + 60e6;
     while (*f != want) {
         if (now_us() > until) {
             return 0;
