@@ -12,7 +12,11 @@
 #include "uart.h"
 
 static uint64_t tick_interval;
-static volatile uint64_t g_ticks;
+/* The counter where the ticks count from.  The ticks are read off the
+ * counter and not counted in the timer interrupt of CPU 0: that CPU may have
+ * its interrupts off for as long as a disk operation holds a lock, and every
+ * timeout of the machine was late by as long. */
+static uint64_t g_cntpct0;
 /* the monotonic counter where it stood when the timer started: the wall
  * clock's zero, see timer_walltime_ns */
 static uint64_t g_mono0;
@@ -109,7 +113,7 @@ void timer_init(void) {
     } else {
         kprintf("[time] wall clock from the build's epoch: %lu\n", (unsigned long)BUILD_EPOCH);
     }
-    g_ticks = 0;
+    g_cntpct0 = read_cntpct();
     g_mono0 = timer_mono_ns();
 
     timer_init_cpu();
@@ -136,7 +140,6 @@ void timer_handle_irq(void) {
 
     c->ticks += 1 + missed;
     if (c->id == 0) {
-        g_ticks += 1 + missed;
         uart_poll_rx();
         input_tick(); /* poll-driven input devices (USB) */
         net_tick();   /* what a socket sent and has not heard of goes again */
@@ -146,11 +149,14 @@ void timer_handle_irq(void) {
 }
 
 uint64_t timer_ticks(void) {
-    return g_ticks;
+    if (tick_interval == 0) {
+        return 0; /* asked before the timer was set up */
+    }
+    return (read_cntpct() - g_cntpct0) / tick_interval;
 }
 
 uint64_t timer_uptime_ms(void) {
-    return (g_ticks * 1000UL) / TIMER_HZ;
+    return (timer_ticks() * 1000UL) / TIMER_HZ;
 }
 
 /* --- Nanosecond clocks & fast PRNG --- */

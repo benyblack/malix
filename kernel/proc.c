@@ -1205,18 +1205,36 @@ void proc_wake_one_locked(struct proc *w) {
     }
 }
 
+static bool scan_timeouts_locked(uint64_t now);
+
+/* The tick the timeouts were last scanned in.  One scan to a tick, by
+ * whichever CPU takes its timer interrupt first: it was CPU 0's alone, and a
+ * sleep ended late by as long as CPU 0 had its interrupts off for a disk
+ * operation under a lock (a tenth of a second and more under a build). */
+static uint64_t scan_tick;
+
 void proc_tick(void) {
     struct proc *cur = proc_current();
     if (cur) {
         cur->ticks++;
     }
-    if (smp_cpu_id() != 0) {
-        return;
-    }
 
     uint64_t now = timer_ticks();
     bool woke = false;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
+    if (now != scan_tick) {
+        scan_tick = now;
+        woke = scan_timeouts_locked(now);
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+}
+
+/* proc_lock held: wake every sleeper whose tick has come */
+static bool scan_timeouts_locked(uint64_t now) {
+    bool woke = false;
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state == PSTATE_SLEEPING &&
             procs[i].wake_tick != 0 &&
@@ -1227,10 +1245,7 @@ void proc_tick(void) {
             woke = true;
         }
     }
-    spin_unlock_irqrestore(&proc_lock, daif);
-    if (woke) {
-        smp_wakeup_others();
-    }
+    return woke;
 }
 
 /* --- fork / clone --- */
