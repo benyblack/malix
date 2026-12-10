@@ -1574,6 +1574,17 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
         return rc;
     }
 
+    /* A page that lies whole beyond the end of the file is not the file's.  A
+     * reader that asks for one saw the file's size before a cut came, and is
+     * told: the zeros of a page the file no longer has are not put in the
+     * cache as its page.  (They were, and a mapping made when the file was
+     * whole read them.)  A write is given the page of zeros, and makes from it
+     * the file's page. */
+    if (di.i_size <= (uint64_t)pgidx * PAGE_SIZE) {
+        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        return PC_PAGE_GONE;
+    }
+
     memset(page_va, 0, PAGE_SIZE);
     uint32_t blocks_per_page = PAGE_SIZE / fs->block_size;
     int err = 0;
@@ -1699,8 +1710,15 @@ static ssize_t ext2_read(struct inode *in, uint32_t off, void *dst, size_t len) 
             chunk = len - done;
         }
 
-        void *pg = pagecache_get_page(key, pgidx, true);
+        /* A page the file has no longer is the end of what is to be read.
+         * (A cut cannot come while a read goes on: both hold fs_lock.  The
+         * page cache answers so to any caller, and this is what it means.) */
+        bool gone = false;
+        void *pg = pagecache_get_page(key, pgidx, true, &gone);
         if (!pg) {
+            if (gone) {
+                return (ssize_t)done;
+            }
             return done > 0 ? (ssize_t)done : -EIO;
         }
         memcpy(d + done, (uint8_t *)pg + poff, chunk);
@@ -1761,7 +1779,11 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
          * takes ext2_io_lock itself on a fill miss). */
         spin_unlock_irqrestore(&ext2_io_lock, daif);
 
-        void *pg = pagecache_get_page(key, pos / PAGE_SIZE, true);
+        /* A hole filled with a block of the file's own: the page goes into the
+         * cache as zeros, and is not handed out as the file's until the bytes
+         * are in it. */
+        void *pg = newly_alloc ? pagecache_get_page_to_write(key, pos / PAGE_SIZE)
+                               : pagecache_get_page(key, pos / PAGE_SIZE, true, NULL);
         if (!pg) {
             return done > 0 ? (ssize_t)done : -ENOMEM;
         }
@@ -1772,6 +1794,9 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
         }
         memcpy((uint8_t *)pg + (pos % PAGE_SIZE), s + done, chunk);
         pagecache_mark_dirty(pg);
+        if (newly_alloc) {
+            pagecache_filled(pg);
+        }
         pagecache_put_page(pg);
 
         daif = spin_lock_irqsave(&ext2_io_lock);

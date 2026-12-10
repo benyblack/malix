@@ -22,6 +22,9 @@ struct pc_page {
     uint32_t        pgidx;
     void           *page;       /* kernel VA of the 4 KiB page */
     bool            dirty;
+    /* a write is making the page: zeros, or part of what it will hold, until
+     * the write says it is whole (pagecache_get_page_to_write) */
+    bool            filling;
     uint32_t        dirty_gen;  /* made one more each time the page is made dirty */
     uint32_t        tried;      /* the flush walk that tried the page last */
     /* invalidated while still mapped by a process: kept for the mappings
@@ -156,7 +159,24 @@ static void remove_locked(struct pc_page *p) {
     kfree(p);
 }
 
-void *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create) {
+static struct pc_page *lookup_by_va_locked(void *page_va);
+
+static void *get_page(struct pc_key key, uint32_t pgidx, bool create, bool for_write,
+                      bool *gone);
+
+void *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create, bool *gone) {
+    if (gone) {
+        *gone = false;
+    }
+    return get_page(key, pgidx, create, false, gone);
+}
+
+void *pagecache_get_page_to_write(struct pc_key key, uint32_t pgidx) {
+    return get_page(key, pgidx, true, true, NULL);
+}
+
+static void *get_page(struct pc_key key, uint32_t pgidx, bool create, bool for_write,
+                      bool *gone) {
     for (;;) {
         uint64_t daif = spin_lock_irqsave(&pc_lock);
         struct pc_page *p = find_locked(key, pgidx);
@@ -187,9 +207,15 @@ void *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create) {
             pfree(page);
             return NULL;
         }
-        if (fill && fill(key.mount, key.ino, pgidx, page) < 0) {
+        int rc = fill ? fill(key.mount, key.ino, pgidx, page) : 0;
+        if (rc < 0 && !(for_write && rc == PC_PAGE_GONE)) {
+            /* A page of a file that has none here is had by a write alone,
+             * which makes the file's page: any other caller is told. */
             pfree(page);
             kfree(p);
+            if (gone) {
+                *gone = rc == PC_PAGE_GONE;
+            }
             return NULL;
         }
 
@@ -214,10 +240,28 @@ void *pagecache_get_page(struct pc_key key, uint32_t pgidx, bool create) {
         p->pgidx  = pgidx;
         p->page   = page;
         p->refcnt = 2; /* cache reference + caller reference */
+        p->filling = for_write; /* put in by a write: not the file's until it is whole */
         insert_locked(p);
         spin_unlock_irqrestore(&pc_lock, daif);
         return p->page;
     }
+}
+
+void pagecache_filled(void *page_va) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = lookup_by_va_locked(page_va);
+    if (p) {
+        p->filling = false;
+    }
+    spin_unlock_irqrestore(&pc_lock, daif);
+}
+
+bool pagecache_page_filling(void *page_va) {
+    uint64_t daif = spin_lock_irqsave(&pc_lock);
+    struct pc_page *p = lookup_by_va_locked(page_va);
+    bool filling = p && p->filling;
+    spin_unlock_irqrestore(&pc_lock, daif);
+    return filling;
 }
 
 static struct pc_page *lookup_by_va_locked(void *page_va) {

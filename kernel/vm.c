@@ -1038,13 +1038,14 @@ static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool wri
     }
 
     /* A page that the mapping's data covers whole and that the cache has is
-     * the file's: what a truncate or an unlink took out of a file is not in
-     * the cache.  So the file is not asked, and the faults of a program's
-     * own pages cost what they did. */
+     * the file's, or one a write is making (asked of below): what a truncate
+     * or an unlink took out of a file is not in the cache.  So the file is
+     * not asked here, and the faults of a program's own pages cost what they
+     * did. */
     void *pg = NULL;
     int64_t have = (int64_t)PAGE_SIZE;
     if (data_avail >= (int64_t)PAGE_SIZE) {
-        pg = pagecache_get_page(key, pgidx, false);
+        pg = pagecache_get_page(key, pgidx, false, NULL);
     }
     if (!pg) {
         /* how much of the file is on the page now */
@@ -1055,10 +1056,20 @@ static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool wri
         if (data_avail > 0 && data_avail < have) {
             have = data_avail; /* the BSS of the segment starts on this page */
         }
-        pg = pagecache_get_page(key, pgidx, true);
+        bool gone = false;
+        pg = pagecache_get_page(key, pgidx, true, &gone);
         if (!pg) {
-            return -ENOMEM;
+            /* the file was cut since its size was read a moment ago */
+            return gone ? VM_FAULT_SIGBUS : -ENOMEM;
         }
+    }
+    /* A write is making the page and has not said the file's new size: the
+     * page is not the file's yet.  What the file has now is asked, and a page
+     * past that is not mapped. */
+    if (pagecache_page_filling(pg) &&
+        (int64_t)file_size_now(v->file) <= (int64_t)page_file_start) {
+        pagecache_put_page(pg);
+        return VM_FAULT_SIGBUS;
     }
     if (have >= (int64_t)PAGE_SIZE) {
         /* Full page of file data: shared page-cache page */

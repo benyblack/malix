@@ -1485,6 +1485,276 @@ int main(int argc, char **argv) {
 """
 
 
+
+# Pages of zeros the file never held, read through a mapping.  Built by gcc,
+# one piece, put at /disk/filltest and run in Boot 2.
+FILL_C = r"""
+/* Zeros that were never the file's, read through a mapping.
+ *
+ * A mapping's fault looks at the file's size, then asks the page cache for
+ * the page.  With a cut of the file in between, the cache filled the page
+ * from the file as it was now, found nothing on it, and put a page of zeros
+ * in the cache as the file's page: the fault mapped it with the size it had
+ * read before the cut, and a later fault, finding it in the cache, mapped it
+ * too.  And a write that fills a hole put its page in the cache as zeros
+ * before its bytes went in.  Here a writer cuts a file to nothing and writes
+ * it whole again, four pages each carrying a mark, and a reader maps the file
+ * the moment it is whole and reads its pages a moment later, that moment
+ * sweeping over the writer's cycle.  A page may be taken from under the
+ * reader's mapping (SIGBUS: the file was cut): what may not be read is a page
+ * the file never held. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define D "/disk/fill"
+#define FILE D "/file"
+#define FLAG "/tmp/filltest.flag"
+#define PAGE 4096
+#define NPAGES 4
+#define TRIES 3000
+#define WAIT_STEP_US 20
+#define WAIT_STEPS 150
+#define MAGIC 0x46494C4CU /* FILL */
+
+static uint8_t copy[PAGE];
+static volatile uint64_t *w;
+static int fails, cases;
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+}
+
+/* Up to a minute for a word to hold WANT: 0 when it never does */
+static int wait_word(volatile uint64_t *f, uint64_t want) {
+    double until = now_us() + 60e6;
+    while (*f != want) {
+        if (now_us() > until) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void wait_us(double us) {
+    double until = now_us() + us;
+    while (now_us() < until) {
+    }
+}
+
+static int ok(const char *what, int cond) {
+    cases++;
+    if (!cond) {
+        printf("[fill] FAIL: %s\n", what);
+        fails++;
+    }
+    return cond;
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Page P of the file, written the VTH time: its three numbers in the first
+ * sixteen bytes, and a byte for every place after them from all three */
+static void make_page(uint8_t *pg, int p, int v) {
+    put32(pg, MAGIC);
+    put32(pg + 4, (uint32_t)p);
+    put32(pg + 8, (uint32_t)v);
+    put32(pg + 12, 0);
+    for (int k = 16; k < PAGE; k++) {
+        pg[k] = (uint8_t)('a' + (p * 7 + v * 3 + k) % 26);
+    }
+}
+
+/* Whether a page read carries the file's mark: its magic and its number */
+static int marked(const uint8_t *pg, int p) {
+    return get32(pg) == MAGIC && get32(pg + 4) == (uint32_t)p;
+}
+
+/* Whether a marked page is whole: every byte of it its header's */
+static int whole(const uint8_t *pg, int p) {
+    uint8_t want[PAGE];
+    make_page(want, p, (int)get32(pg + 8));
+    return memcmp(pg, want, PAGE) == 0;
+}
+
+static sigjmp_buf away;
+
+static void on_away(int sig) {
+    (void)sig;
+    siglongjmp(away, 1);
+}
+
+/* A page of a mapping copied out: 1 when the page was taken from under it */
+static int copy_mapped(const uint8_t *from) {
+    if (sigsetjmp(away, 1) == 0) {
+        memcpy(copy, from, PAGE);
+        return 0;
+    }
+    return 1;
+}
+
+/* The writer: the file cut to nothing and written again, until told to
+ * stop.  Each of its writes is one page. */
+static void writer(void) {
+    static uint8_t page[PAGE];
+    int version = 0;
+    for (;;) {
+        int fd = open(FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            w[5] = errno;
+            _exit(1);
+        }
+        for (int p = 0; p < NPAGES; p++) {
+            make_page(page, p, version);
+            if (write(fd, page, PAGE) != PAGE) {
+                w[5] = errno ? errno : EIO;
+                _exit(1);
+            }
+        }
+        close(fd);
+        w[1] = (uint64_t)++version;
+        if (w[0] == 2) {
+            _exit(0);
+        }
+    }
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    mkdir(D, 0755);
+    unlink(FILE);
+    static uint8_t zero[PAGE];
+    int sfd = open(FLAG, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (sfd < 0 || write(sfd, zero, PAGE) != PAGE) {
+        printf("[fill] FAIL: no %s: %s\n", FLAG, strerror(errno));
+        return 1;
+    }
+    /* words: 0 the step, 1 the versions the writer has written, 2 the tries
+     * that mapped a whole file, 3 the pages read, 4 the pages taken from
+     * under a mapping, 5 what a write that could not go on said */
+    w = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (w == MAP_FAILED) {
+        printf("[fill] FAIL: no shared %s: %s\n", FLAG, strerror(errno));
+        return 1;
+    }
+    close(sfd);
+
+    signal(SIGBUS, on_away);
+    signal(SIGSEGV, on_away);
+    pid_t wpid = fork();
+    if (wpid == 0) {
+        writer();
+    }
+    int writing = wpid > 0 && wait_word(&w[1], 1);
+
+    long read = 0, taken = 0, nomark = 0, torn = 0, mapped = 0;
+    long first = -1;
+    int tries = 0;
+    for (int i = 0; i < TRIES && nomark < 20; i++) {
+        tries++;
+        int fd = open(FILE, O_RDONLY);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0) {
+            close(fd);
+            wait_us(20);
+            continue;
+        }
+        /* the mapping is made the moment the file is whole */
+        if (st.st_size != NPAGES * PAGE) {
+            close(fd);
+            continue;
+        }
+        const uint8_t *m = mmap(NULL, NPAGES * PAGE, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) {
+            continue;
+        }
+        mapped++;
+        /* a moment, sweeping over the writer's cycle, and then the pages */
+        wait_us((double)((i * 7) % WAIT_STEPS) * WAIT_STEP_US);
+        for (int p = 0; p < NPAGES; p++) {
+            if (copy_mapped(m + (size_t)p * PAGE)) {
+                taken++;
+                continue;
+            }
+            read++;
+            if (!marked(copy, p)) {
+                if (first < 0) {
+                    first = i;
+                }
+                if (nomark < 4) {
+                    /* what the first few read as: all zeros was what they read */
+                    int zeros = 1;
+                    for (int k = 0; k < PAGE; k++) {
+                        zeros = zeros && copy[k] == 0;
+                    }
+                    printf("[fill] try %d, page %d: %s, its first words", i, p,
+                           zeros ? "all zeros" : "not zeros");
+                    for (int k = 0; k < 16; k += 4) {
+                        printf(" %08lx", (unsigned long)get32(copy + k));
+                    }
+                    printf("\n");
+                }
+                nomark++;
+            } else if (!whole(copy, p)) {
+                torn++;
+            }
+        }
+        munmap((void *)m, NPAGES * PAGE);
+    }
+    w[0] = 2;
+    int st = -1;
+    int ended = wpid > 0 && waitpid(wpid, &st, 0) == wpid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+
+    printf("[fill] %d tries: %ld mappings of the whole file, %ld pages read through them, "
+           "%ld taken from under them, %ld the file never held, %ld torn; the writer wrote %lu versions\n",
+           tries, mapped, read, taken, nomark, torn, (unsigned long)w[1]);
+    if (nomark) {
+        printf("[fill] the first page the file never held was read at try %ld of %d\n", first, tries);
+    }
+    ok("the writer wrote the file again and again", writing && w[1] > 10);
+    ok("the writer ended well", ended && w[5] == 0);
+    ok("pages were read through mappings of the whole file", mapped >= 100 && read >= 100);
+    ok("no page read through a mapping was without the file's mark", nomark == 0);
+    ok("and no page was torn", torn == 0);
+
+    w[0] = 3;
+    munmap((void *)w, PAGE);
+    unlink(FLAG);
+    unlink(FILE);
+    rmdir(D);
+    if (fails) {
+        printf("[fill] FAIL: %d of %d cases\n", fails, cases);
+        return 1;
+    }
+    printf("[fill] PASS: %d cases\n", cases);
+    return 0;
+}
+"""
+
+
 def build_one(workdir, name, source):
     """A program in one piece (no C library to put on the disk), from its
     source in this file: where it is.  None where the build container has no
@@ -1653,6 +1923,7 @@ def main() -> int:
         ("appendtest", APPEND_C, "appends to one file from descriptors opened before"),
         ("heldtest", HELD_C, "a file let go of its name while it is held"),
         ("cuttest", CUT_C, "a file cut to a length and made longer again"),
+        ("filltest", FILL_C, "zeros the file never held, read through a mapping"),
     ):
         staged[name] = build_one(workdir, name, source)
         if staged[name] is not None:
@@ -1812,6 +2083,16 @@ def main() -> int:
         if staged["cuttest"] is not None:
             sess2.run_cmd("/disk/cuttest", ["[cut] PASS"], timeout=120.0)
             print("[pass] Boot 2: a file cut to a length loses what lay beyond it")
+
+        # Zeros the file never held, read through a mapping made when the file
+        # was whole.  On the kernel before, in three runs, 20 pages without the
+        # file's mark in 97, 155 and 113 mappings of the whole file, the first
+        # read at the second or the third try, all zeros: a mapping's fault
+        # filled a page after a cut, and the cache kept its zeros as the file's
+        # page.
+        if staged["filltest"] is not None:
+            sess2.run_cmd("/disk/filltest", ["[fill] PASS"], timeout=120.0)
+            print("[pass] Boot 2: a mapping reads no page of zeros the file never held")
 
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
         sess2.run_cmd("t2test diskverify", ["[t2test] PASS diskmap_verified"], timeout=30.0)

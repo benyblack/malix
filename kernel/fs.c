@@ -542,7 +542,7 @@ static ssize_t symlink_target_locked(struct inode *in, char *buf, size_t bufsz) 
         if (chunk > len - done) {
             chunk = len - done;
         }
-        void *pg = pagecache_get_page(key, pIdx, false);
+        void *pg = pagecache_get_page(key, pIdx, false, NULL);
         if (pg) {
             memcpy(d + done, (uint8_t *)pg + pOff, chunk);
             pagecache_put_page(pg);
@@ -659,7 +659,7 @@ static ssize_t inode_write_bytes(struct inode *in, uint32_t off, const void *src
         uint32_t pIdx = pos / PAGE_SIZE;
         uint32_t pOff = pos % PAGE_SIZE;
 
-        void *pg = pagecache_get_page(key, pIdx, true);
+        void *pg = pagecache_get_page(key, pIdx, true, NULL);
         if (!pg) {
             return written > 0 ? (ssize_t)written : -ENOMEM;
         }
@@ -707,7 +707,7 @@ static ssize_t read_inode_locked(struct inode *in, uint32_t off, void *dst, size
         if (chunk > len - done) {
             chunk = len - done;
         }
-        void *pg = pagecache_get_page(key, pIdx, false);
+        void *pg = pagecache_get_page(key, pIdx, false, NULL);
         if (pg) {
             memcpy(d + done, (uint8_t *)pg + pOff, chunk);
             pagecache_put_page(pg);
