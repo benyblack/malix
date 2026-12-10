@@ -429,7 +429,7 @@ def main() -> int:
         print(__doc__)
         return 2
     kernel = sys.argv[1]
-    cpus = int(sys.argv[2]) if len(sys.argv) > 2 else 2
+    cpus = int(sys.argv[2]) if len(sys.argv) > 2 else qemu_hang.default_cpus()
     only = sys.argv[3:] or None
     sess, wire, host = machine(kernel, cpus, PORT)
     try:

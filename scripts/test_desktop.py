@@ -122,7 +122,7 @@ def main() -> int:
         "-M", "virt,gic-version=2",
         "-cpu", "cortex-a53",
         "-m", "256M",
-        "-smp", "1",
+        "-smp", str(qemu_hang.default_cpus()),
         "-nic", "none",
         "-display", "none",
         "-serial", "stdio",

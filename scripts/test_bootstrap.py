@@ -133,7 +133,8 @@ class Session:
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         cmd = ["qemu-system-aarch64", "-M", "virt,gic-version=2",
-               "-cpu", "cortex-a53", "-m", "128M", "-smp", "1", "-nic", "none",
+               "-cpu", "cortex-a53", "-m", "128M",
+               "-smp", str(qemu_hang.default_cpus()), "-nic", "none",
                "-nographic", "-monitor", "none",
                *qemu_hang.gdb_args(self.gdb_port),
                "-drive", "file=%s,if=none,format=raw,id=hd0" % disk,

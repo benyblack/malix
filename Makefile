@@ -49,7 +49,7 @@ SELFHOST_IMG := $(SELFHOST_SRC)/out/malix.img
 SELFHOST_ELF := $(SELFHOST_SRC)/out/malix.elf
 
 QEMU         := qemu-system-aarch64
-QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 1 -nic none -nographic
+QEMU_FLAGS   := -M virt,gic-version=2 -cpu cortex-a53 -m 128M -smp 4 -nic none -nographic
 
 HOST_OS      := $(shell uname -s)
 HOST_ARCH    := $(shell uname -m)
@@ -237,10 +237,10 @@ vm-build: applevz
 	$(MAKE) -C tools/malix-vm
 
 vm-run: vm-build
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128
 
 vm-gui: vm-build
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128 --net --gui
 
 # A disk with Malix installed on it, as make install writes it on Malix: the
 # image at the root of an ext2 disk with its sha256 beside it
@@ -251,7 +251,7 @@ vm-disk: docker-ensure
 # and reboot come back in the kernel Malix built
 vm-disk-gui: vm-disk
 	$(MAKE) -C tools/malix-vm
-	./build/malix-vm --disk build-applevz/malix.disk --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --disk build-applevz/malix.disk --cpus 4 --mem 128 --net --gui
 
 test-vm: vm-build
 	python3 scripts/test_vm.py
@@ -477,17 +477,17 @@ vm-build: applevz
 	@if [ "$(HOST_OS)" = "Darwin" ]; then $(MAKE) -C tools/malix-vm; else echo "Note: tools/malix-vm requires macOS host"; fi
 
 vm-run:
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128
 
 vm-gui:
-	./build/malix-vm --kernel build-applevz/malix.img --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --kernel build-applevz/malix.img --cpus 4 --mem 128 --net --gui
 
 vm-disk: applevz
 	python3 scripts/make_disk.py build-applevz/malix.disk build-applevz/malix.img
 
 vm-disk-gui: vm-disk
 	$(MAKE) -C tools/malix-vm
-	./build/malix-vm --disk build-applevz/malix.disk --cpus 2 --mem 128 --net --gui
+	./build/malix-vm --disk build-applevz/malix.disk --cpus 4 --mem 128 --net --gui
 
 test-vm:
 	python3 scripts/test_vm.py
@@ -562,8 +562,8 @@ test-desktop: $(KERNEL_ELF)
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input virtio
 	python3 scripts/test_desktop.py $(KERNEL_ELF) --input usb
 
-# The desktop under -smp 2 with a stream of USB input: every poll wake from
-# one CPU must let a poller on the other sleep again (a livelock here froze
+# The desktop under -smp 4 with a stream of USB input: every poll wake from
+# one CPU must let a poller on another sleep again (a livelock here froze
 # the system), and the shell must keep answering throughout
 test-desktop-smp: $(KERNEL_ELF)
 	python3 scripts/test_desktop_smp.py $(KERNEL_ELF)
@@ -579,7 +579,7 @@ test-poll-sock: $(KERNEL_ELF)
 
 # Linux signal masks and waits (rt_sigprocmask, rt_sigaction sa_mask,
 # rt_sigpending, sigsuspend, pselect6, ppoll, epoll_pwait, nanosleep and
-# SIGSTOP/SIGCONT) and GNU make -j4's pipe job server, on 1 and 2 CPUs
+# SIGSTOP/SIGCONT) and GNU make -j4's pipe job server, on 1 and 4 CPUs
 test-signals: $(KERNEL_ELF)
 	python3 scripts/test_signals.py $(KERNEL_ELF)
 

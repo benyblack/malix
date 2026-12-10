@@ -41,7 +41,7 @@ private func printUsage(to handle: FileHandle = .standardOutput) {
       --initrd <path>     Path to initial ramdisk image
       --disk <path>       Path to raw disk image (virtio-blk, read-write)
       --cmdline <str>     Kernel command line (default: "console=hvc0")
-      --cpus <n>          Number of vCPUs (default: 2, clamped to host limits)
+      --cpus <n>          Number of vCPUs (default: 4, clamped to host limits)
       --mem <MiB>         Guest memory size in MiB (default: 128)
       --net               Attach a NAT virtio-net device
       --gpu               Attach a virtio-gpu device with a 1024x768 scanout
@@ -91,7 +91,7 @@ private struct Options {
     var diskPaths: [String] = []
     var cmdline: String = "console=hvc0"
     var cmdlineUserSpecified = false
-    var cpus: Int = 2
+    var cpus: Int = 4
     var memoryMiB: UInt64 = 128
     var enableNet: Bool = false
     var enableGpu: Bool = false

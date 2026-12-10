@@ -3,7 +3,7 @@
 
 Compiles a small C program against Debian's glibc on the build host and stages
 it on a minimal ext2 disk beside GNU make, dash, sleep and libc.so.6.  On a
-booted Malix (once on 1 CPU, once on 2 CPUs), the program checks:
+booted Malix (once on 1 CPU, once on 4 CPUs), the program checks:
 
   1. rt_sigprocmask / rt_sigaction sa_mask / rt_sigpending bit alignment
      (Linux sigset_t keeps signal 1 in bit 0, the kernel keeps signal n in
@@ -574,7 +574,7 @@ def main() -> int:
         assert code == 0, f"failed to compile sigtest:\n{out}{err}"
         build_disk(disk, exe)
 
-        for ncpus in (1, 2):
+        for ncpus in (1, 4):
             vm = QemuSession(kernel_elf, disk, ncpus=ncpus)
             try:
                 boot = vm.read_until("malix:/# ", timeout=30.0)

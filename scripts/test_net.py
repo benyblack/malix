@@ -47,7 +47,7 @@ def main() -> int:
         "-M", "virt,gic-version=2",
         "-cpu", "cortex-a53",
         "-m", "128M",
-        "-smp", "1",
+        "-smp", str(qemu_hang.default_cpus()),
         "-nographic",
         "-monitor", "none",
         *qemu_hang.gdb_args(gdb_port),

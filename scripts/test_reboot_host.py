@@ -40,7 +40,8 @@ class Session:
         tty.setraw(slave_fd)
         self.proc = subprocess.Popen(
             ["qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53",
-             "-m", "128M", "-smp", "1", "-nic", "none", "-nographic", "-monitor", "none",
+             "-m", "128M", "-smp", str(qemu_hang.default_cpus()),
+             "-nic", "none", "-nographic", "-monitor", "none",
              *qemu_hang.gdb_args(self.gdb_port),
              "-no-reboot", "-kernel", kernel_elf, "-append", append],
             stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True)

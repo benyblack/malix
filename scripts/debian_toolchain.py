@@ -204,7 +204,9 @@ def run(cmd, cwd=None):
 
 class QemuDiskSession:
     def __init__(self, kernel_elf: str, disk_img: str, mem_mb: int = 512,
-                 cmdline: str = "", ncpus: int = 1) -> None:
+                 cmdline: str = "", ncpus: int = 0) -> None:
+        if ncpus <= 0:
+            ncpus = qemu_hang.default_cpus()
         self.kernel_elf = kernel_elf
         self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()

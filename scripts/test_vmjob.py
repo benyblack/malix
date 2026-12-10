@@ -15,7 +15,9 @@ import qemu_hang  # noqa: E402
 
 
 class QemuSession:
-    def __init__(self, kernel_elf: str, ncpus: int = 1) -> None:
+    def __init__(self, kernel_elf: str, ncpus: int = 0) -> None:
+        if ncpus <= 0:
+            ncpus = qemu_hang.default_cpus()
         self.kernel_elf = kernel_elf
         self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()

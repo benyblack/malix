@@ -24,8 +24,8 @@ import subprocess
 import tempfile
 
 
-def default_cpus(default: int = 1) -> int:
-    """Return guest CPU count from MALIX_CPUS if set, else default."""
+def default_cpus(default: int = 4) -> int:
+    """Return guest CPU count from MALIX_CPUS if set, else default (four)."""
     raw = os.environ.get("MALIX_CPUS", "").strip()
     if not raw:
         return default

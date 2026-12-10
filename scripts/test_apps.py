@@ -112,7 +112,8 @@ def main():
     gdb_port = qemu_hang.pick_gdb_port()
     cmd = [
         "qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53",
-        "-m", "256M", "-smp", "1", "-nic", "none", "-display", "none",
+        "-m", "256M", "-smp", str(qemu_hang.default_cpus()),
+        "-nic", "none", "-display", "none",
         "-serial", "stdio",
         "-monitor", "unix:%s,server,nowait" % MON_SOCK,
         "-qmp", "unix:%s,server,nowait" % QMP_SOCK,

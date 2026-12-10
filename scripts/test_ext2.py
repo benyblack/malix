@@ -18,7 +18,7 @@ import qemu_hang  # noqa: E402
 
 # A hole beyond a file's twelfth block, written while its page is mapped.
 # Built by gcc, one piece (no C library to put on the disk), put at
-# /disk/holeblock, and run on three CPUs in Boot 2.
+# /disk/holeblock, and run on four CPUs in Boot 2.
 HOLEBLOCK_C = r"""
 /* A hole beyond a file's twelfth block, written while its page is mapped.
  *
@@ -544,7 +544,7 @@ int main(void) {
 
 # Appending to one file of a disk's filesystem from descriptors that were
 # opened before the file grew or was cut.  Built by gcc, one piece, put at
-# /disk/appendtest, and run on three CPUs in Boot 2.
+# /disk/appendtest, and run on four CPUs in Boot 2.
 APPEND_C = r"""
 /* Appending to one file of a disk's filesystem.
  *
@@ -1784,7 +1784,9 @@ boot_slow = 1.0  # what the last boot measured, and what the next one starts wit
 
 
 class QemuDiskSession:
-    def __init__(self, kernel_elf: str, disk_img: str, ncpus: int = 1) -> None:
+    def __init__(self, kernel_elf: str, disk_img: str, ncpus: int = 0) -> None:
+        if ncpus <= 0:
+            ncpus = qemu_hang.default_cpus()
         self.kernel_elf = kernel_elf
         self.started = time.monotonic()
         self.slow = boot_slow
@@ -2038,15 +2040,15 @@ def main() -> int:
     assert fsck1.returncode == 0, f"e2fsck after Boot 1 failed with exit code {fsck1.returncode}"
     print("[pass] Boot 1 e2fsck -fn clean (live files, dirs, indirect blocks)")
 
-    # --- BOOT 2: Fresh QEMU boot (-smp 3) verifying persistence, concurrent
+    # --- BOOT 2: Fresh QEMU boot (-smp 4) verifying persistence, concurrent
     # ext2 truncate/unlink vs cold mmap demand paging, exec, rm, leak check ---
-    print("[ext2-test] Boot 2: fresh QEMU boot (-smp 3) verifying persistence and SMP locking...")
-    sess2 = QemuDiskSession(kernel_elf, disk_img, ncpus=3)
+    print("[ext2-test] Boot 2: fresh QEMU boot (-smp 4) verifying persistence and SMP locking...")
+    sess2 = QemuDiskSession(kernel_elf, disk_img)
     try:
         boot2 = sess2.read_until("malix:/# ", timeout=15.0)
         assert "[virtio]" in boot2, f"Missing [virtio] message in Boot 2:\n{boot2}"
         assert "[ext2] mounted" in boot2, f"Missing [ext2] mounted in Boot 2:\n{boot2}"
-        print("[pass] Boot 2: virtio-blk & ext2 remounted (3 CPUs)")
+        print("[pass] Boot 2: virtio-blk & ext2 remounted (4 CPUs)")
 
         free_b2_before = parse_free_pages(sess2.run_cmd("free", ["Mem:", "Pages(4K):"]))
 
@@ -2057,12 +2059,12 @@ def main() -> int:
         print("[pass] Boot 2: /disk/notes/hi.txt, /disk/sh_copy, /disk/big.bin persisted intact!")
 
         # Concurrent ext2 O_TRUNC/unlink vs cold mmap demand-page fills of
-        # /disk/big.bin on 3 CPUs (must not AB-BA deadlock pc_lock/ext2_io_lock)
+        # /disk/big.bin on 4 CPUs (must not AB-BA deadlock pc_lock/ext2_io_lock)
         sess2.run_cmd("t2test disksmp", ["[t2test] PASS disksmp"], timeout=30.0)
-        print("[pass] Boot 2: concurrent ext2 truncate/unlink vs cold mmap fills on 3 CPUs")
+        print("[pass] Boot 2: concurrent ext2 truncate/unlink vs cold mmap fills on 4 CPUs")
 
         # A hole beyond a file's twelfth block, its page mapped while the hole
-        # is written (writer, mapper and a busy page cache on 3 CPUs): the
+        # is written (writer, mapper and a busy page cache on 4 CPUs): the
         # mapping reads zeros or the write, never the bytes a file deleted
         # before left in the block the write was given.  On the kernel before
         # the fix, 20 of 150 looks read a whole page of them.
@@ -2081,7 +2083,7 @@ def main() -> int:
             print("[pass] Boot 2: rename on the disk's filesystem")
 
         # Appending to one file from descriptors that were opened before the
-        # file grew or was cut (three processes on three CPUs).  On the
+        # file grew or was cut (three processes on four CPUs).  On the
         # kernel before, 8 of the 14 cases failed each of three runs: of 600
         # records the three wrote at once, 239, 249 and 244 were written
         # over; an append after another descriptor's write landed over the
@@ -2092,7 +2094,7 @@ def main() -> int:
             print("[pass] Boot 2: an append lands at the end of the file as it is now")
 
         # A file let go of its name while a process holds it: unlinked, and
-        # renamed over, with forty files made in between (three CPUs).  On
+        # renamed over, with forty files made in between (four CPUs).  On
         # the kernel before, BEFORE_HELD.
         if staged["heldtest"] is not None:
             sess2.run_cmd("/disk/heldtest", ["[held] PASS"], timeout=90.0)
@@ -2162,7 +2164,7 @@ def main() -> int:
     # descriptor was closed first: e2fsck, below, says. ---
     if staged["heldtest"] is not None:
         print("[ext2-test] Boot 3: the machine stops with a deleted file and a removed directory held...")
-        sess3 = QemuDiskSession(kernel_elf, disk_img, ncpus=3)
+        sess3 = QemuDiskSession(kernel_elf, disk_img)
         try:
             boot3 = sess3.read_until("malix:/# ", timeout=15.0)
             assert "[ext2] mounted" in boot3, f"Missing [ext2] mounted in Boot 3:\n{boot3}"

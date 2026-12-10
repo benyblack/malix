@@ -191,9 +191,9 @@ class QemuSession:
 
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    smp = 4 if "--smp4" in sys.argv else 1
+    smp = 1 if "--smp1" in sys.argv else qemu_hang.default_cpus()
     if len(args) != 1:
-        print(f"usage: {sys.argv[0]} <build/malix.elf> [--smp4]", file=sys.stderr)
+        print(f"usage: {sys.argv[0]} <build/malix.elf> [--smp1]", file=sys.stderr)
         return 2
     kernel_elf = args[0]
 
