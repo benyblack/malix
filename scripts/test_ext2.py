@@ -1771,9 +1771,24 @@ def build_one(workdir, name, source):
     return exe
 
 
+# A boot takes a second at the most on a host that is free to run the machine.  A host
+# under load makes all the guest does slower by as much: the case of a file cut
+# to a length takes 24 s on a free host, and had not ended in 120 s while the
+# host was at a load of 136.  Each boot measures how long it took, and what
+# every wait of that boot is given grows with it, to thirty times at the most.
+# A load that comes after the boot is not seen: the two longest cases are
+# given 300 s for that, twelve times what they take on a free host.
+BOOT_FREE_S = 1.0
+SLOWEST = 30.0
+boot_slow = 1.0  # what the last boot measured, and what the next one starts with
+
+
 class QemuDiskSession:
     def __init__(self, kernel_elf: str, disk_img: str, ncpus: int = 1) -> None:
         self.kernel_elf = kernel_elf
+        self.started = time.monotonic()
+        self.slow = boot_slow
+        self.up = False
         self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
@@ -1802,6 +1817,8 @@ class QemuDiskSession:
         self.transcript = []
 
     def read_until(self, marker: str, timeout: float = 15.0) -> str:
+        global boot_slow
+        timeout *= self.slow
         buf = ""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -1818,6 +1835,15 @@ class QemuDiskSession:
                 buf += text
                 self.transcript.append(text)
                 if marker in buf:
+                    if marker == "malix:/# " and not self.up:
+                        self.up = True
+                        self.slow = min(max((time.monotonic() - self.started) / BOOT_FREE_S, 1.0),
+                                        SLOWEST)
+                        boot_slow = max(boot_slow, self.slow)
+                        if self.slow > 1.5:
+                            print(f"[ext2-test] this boot took {time.monotonic() - self.started:.1f} s "
+                                  f"against {BOOT_FREE_S:.1f} s on a free host: what each wait is "
+                                  f"given here is {self.slow:.1f} times what it is there")
                     return buf
             elif self.proc.poll() is not None:
                 break
@@ -2081,7 +2107,7 @@ def main() -> int:
         # the disk once the pages had left the cache), and a second file of
         # 2000 pages did not fit after one was cut to 100 pages.
         if staged["cuttest"] is not None:
-            sess2.run_cmd("/disk/cuttest", ["[cut] PASS"], timeout=120.0)
+            sess2.run_cmd("/disk/cuttest", ["[cut] PASS"], timeout=300.0)
             print("[pass] Boot 2: a file cut to a length loses what lay beyond it")
 
         # Zeros the file never held, read through a mapping made when the file
@@ -2091,7 +2117,7 @@ def main() -> int:
         # filled a page after a cut, and the cache kept its zeros as the file's
         # page.
         if staged["filltest"] is not None:
-            sess2.run_cmd("/disk/filltest", ["[fill] PASS"], timeout=120.0)
+            sess2.run_cmd("/disk/filltest", ["[fill] PASS"], timeout=300.0)
             print("[pass] Boot 2: a mapping reads no page of zeros the file never held")
 
         # Verify MAP_SHARED mmap-written data survived the reboot (writeback)
