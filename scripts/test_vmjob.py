@@ -219,12 +219,15 @@ def main() -> int:
         print("[pass] Ctrl-C kills only the foreground job (background sleep survived)")
 
         # --- kill -9 %n by job spec, then by pid ---
-        sess.run_cmd("kill -9 %1", [])
-        # The shell reports a finished job after a command line, and the
-        # killed one has to have had its turn on a CPU first: the notice
-        # comes with the next line, or with one after it (one run in some
-        # dozens lost it when the line's own echo and the shell ran first)
-        reap_out = ""
+        # The shell reports a finished job before a prompt, and no sooner:
+        # the killed one has to have had its turn on a CPU first.  The notice
+        # comes with the prompt after a command line: mostly the next one;
+        # one after it, when the line's own echo and the shell ran before
+        # the killed one (one run in sixteen, once, before this asked with
+        # more lines); or the one after the kill itself, when a timer tick
+        # gave the killed one its turn in between (2 of 900 kills in one
+        # boot).  All of them are read.
+        reap_out = sess.run_cmd("kill -9 %1", [])
         for _ in range(10):
             reap_out += sess.run_cmd("echo reaped_killed", ["reaped_killed"])
             if "[1]+ Done sleep 30" in reap_out:
