@@ -15,6 +15,7 @@ struct cpu {
     uint64_t       ticks;
     int            noff;
     bool           intena;
+    volatile bool  need_resched; /* a process was woken on this CPU: it gives way before user mode */
 };
 
 void        smp_init_boot_cpu(void);

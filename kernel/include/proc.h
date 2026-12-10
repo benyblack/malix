@@ -168,6 +168,7 @@ struct proc {
     bool               dying;     /* exit_group in flight: die at next check */
     bool               exec_orphan; /* detached from group by execve-from-thread */
     bool               group_exiting; /* leader: exit_group code recorded */
+    bool               woke;      /* made runnable since it last gave way at a tick: it goes before the rest */
     void              *sleep_chan;
     uint64_t           wake_tick;
     uint64_t           ticks;

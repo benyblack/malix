@@ -8,6 +8,7 @@
 #include "proc.h"
 #include "psci.h"
 #include "syscall.h"
+#include "smp.h"
 #include "timer.h"
 #include "uart.h"
 #include "virtio.h"
@@ -48,6 +49,10 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         }
         proc_check_signals(tf);
         proc_check_kstack(p);
+        /* a process was woken while this one was in the kernel: it runs now */
+        if (smp_cpu()->need_resched) {
+            proc_yield();
+        }
         return;
     }
 
@@ -152,6 +157,9 @@ void trap_irq_handler(struct trap_frame *tf, uint64_t from_el0) {
     gic_eoi_irq(iar);
 
     if (do_yield) {
+        proc_yield();
+    } else if (from_el0 && smp_cpu()->need_resched) {
+        /* an interrupt woke a process: the one running gives way to it now */
         proc_yield();
     }
     if (from_el0) {
