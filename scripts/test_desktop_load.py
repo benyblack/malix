@@ -80,8 +80,10 @@ With a read at 0.94 to 0.97 ms the kernel as it was is judged, and the ping
 of the shell fails.  A runner of CI has four cores.  In the first run of
 this suite on one, on the kernel as it is, the shell answered a ping of its
 own in 27.8 ms under the build and an echo in 50 ms, one ping took 1.4 s,
-and 11 sleeps were later than 100 ms; what a read costs there was not
-measured.
+and 11 sleeps were later than 100 ms.  In the run that carried this
+control, a read cost 7.8 ms at the mean there and 157 ms at the worst, and
+the times under the build, 25.6 ms for the ping of the shell's own, were
+said and not judged.
 
 The build guests build with three jobs; this one runs four, to have all
 four CPUs taken and the desktop live with it.  The numbers are those of a
