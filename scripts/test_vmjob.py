@@ -278,6 +278,64 @@ def main() -> int:
         sess.run_cmd("echo cleaned", ["cleaned"])
         print("[pass] SIGTTIN-stopped job killed cleanly")
 
+        # --- a job that was stopped keeps its place until it dies, and gives
+        # it up then.  Nine stopped and killed one after the other, each told
+        # of as the first was and told of at its end.  Until the shell dealt
+        # with what came for a job after its stop, a stopped job kept its
+        # place for good and the eighth job after got none: stopped, with
+        # nothing said ---
+        for i in range(9):
+            sess.send("sleep 10")
+            sess.read_until("sleep 10", timeout=5.0)
+            time.sleep(1.0)
+            sess.send_raw(b"\x1a")
+            zc_out = sess.read_until("malix:/# ", timeout=5.0)
+            m = re.search(r"\[(\d+)\]\+ Stopped sleep 10", zc_out)
+            assert m, f"Job {i + 1} of nine stopped and killed: expected a Stopped message:\n{zc_out}"
+            # The end comes with a prompt after the killed one has had its
+            # turn on a CPU: mostly the next one
+            end = f"[{m.group(1)}]+ Done sleep 10"
+            kill_out = sess.run_cmd(f"kill -9 %{m.group(1)}", [])
+            for _ in range(10):
+                if end in kill_out:
+                    break
+                kill_out += sess.run_cmd("echo reaped_killed", ["reaped_killed"])
+            assert end in kill_out, f"Job {i + 1} of nine killed: expected its end to be told:\n{kill_out}"
+        jobs_out = sess.run_cmd("jobs", [])
+        assert "sleep 10" not in jobs_out, f"Nine jobs stopped and killed, and `jobs` still has:\n{jobs_out}"
+        print("[pass] nine jobs stopped and killed one after the other: each told of, none left in `jobs`")
+
+        # --- fg of a stopped job, and Ctrl-Z again under it: told of, and
+        # still there for `jobs` and `%n`.  Until `fg` kept a job that was
+        # stopped under it, the job was taken from the table whatever had
+        # come of it, and this one could be reached by neither.  The job is a
+        # `sleep`, which runs on when it is continued.  A `cat` stopped in its
+        # read of the terminal does not: by the time the process runs again
+        # the read has failed, and it ends.  That is the kernel's, and is not
+        # mended here ---
+        sess.send("sleep 10")
+        sess.read_until("sleep 10", timeout=5.0)
+        time.sleep(1.0)
+        sess.send_raw(b"\x1a")
+        zc_out = sess.read_until("malix:/# ", timeout=5.0)
+        m = re.search(r"\[(\d+)\]\+ Stopped sleep 10", zc_out)
+        assert m, f"Expected the stopped sleep to be told of:\n{zc_out}"
+        job = m.group(1)
+        sess.send(f"fg %{job}")
+        time.sleep(0.5)
+        sess.send_raw(b"\x1a")
+        zc_out = sess.read_until("malix:/# ", timeout=5.0)
+        assert f"[{job}]+ Stopped sleep 10" in zc_out, f"Expected the job to be told of stopped again:\n{zc_out}"
+        jobs_out = sess.run_cmd("jobs", [f"[{job}]", "Stopped", "sleep 10"])
+        end = f"[{job}]+ Done sleep 10"
+        kill_out = sess.run_cmd(f"kill -9 %{job}", [])
+        for _ in range(10):
+            if end in kill_out:
+                break
+            kill_out += sess.run_cmd("echo reaped_killed", ["reaped_killed"])
+        assert end in kill_out, f"Expected the job's end to be told:\n{kill_out}"
+        print("[pass] a job stopped again under fg keeps its place: told of, in `jobs`, killed by %n")
+
         # --- /proc/<pid>/status exposes PGid/Sid; ps has a PGID column ---
         status_out = sess.run_cmd("cat /proc/1/status", ["Name:", "Pid:", "PPid:", "PGid:", "Sid:", "State:"])
         print("[pass] /proc/1/status shows PGid and Sid")

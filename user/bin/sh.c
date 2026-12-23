@@ -87,7 +87,11 @@ static void job_remove(struct job *j) {
     j->id = 0;
 }
 
-/* Report (and reap) finished/stopped background jobs asynchronously */
+/* Report (and reap) finished/stopped background jobs asynchronously.  What
+ * comes for a job after its first stop is dealt with as its first stop was:
+ * until it was, a job the shell had told of kept its place when it died, and
+ * after eight of them a new job got none.  A stop is told once, be the job
+ * one process or a pipeline whose members stop one after the other. */
 static void reap_jobs(void) {
     for (;;) {
         int st = 0;
@@ -96,25 +100,30 @@ static void reap_jobs(void) {
             break;
         }
         struct job *j = job_by_pgid(w);
-        if (j && !j->notified) {
-            if (WIFSTOPPED(st)) {
-                j->state = JOB_STOPPED;
+        if (!j) {
+            /* Foreground pipeline member: nothing to report here */
+            continue;
+        }
+        if (WIFSTOPPED(st)) {
+            if (j->state != JOB_STOPPED) {
                 if (WSTOPSIG(st) == SIGTTIN) {
                     printf("[%d]+ Stopped (tty input) %s\n", j->id, j->cmd);
                 } else {
                     printf("[%d]+ Stopped %s\n", j->id, j->cmd);
                 }
-                j->notified = true;
-            } else if (WIFCONTINUED(st)) {
-                j->state = JOB_RUNNING;
-            } else if (j->bg) {
-                printf("[%d]+ Done %s\n", j->id, j->cmd);
-                job_remove(j);
-            } else {
-                job_remove(j);
             }
-        } else if (!j) {
-            /* Foreground pipeline member: nothing to report here */
+            j->state = JOB_STOPPED;
+            j->notified = true;
+        } else if (WIFCONTINUED(st)) {
+            j->state = JOB_RUNNING;
+        } else {
+            /* Told of the end of a job the user knows to be there: one put
+             * in the background, or one that was stopped and said so.  A job
+             * that only ever ran in the foreground ends in silence */
+            if (j->bg || j->notified) {
+                printf("[%d]+ Done %s\n", j->id, j->cmd);
+            }
+            job_remove(j);
         }
     }
 }
@@ -782,6 +791,7 @@ static int builtin_fg(const char *spec) {
         j->state = JOB_RUNNING;
     }
     int last_status = 0;
+    bool stopped = false;
     for (;;) {
         int st = 0;
         pid_t w = waitpid(-j->pgid, &st, WUNTRACED | WCONTINUED);
@@ -790,7 +800,9 @@ static int builtin_fg(const char *spec) {
         }
         if (WIFSTOPPED(st)) {
             j->state = JOB_STOPPED;
+            j->notified = true;
             printf("[%d]+ Stopped %s\n", j->id, j->cmd);
+            stopped = true;
             break;
         }
         if (WIFCONTINUED(st)) {
@@ -802,8 +814,13 @@ static int builtin_fg(const char *spec) {
         }
     }
     tcsetpgrp(STDIN_FILENO, shell_pgid);
-    job_remove(j);
-    return last_status;
+    if (!stopped) {
+        job_remove(j);
+    }
+    /* Until it kept a job stopped under it, `fg` took the job from the table
+     * here whatever had come of it, and one stopped again could be reached
+     * by neither `jobs` nor `%n` */
+    return stopped ? 128 + SIGTSTP : last_status;
 }
 
 static int builtin_bg(const char *spec) {
