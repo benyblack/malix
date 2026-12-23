@@ -1209,6 +1209,68 @@ void proc_sleep_ticks(uint64_t ticks) {
     spin_unlock(&proc_lock);
 }
 
+/* Sleep the whole of TICKS: the sleep of the Malix ABI.  Woken before the
+ * time by a signal that would stop it, the sleeper stops where it is, with
+ * the marks the signal check on the way back to user mode gives a stop, and
+ * sleeps what is left when it is continued.  Until it did, the wait was
+ * given up on any signal and the call answered 0: a `sleep` stopped with
+ * Ctrl-Z was over the moment `bg` ran it again, the stop coming on its way
+ * out of the call.  Any other signal ends the wait as before, for the way
+ * back to user mode to take.  The nanosleeps of the Linux ABI keep theirs:
+ * a program there is told the time left and sleeps again itself. */
+static void proc_stop_self(int sig);
+
+void proc_sleep_whole(uint64_t ticks) {
+    struct proc *p = proc_current();
+    if (!p || ticks == 0) {
+        return;
+    }
+    uint64_t deadline = timer_ticks() + ticks;
+    for (;;) {
+        spin_lock(&proc_lock);
+        if (p->dying) {
+            spin_unlock(&proc_lock);
+            return;
+        }
+        uint64_t pending = sig_actionable_mask(p);
+        if (pending != 0) {
+            int sig = 0;
+            for (int s = 1; s < NSIG; s++) {
+                if (pending & (1ULL << s)) {
+                    sig = s;
+                    break;
+                }
+            }
+            bool stops = (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) &&
+                         p->sighand && p->sighand->sig_handlers[sig] == (uint64_t)(uintptr_t)SIG_DFL;
+            if (!stops) {
+                spin_unlock(&proc_lock);
+                return;
+            }
+            uint64_t bit = 1ULL << (uint32_t)sig;
+            bool own = (p->sig_pending & bit) != 0;
+            if (own) {
+                p->sig_pending &= ~bit;
+                p->leader->sig_pending_grp |= bit; /* stays group-wide until SIGCONT */
+            }
+            p->leader->group_stop_sig = (uint8_t)sig;
+            p->leader->stop_reported = false;
+            p->leader->continued = false;
+            spin_unlock(&proc_lock);
+            proc_stop_self(sig);
+            continue;
+        }
+        int64_t left = (int64_t)(deadline - timer_ticks());
+        if (left <= 0) {
+            spin_unlock(&proc_lock);
+            return;
+        }
+        proc_sleep_registered(NULL, (uint64_t)left);
+        /* Resumed (timeout or signal): proc_lock is still held by convention */
+        spin_unlock(&proc_lock);
+    }
+}
+
 static bool proc_wakeup_locked(void *chan) {
     if (!chan) {
         return false;

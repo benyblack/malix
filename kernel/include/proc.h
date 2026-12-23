@@ -230,6 +230,7 @@ void         proc_yield(void);
 void         proc_sleep(void *chan);
 void         proc_sleep_unlock(void *chan, struct spinlock *lk);
 void         proc_sleep_ticks(uint64_t ticks);
+void         proc_sleep_whole(uint64_t ticks);
 void         proc_wakeup(void *chan);
 void         proc_tick(void);
 

@@ -205,10 +205,17 @@ def main() -> int:
         jobs_out = sess.run_cmd("jobs", ["[1]", "Running", "sleep 10"])
         print("[pass] jobs shows the resumed job as Running")
 
-        # fg %1: bring it back and let it finish (sleep completes ~10s after start)
+        # fg %1: bring it back and let it finish.  The sleep is over ten
+        # seconds after it began, the second it stood stopped included, so
+        # eight or nine are left here.  Until the kernel's sleep stopped
+        # where it was and slept on when continued, the job was over the
+        # moment `bg` ran it again, and this came back at once.
+        t_fg = time.monotonic()
         sess.send("fg %1")
         sess.read_until("malix:/# ", timeout=15.0)
-        print("[pass] fg %1 waits in the foreground until the job exits")
+        waited = time.monotonic() - t_fg
+        assert waited >= 6.0, f"fg %1 came back after {waited:.1f} s, before the job could be over"
+        print(f"[pass] fg %1 waits in the foreground until the job exits ({waited:.1f} s)")
 
         # --- background job lifecycle ---
         bg_out = sess.run_cmd("sleep 30 &", [])

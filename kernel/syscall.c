@@ -475,7 +475,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         if (ticks == 0 && ms > 0) {
             ticks = 1;
         }
-        proc_sleep_ticks(ticks);
+        proc_sleep_whole(ticks);
         ret = 0;
         break;
     }
