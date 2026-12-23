@@ -182,6 +182,15 @@ def main() -> int:
         # --- job control: Ctrl-Z on a foreground job ---
         sess.send("sleep 10")
         sess.read_until("sleep 10", timeout=5.0)
+        # The shell takes a line about a millisecond after its newline: one
+        # written whole has its echo after 1.0 to 1.2 ms and its prompt after
+        # 1.8 to 2.0.  A Ctrl-Z that comes before the shell has given the job
+        # the terminal goes to the shell, which ignores it at its prompt: the
+        # job runs on, and no prompt comes for ten seconds.  The character a
+        # millisecond after the newline, as this suite typed it, was lost in
+        # 9 of 15 tries on the witness build and in 3 of 15 on the default
+        # one; five milliseconds after it, in none of 12.
+        time.sleep(1.0)
         sess.send_raw(b"\x1a")
         zc_out = sess.read_until("malix:/# ", timeout=5.0)
         assert "^Z" in zc_out, f"Expected ^Z on Ctrl-Z:\n{zc_out}"
