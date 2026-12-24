@@ -2323,7 +2323,13 @@ static void thread_exit_impl(int code) {
         /* Drop group-level resources: any remaining refs belong to the leader
          * slot bookkeeping only (thread refs already released above) */
 
-        /* Reparent any children to PID 1 (init) */
+        /* Reparent any children to PID 1 (init).  A child that is dying is
+         * one of them: its end is not done with, and looks for its parent
+         * when it is.  (Only the children not dying were handed over, and one
+         * that was, a compiler's stage with its pages going while its driver
+         * was killed, became a zombie whose parent was no more: nothing
+         * reaped it.  One being forked is handed over too, by the number it
+         * was given.) */
         struct proc *initp = NULL;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
@@ -2335,7 +2341,8 @@ static void thread_exit_impl(int code) {
         bool notify_init = false;
         for (int i = 0; i < NPROC; i++) {
             struct proc *q = &procs[i];
-            if (slot_live(q) && q->leader == q && q->ppid == p->tgid) {
+            if (q->state != PSTATE_UNUSED && q->state != PSTATE_DEAD &&
+                q->leader == q && q->ppid == p->tgid) {
                 q->ppid = 1;
                 if (q->state == PSTATE_ZOMBIE) {
                     notify_init = true;

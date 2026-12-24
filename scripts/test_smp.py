@@ -181,6 +181,12 @@ def main() -> int:
         ], timeout=20.0)
         print("[pass] t1test under -smp 4")
 
+        # The end of a parent and the end of its child at once, on the four
+        # CPUs: the child must be reaped by init, not left a zombie.  On the
+        # kernel before the fix all eight rounds of it left the child.
+        sess.run_cmd("t1test orphan", ["[t1test] PASS orphan_dying"], timeout=90.0)
+        print("[pass] t1test orphan under -smp 4: a child still dying when its parent dies is reaped")
+
         sess.run_cmd("t2test", [
             "[t2test] PASS demand_mmap",
             "[t2test] PASS stack_growth",

@@ -460,12 +460,99 @@ static int test_heap_stress(void) {
     return 0;
 }
 
+/* A child that is still dying when its parent dies is init's to reap.  The
+ * child holds 96 MiB, so that its end, which lets them go, takes a while: it
+ * says it is ending and ends, and the parent, told so, ends at once.  On the
+ * kernel before the fix, the end of a parent handed to init the children it
+ * had that were not dying, and a child that was, a compiler's stage with its
+ * pages going while its driver was killed, became a zombie with a parent that
+ * was no more: nothing reaped it, and `kill` found it for ever.  Eight times,
+ * for the two ends have to overlap.  More CPUs than one, for that. */
+static int test_orphan_dying(void) {
+    struct malix_meminfo mi;
+    int left = 0;
+    for (int round = 1; round <= 8; round++) {
+        int told[2];
+        if (pipe(told) < 0) {
+            printf("FAIL: pipe\n");
+            return 1;
+        }
+        pid_t parent = fork();
+        if (parent < 0) {
+            printf("FAIL: fork\n");
+            return 1;
+        }
+        if (meminfo(&mi) < 0) {
+            printf("FAIL: meminfo\n");
+            return 1;
+        }
+        uint64_t free0 = mi.free_pages;
+        if (parent == 0) {
+            int ready[2];
+            if (pipe(ready) < 0) {
+                exit(2);
+            }
+            pid_t child = fork();
+            if (child == 0) {
+                size_t len = (size_t)96 << 20;
+                uint8_t *m = (uint8_t *)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS);
+                if (m == MAP_FAILED) {
+                    exit(3);
+                }
+                for (size_t off = 0; off < len; off += 4096) {
+                    m[off] = 1;
+                }
+                write(ready[1], "y", 1);
+                exit(0); /* its pages go one by one: a while */
+            }
+            char b;
+            read(ready[0], &b, 1);
+            write(told[1], &child, sizeof(child));
+            exit(0);
+        }
+        pid_t child = 0;
+        read(told[0], &child, sizeof(child));
+        int status = 0;
+        waitpid(parent, &status, 0);
+        /* The child ends for as long as its pages take, and `kill` does not
+         * find it while it does; when its pages are back it is done, and
+         * then it is reaped by init, or is a zombie that stays. */
+        int back = 0;
+        for (int i = 0; i < 300; i++) {
+            if (meminfo(&mi) < 0 || mi.free_pages >= free0) {
+                back = 1;
+                break;
+            }
+            msleep(50);
+        }
+        if (!back) {
+            printf("FAIL: round %d: the child's pages did not come back\n", round);
+            return 1;
+        }
+        msleep(300);
+        if (kill(child, 0) == 0) {
+            left++;
+            printf("FAIL: round %d: the child %d, dying as its parent died, is there still\n",
+                   round, (int)child);
+        }
+    }
+    if (left) {
+        return 1;
+    }
+    puts("[t1test] PASS orphan_dying");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "hang") == 0) {
         puts("[t1test] sleeping...");
         msleep(30000);
         puts("[t1test] woke without signal");
         return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "orphan") == 0) {
+        return test_orphan_dying();
     }
     if (test_heap_and_mmap() != 0) return 1;
     if (test_heap_stress() != 0) return 1;
