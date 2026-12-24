@@ -1991,9 +1991,10 @@ def main() -> int:
         assert ls_reads <= 4, (
             f"`ls /disk` read the disk {ls_reads} times, where the blocks of it "
             f"not seen before are four")
-        assert cat_first <= 1 and cat_again <= 1, (
+        assert cat_first <= 1 and cat_again == 0, (
             f"`cat /disk/notes/hi.txt` read the disk {cat_first} times, and "
-            f"{cat_again} times right after, where the block of the file is one")
+            f"{cat_again} times right after, where the block of the file is one "
+            f"and is kept after the first")
         print(f"[pass] reads of the disk: `ls /disk` {ls_reads}; `cat /disk/notes/hi.txt` "
               f"{cat_first} the first time and {cat_again} right after")
         # Exercise O_TRUNC on an existing ext2 file
@@ -2017,11 +2018,22 @@ def main() -> int:
         assert big_size > 65536, f"Expected /disk/big.bin > 64 KiB to test indirect blocks, got {big_size}"
         print(f"[pass] Boot 1: /disk/sh_copy ({sh_size} B) and /disk/big.bin ({big_size} B, indirect blocks)")
 
-        # Execute ELF directly from ext2!
-        sess1.run_cmd("/disk/sh_copy", [])
-        sess1.run_cmd("echo exec_from_ext2_boot1_ok", ["exec_from_ext2_boot1_ok"])
-        sess1.run_cmd("exit", [])
-        print("[pass] Boot 1: executed /disk/sh_copy directly from ext2")
+        # Execute ELF directly from ext2!  Twice: the pages a program of the
+        # disk read are kept, and the second run reads nothing of the disk
+        reads0 = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0]
+        run_reads = []
+        for _ in range(2):
+            sess1.run_cmd("/disk/sh_copy", [])
+            sess1.run_cmd("echo exec_from_ext2_boot1_ok", ["exec_from_ext2_boot1_ok"])
+            sess1.run_cmd("exit", [])
+            reads1 = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0]
+            run_reads.append(reads1 - reads0)
+            reads0 = reads1
+        assert run_reads[1] == 0, (
+            f"/disk/sh_copy read the disk {run_reads[0]} times in its first run and "
+            f"{run_reads[1]} in its second, where the second finds its pages kept")
+        print(f"[pass] Boot 1: executed /disk/sh_copy directly from ext2, twice: "
+              f"{run_reads[0]} reads of the disk the first time and {run_reads[1]} the second")
 
         # Verify cd & pwd inside ext2
         sess1.run_cmd("cd /disk/notes", [], prompt="malix:/disk/notes# ")
@@ -2144,11 +2156,22 @@ def main() -> int:
         sess2.run_cmd("rm /disk/mmap_persist.bin", [])
         print("[pass] Boot 2: mmap+msync data persisted across reboot")
 
-        # Execute persisted ELF binary from ext2
-        sess2.run_cmd("/disk/sh_copy", [])
-        sess2.run_cmd("echo exec_from_ext2_boot2_ok", ["exec_from_ext2_boot2_ok"])
-        sess2.run_cmd("exit", [])
-        print("[pass] Boot 2: persisted /disk/sh_copy executed cleanly")
+        # Execute persisted ELF binary from ext2, twice: the first run reads
+        # it from the disk, and the second finds its pages kept
+        reads0 = dt.disk_counts(sess2.run_cmd("free", ["Disk:"]))[0]
+        run_reads = []
+        for _ in range(2):
+            sess2.run_cmd("/disk/sh_copy", [])
+            sess2.run_cmd("echo exec_from_ext2_boot2_ok", ["exec_from_ext2_boot2_ok"])
+            sess2.run_cmd("exit", [])
+            reads1 = dt.disk_counts(sess2.run_cmd("free", ["Disk:"]))[0]
+            run_reads.append(reads1 - reads0)
+            reads0 = reads1
+        assert run_reads[1] == 0, (
+            f"/disk/sh_copy read the disk {run_reads[0]} times in its first run after the "
+            f"boot and {run_reads[1]} in its second, where the second finds its pages kept")
+        print(f"[pass] Boot 2: persisted /disk/sh_copy executed cleanly, twice: "
+              f"{run_reads[0]} reads of the disk the first time and {run_reads[1]} the second")
 
         # Verify non-empty dir removal is rejected, then clean up all files & dir
         sess2.run_cmd("rm /disk/notes", ["cannot remove"])

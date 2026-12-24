@@ -10,7 +10,10 @@
  * is truncated or destroyed.  Pages of persistent filesystems (ext2) carry a
  * dirty flag and are written back by the fs-provided flush callback on
  * close/fsync/msync, on the ~2 s syscall-driven flush tick, and always before
- * PSCI poweroff/reboot.
+ * PSCI poweroff/reboot.  A page of theirs that is clean and held by nobody is
+ * kept, in a pool of pages had at the first mount on a disk and never free, and
+ * is read again without the disk; when the pool has no page spare, the kept
+ * page let go of longest ago gives its place.
  */
 
 struct vfs_mount;
@@ -70,20 +73,24 @@ int      pagecache_flush_all(void);           /* poweroff/reboot path */
  * handed out, and the cache has another page there, or none.  A filesystem
  * asks before it writes a page back. */
 bool     pagecache_page_is_current(struct pc_key key, uint32_t pgidx, void *page_va);
-/* Syscall-driven periodic flush tick (~2 s dirty age) + clean-page eviction */
+/* Syscall-driven periodic flush tick (~2 s dirty age); after it the clean
+ * pages of the disk's files that nothing holds are kept or freed */
 void     pagecache_maybe_flush(void);
 
 /* Invalidate (drop, freeing clean unreferenced pages and discarding dirty
- * ones) every cached page of an inode: truncate + unlink paths. */
+ * ones) every cached page of an inode, and what the pool keeps of it: truncate
+ * + unlink paths. */
 void     pagecache_invalidate(struct pc_key key);
 /* A file was cut to FROM bytes.  The page the new end lies in keeps what it
  * has of the file and is zeros from there to the page's end, to be written
  * back; the pages after it are not the file's any more, and go as
- * pagecache_invalidate sends them. */
+ * pagecache_invalidate sends them, in the cache and in the pool. */
 void     pagecache_zero_from(struct pc_key key, uint32_t from);
-/* Drop clean, cache-only (refcnt == 1) pages of a persistent inode: called on
- * close of the last file descriptor and on exec'ed-inode exit so MemFree
- * accounting returns to the pre-operation value. */
+/* Let go of the clean, cache-only (refcnt == 1) pages of a persistent inode:
+ * called on close of the last file descriptor and on exec'ed-inode exit, so
+ * MemFree accounting returns to the pre-operation value.  A page is kept, to
+ * be read again without the disk, where the pool has a place for it, and
+ * freed where it has none. */
 void     pagecache_evict_clean(struct pc_key key);
 
 uint64_t pagecache_page_count(void);

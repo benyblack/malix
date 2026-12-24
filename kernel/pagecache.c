@@ -32,6 +32,8 @@ struct pc_page {
      * the cache makes anew when it is asked for */
     bool            dead;
     uint32_t        refcnt;     /* >= 1 while in the cache */
+    /* the page of the pool this page is, and 1: 0 when it is not one */
+    uint16_t        pool_entry;
 };
 
 /* Registered per-mount flush/fill callbacks (persistent filesystems) */
@@ -51,6 +53,187 @@ static size_t            pc_owner_frames;
 static uint64_t          pc_last_flush_ms;
 static uint64_t          pc_inval_gen;     /* bumped on invalidate so unlocked fills retry */
 static uint32_t          pc_walks;         /* flush walks, that a page is tried once in */
+
+/* --- The pages kept --- */
+
+/* A page of a file on the disk is not thrown away when the last that holds it
+ * lets go: clean, it goes into the pool, and the next that reads the file
+ * finds it there without the disk.  The pool is a number of pages, a
+ * sixteenth of the memory the kernel manages, had when the first filesystem
+ * on a disk is mounted and never free from then on, so that the free pages are
+ * as many after a command as before it.  A page of the pool keeps one page of
+ * a file, and stands in a line of the kept, the one let go of first at the
+ * head.  A kept page looked for comes back into the cache as a page of it, on
+ * its own page, and let go of clean, it goes back to the pool at the end of
+ * the line.  Cut away with its file, or let go of with its name, a page stays
+ * the pool's, spare.  With no page of the pool spare, the first of the kept
+ * gives its place.  Where no page was to be had, nothing is kept, and a page
+ * is freed as it was. */
+#define PC_POOL_SHARE 16U
+#define PC_POOL_MIN   512U
+#define PC_POOL_MAX   8192U
+#define PC_KEPT_HASH  256U
+
+enum { PC_KEPT_SPARE, PC_KEPT_KEPT, PC_KEPT_LOANED };
+
+/* One page of the pool.  An index into the table of them is kept with 1
+ * added, that 0 may be none. */
+struct pc_kept {
+    struct pc_key  key;      /* the file whose page it keeps, when it keeps one */
+    uint32_t       pgidx;
+    void          *page;     /* what it keeps, or a spare page: nothing while the cache has the page */
+    uint16_t       prev;     /* the one before it in the line of the kept */
+    uint16_t       next;     /* the one after it there, or the next spare */
+    uint16_t       hnext;    /* the next of its bucket among the kept */
+    uint8_t        state;
+};
+
+static struct pc_kept *pc_kept;               /* the pages of the pool, had once */
+static uint32_t        pc_kept_n;             /* how many of them were had */
+static uint16_t        pc_kept_hash[PC_KEPT_HASH];  /* the first of each bucket among the kept */
+static uint16_t        pc_kept_first, pc_kept_last;  /* the ends of the line of the kept */
+static uint16_t        pc_kept_spare;         /* the spares, a list by next */
+static bool            pc_pool_taken;
+
+/* The pages of the pool are had once, when the first filesystem on a disk
+ * comes to the cache: at its mount, before anything runs that could be asked
+ * what the free pages are */
+static void pool_take(void) {
+    if (pc_pool_taken) {
+        return;
+    }
+    pc_pool_taken = true;
+    uint64_t want = mm_frame_count() / PC_POOL_SHARE;
+    if (want < PC_POOL_MIN) {
+        want = PC_POOL_MIN;
+    }
+    if (want > PC_POOL_MAX) {
+        want = PC_POOL_MAX;
+    }
+    pc_kept = (struct pc_kept *)kzalloc((size_t)want * sizeof(struct pc_kept));
+    if (pc_kept) {
+        for (; pc_kept_n < want; pc_kept_n++) {
+            struct pc_kept *k = &pc_kept[pc_kept_n];
+            k->page = palloc();
+            if (!k->page) {
+                break;
+            }
+            k->state = PC_KEPT_SPARE;
+            k->next  = pc_kept_spare;
+            pc_kept_spare = (uint16_t)(pc_kept_n + 1U);
+        }
+    }
+    if (pc_kept_n == 0U) {
+        kfree(pc_kept);
+        pc_kept = NULL;
+        kprintf("[pagecache] no page was to be had to keep what is read of the disk: "
+                "it is read again\n");
+    } else {
+        kprintf("[pagecache] %u pages of %u KiB keep what is read of the disk\n",
+                pc_kept_n, (uint32_t)(PAGE_SIZE / 1024U));
+    }
+}
+
+static uint32_t kept_bucket(struct pc_key key, uint32_t pgidx) {
+    return ((uint32_t)(uintptr_t)key.mount * 31U + key.ino * 2654435761U +
+            pgidx * 2246822519U) & (PC_KEPT_HASH - 1U);
+}
+
+/* The page of the pool that keeps the page PGIDX of the file KEY, NULL when
+ * none does */
+static struct pc_kept *kept_find_locked(struct pc_key key, uint32_t pgidx) {
+    if (!pc_kept) {
+        return NULL;
+    }
+    for (uint16_t i = pc_kept_hash[kept_bucket(key, pgidx)]; i; i = pc_kept[i - 1U].hnext) {
+        struct pc_kept *k = &pc_kept[i - 1U];
+        if (k->key.mount == key.mount && k->key.ino == key.ino && k->pgidx == pgidx) {
+            return k;
+        }
+    }
+    return NULL;
+}
+
+/* I, a page of the pool, comes into the bucket of the kept and to the end of
+ * their line */
+static void kept_link_locked(uint16_t i) {
+    struct pc_kept *k = &pc_kept[i - 1U];
+    uint32_t b = kept_bucket(k->key, k->pgidx);
+    k->hnext = pc_kept_hash[b];
+    pc_kept_hash[b] = i;
+    k->next = 0;
+    k->prev = pc_kept_last;
+    if (pc_kept_last) {
+        pc_kept[pc_kept_last - 1U].next = i;
+    } else {
+        pc_kept_first = i;
+    }
+    pc_kept_last = i;
+    k->state = PC_KEPT_KEPT;
+}
+
+/* I goes out of the bucket and of the line.  What it is from now on is the
+ * caller's to say. */
+static void kept_unlink_locked(uint16_t i) {
+    struct pc_kept *k = &pc_kept[i - 1U];
+    uint16_t *pp = &pc_kept_hash[kept_bucket(k->key, k->pgidx)];
+    while (*pp && *pp != i) {
+        pp = &pc_kept[*pp - 1U].hnext;
+    }
+    if (*pp) {
+        *pp = k->hnext;
+    }
+    if (k->prev) {
+        pc_kept[k->prev - 1U].next = k->next;
+    } else {
+        pc_kept_first = k->next;
+    }
+    if (k->next) {
+        pc_kept[k->next - 1U].prev = k->prev;
+    } else {
+        pc_kept_last = k->prev;
+    }
+}
+
+/* I keeps nothing from now on: its page is a spare */
+static void kept_set_spare_locked(uint16_t i) {
+    struct pc_kept *k = &pc_kept[i - 1U];
+    k->key.mount = NULL;
+    k->state = PC_KEPT_SPARE;
+    k->next  = pc_kept_spare;
+    pc_kept_spare = i;
+}
+
+/* A page of the pool for a page to be kept on: a spare, or the first of the
+ * kept, its page freed.  0 when there is none. */
+static uint16_t kept_take_locked(void) {
+    if (pc_kept_spare) {
+        uint16_t i = pc_kept_spare;
+        pc_kept_spare = pc_kept[i - 1U].next;
+        pfree(pc_kept[i - 1U].page); /* the page kept brings its own */
+        return i;
+    }
+    if (pc_kept_first) {
+        uint16_t i = pc_kept_first;
+        kept_unlink_locked(i);
+        pfree(pc_kept[i - 1U].page);
+        return i;
+    }
+    return 0;
+}
+
+/* No page of the pool keeps a page of the file KEY from its page FROM on: the
+ * file was cut, or let go of its name */
+static void kept_drop_locked(struct pc_key key, uint32_t from) {
+    for (uint32_t i = 0; i < pc_kept_n; i++) {
+        struct pc_kept *k = &pc_kept[i];
+        if (k->state == PC_KEPT_KEPT && k->key.mount == key.mount &&
+            k->key.ino == key.ino && k->pgidx >= from) {
+            kept_unlink_locked((uint16_t)(i + 1U));
+            kept_set_spare_locked((uint16_t)(i + 1U));
+        }
+    }
+}
 
 void pagecache_init(void) {
     spin_init(&pc_lock);
@@ -89,6 +272,7 @@ void pagecache_set_flush(struct vfs_mount *mnt, pc_flush_fn flush) {
 }
 
 void pagecache_set_fill(struct vfs_mount *mnt, pc_fill_fn fill) {
+    pool_take();
     uint64_t daif = spin_lock_irqsave(&pc_lock);
     for (size_t i = 0; i < sizeof(pc_backings) / sizeof(pc_backings[0]); i++) {
         if (!pc_backings[i].mnt || pc_backings[i].mnt == mnt) {
@@ -137,7 +321,9 @@ static void insert_locked(struct pc_page *p) {
     pc_owner[frame_idx_of(VIRT_TO_PHYS((uintptr_t)p->page))] = p;
 }
 
-static void remove_locked(struct pc_page *p) {
+/* Out of the hash and of the list of every page.  The page itself is not let
+ * go of here. */
+static void cache_unlink_locked(struct pc_page *p) {
     uint32_t b = PC_HASH(p->key, p->pgidx);
     struct pc_page **pp = &pc_hash[b];
     while (*pp && *pp != p) {
@@ -155,8 +341,61 @@ static void remove_locked(struct pc_page *p) {
     }
     pc_pages--;
     pc_owner[frame_idx_of(VIRT_TO_PHYS((uintptr_t)p->page))] = NULL;
-    pfree(p->page);
+}
+
+/* Out of the cache.  The page of one of the pool stays the pool's, spare;
+ * another is freed. */
+static void remove_locked(struct pc_page *p) {
+    cache_unlink_locked(p);
+    if (p->pool_entry) {
+        pc_kept[p->pool_entry - 1U].page = p->page;
+        kept_set_spare_locked(p->pool_entry);
+    } else {
+        pfree(p->page);
+    }
     kfree(p);
+}
+
+/* P, clean and held by nobody, goes into the pool, kept for the page of the
+ * file it is and on the page it has, which is the pool's from now on: out of
+ * the cache, with its page.  False when the pool has no page for it, and P is
+ * freed as it was. */
+static bool keep_locked(struct pc_page *p) {
+    uint16_t i = p->pool_entry;
+    if (i == 0U) {
+        i = kept_take_locked();
+        if (!i) {
+            return false;
+        }
+        struct pc_kept *k = &pc_kept[i - 1U];
+        k->key   = p->key;
+        k->pgidx = p->pgidx;
+        k->page  = p->page;
+        p->pool_entry = i;
+    } else {
+        pc_kept[i - 1U].page = p->page; /* back from the cache */
+    }
+    kept_link_locked(i);
+    cache_unlink_locked(p);
+    kfree(p);
+    return true;
+}
+
+/* The clean pages of the files of the disk that nothing holds, all of them or
+ * one file's: kept in the pool where they are read again without the disk, and
+ * freed where the pool has no page for them. */
+static void release_clean_locked(struct pc_key key, bool all) {
+    struct pc_page *p = pc_all;
+    while (p) {
+        struct pc_page *next = p->all_next;
+        if (p->key.mount != NULL && !p->dirty && !p->dead && p->refcnt == 1U &&
+            (all || (p->key.mount == key.mount && p->key.ino == key.ino))) {
+            if (!keep_locked(p)) {
+                remove_locked(p);
+            }
+        }
+        p = next;
+    }
 }
 
 static struct pc_page *lookup_by_va_locked(void *page_va);
@@ -188,6 +427,28 @@ static void *get_page(struct pc_key key, uint32_t pgidx, bool create, bool for_w
         if (!create) {
             spin_unlock_irqrestore(&pc_lock, daif);
             return NULL;
+        }
+        /* Kept in the pool for this page of this file: had from there, on the
+         * page it kept, and the disk is not asked. */
+        struct pc_kept *kept = key.mount ? kept_find_locked(key, pgidx) : NULL;
+        if (kept) {
+            struct pc_page *p = (struct pc_page *)kzalloc(sizeof(*p));
+            if (!p) {
+                spin_unlock_irqrestore(&pc_lock, daif);
+                return NULL;
+            }
+            uint16_t i = (uint16_t)(kept - pc_kept) + 1U;
+            kept_unlink_locked(i);
+            kept->state = PC_KEPT_LOANED;
+            p->key    = key;
+            p->pgidx  = pgidx;
+            p->page   = kept->page;
+            kept->page = NULL;
+            p->refcnt = 2; /* the cache's and the caller's */
+            p->pool_entry = i;
+            insert_locked(p);
+            spin_unlock_irqrestore(&pc_lock, daif);
+            return p->page;
         }
         struct pc_backing *bk = backing_of_locked(key.mount);
         pc_fill_fn fill = bk ? bk->fill : NULL;
@@ -447,6 +708,9 @@ void pagecache_invalidate(struct pc_key key) {
         }
         p = next;
     }
+    /* what the pool keeps for the file goes with it: its number may be
+     * another file's before long */
+    kept_drop_locked(key, 0);
     spin_unlock_irqrestore(&pc_lock, daif);
 }
 
@@ -486,27 +750,22 @@ void pagecache_zero_from(struct pc_key key, uint32_t from) {
         }
         p = next;
     }
+    /* what the pool keeps of the file from the page the end lies in goes
+     * too: its tail is the file's no longer */
+    kept_drop_locked(key, end);
     spin_unlock_irqrestore(&pc_lock, daif);
 }
 
 void pagecache_evict_clean(struct pc_key key) {
     uint64_t daif = spin_lock_irqsave(&pc_lock);
-    struct pc_page *p = pc_all;
-    while (p) {
-        struct pc_page *next = p->all_next;
-        if (p->key.mount == key.mount && p->key.ino == key.ino &&
-            !p->dirty && !p->dead && p->refcnt == 1 && p->key.mount != NULL) {
-            /* Persistent-fs pages only: ramfs pages are pinned (no backing). */
-            remove_locked(p);
-        }
-        p = next;
-    }
+    release_clean_locked(key, false);
     spin_unlock_irqrestore(&pc_lock, daif);
 }
 
 /* Syscall-driven periodic flush: called from syscall dispatch so device I/O
- * never runs in interrupt context.  Also drops clean cache-only pages of
- * persistent files so MemFree accounting is stable between test checkpoints. */
+ * never runs in interrupt context.  After it, the clean pages of the files of
+ * the disk that nothing holds go into the pool or are freed, so that the free
+ * pages are as many after a command as before it. */
 void pagecache_maybe_flush(void) {
     uint64_t now = timer_uptime_ms();
     uint64_t daif = spin_lock_irqsave(&pc_lock);
@@ -518,14 +777,7 @@ void pagecache_maybe_flush(void) {
     if (due) {
         pagecache_flush_all();
         daif = spin_lock_irqsave(&pc_lock);
-        struct pc_page *p = pc_all;
-        while (p) {
-            struct pc_page *next = p->all_next;
-            if (p->key.mount != NULL && !p->dirty && !p->dead && p->refcnt == 1) {
-                remove_locked(p);
-            }
-            p = next;
-        }
+        release_clean_locked((struct pc_key){0}, true);
         spin_unlock_irqrestore(&pc_lock, daif);
         pc_last_flush_ms = timer_uptime_ms();
     }
