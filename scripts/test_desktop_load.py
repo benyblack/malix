@@ -577,6 +577,8 @@ def main() -> int:
                   "build are said below and not judged", flush=True)
 
         # the build, until it has the CPUs: compiles going, not make only
+        reads0, writes0 = dt.disk_counts(g.run("free"))
+        build_from = time.monotonic()
         g.send("/disk/bin/sh /disk/load.sh &")
         g.read_until("malix:/# ", 10.0)
         deadline = time.monotonic() + 120.0
@@ -637,6 +639,9 @@ def main() -> int:
         check(killed > 0 and not left,
               f"the build stopped: {killed} processes killed, none left {stopped_s:.0f} s later",
               f"left: {left}")
+        reads1, writes1 = dt.disk_counts(g.run("free"))
+        print(f"[time] the build, from its start to its end {time.monotonic() - build_from:.0f} s "
+              f"later: {reads1 - reads0} reads of the disk and {writes1 - writes0} writes")
 
         # the other control, of the disk of the host: with the build over, four
         # processes read a block of the disk as fast as it answers, and each

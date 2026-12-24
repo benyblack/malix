@@ -145,6 +145,8 @@ struct malix_meminfo {
     uint64_t total_pages;
     uint64_t free_pages;
     uint64_t cached_pages; /* unified page cache pages */
+    uint64_t disk_reads;   /* requests sent to the disk since the boot */
+    uint64_t disk_writes;
 };
 
 /* Process states exposed to ps */

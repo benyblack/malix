@@ -43,7 +43,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import qemu_hang  # noqa: E402
 from test_desktop_smp import qmp_cmd  # noqa: E402
 
-FILE_KB = 4
+# Five blocks of the file's own: the suite asks for four reads answered late,
+# and on a kernel that keeps the metadata of the disk in memory the reads of
+# a file are its blocks alone
+FILE_KB = 20
 # how much I/O the drive may do a second (QEMU's block_set_io_throttle)
 SLOW = {"iops": 1, "bps": 2048}    # one block every two seconds
 DEAD = {"iops": 100, "bps": 256}   # one block every sixteen seconds

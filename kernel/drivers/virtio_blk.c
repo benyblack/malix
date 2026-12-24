@@ -40,6 +40,11 @@ static bool                  blk_ready;
  * device's: were another sent, this one's answer would be taken for that
  * one's, and its data for that one's data.  Nothing more is asked of it. */
 static bool                  blk_failed;
+/* Every request sent to the disk since the boot, for `free` to say.  Counted
+ * under blk_lock, which every request takes, so none is lost when two
+ * filesystems ask at once */
+static uint64_t              blk_reads;
+static uint64_t              blk_writes;
 
 /* Static DMA-safe buffers in direct-mapped kernel BSS */
 static struct virtio_blk_req blk_req_hdr __attribute__((aligned(64)));
@@ -70,6 +75,8 @@ int virtio_blk_init(void) {
     blk_capacity = 0;
     blk_ready    = false;
     blk_failed   = false;
+    blk_reads    = 0;
+    blk_writes   = 0;
 
     struct virtio_dev *dev = virtio_find_device(VIRTIO_DEV_BLK);
     if (!dev) {
@@ -163,6 +170,11 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
     blk_vq.desc[d2].next  = 0;
 
     blk_mb();
+    if (is_write) {
+        blk_writes++;
+    } else {
+        blk_reads++;
+    }
     virtq_submit(blk_dev, &blk_vq, (uint16_t)d0);
 
     bool completed = false;
@@ -269,4 +281,9 @@ int virtio_blk_write(uint64_t sector, uint32_t count, const void *buf) {
         src += (size_t)chunk * VIRTIO_BLK_SECTOR_SIZE;
     }
     return 0;
+}
+
+void virtio_blk_counts(uint64_t *reads, uint64_t *writes) {
+    *reads  = blk_reads;
+    *writes = blk_writes;
 }

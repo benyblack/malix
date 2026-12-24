@@ -1972,13 +1972,22 @@ def main() -> int:
         assert "[ext2] mounted" in boot1, f"Missing [ext2] mounted in Boot 1:\n{boot1}"
         print("[pass] Boot 1: virtio-blk discovered & ext2 mounted at /disk")
 
-        free_b1_before = parse_free_pages(sess1.run_cmd("free", ["Mem:", "Pages(4K):"]))
-
+        free_out = sess1.run_cmd("free", ["Mem:", "Pages(4K):", "Disk:"])
+        free_b1_before = parse_free_pages(free_out)
+        reads0 = dt.disk_counts(free_out)[0]
         sess1.run_cmd("ls /disk", ["lost+found/"])
+        ls_reads = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0] - reads0
         sess1.run_cmd("mkdir /disk/notes", [])
         sess1.run_cmd("echo persistent_hello > /disk/notes/hi.txt", [])
         sess1.run_cmd("echo line2 >> /disk/notes/hi.txt", [])
+        reads0 = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0]
         sess1.run_cmd("cat /disk/notes/hi.txt", ["persistent_hello", "line2"])
+        cat_first = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0] - reads0
+        reads0 = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0]
+        sess1.run_cmd("cat /disk/notes/hi.txt", ["persistent_hello", "line2"])
+        cat_again = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0] - reads0
+        print(f"[time] reads of the disk: `ls /disk` {ls_reads}; `cat /disk/notes/hi.txt` {cat_first} "
+              f"the first time and {cat_again} right after")
         # Exercise O_TRUNC on an existing ext2 file
         sess1.run_cmd("echo temp_overwrite > /disk/notes/trunc.txt", [])
         sess1.run_cmd("echo truncated_ok > /disk/notes/trunc.txt", [])

@@ -197,6 +197,18 @@ def hash_lines(text: str, strip: str = "") -> list:
     return lines
 
 
+DISK_LINE = re.compile(r"Disk:\s+(\d+) reads\s+(\d+) writes")
+
+
+def disk_counts(free_output: str) -> tuple:
+    """What `free` says of the disks: the requests sent to them since the boot.
+    One around a command and one after it say what the command made."""
+    m = DISK_LINE.search(free_output)
+    if not m:
+        raise AssertionError(f"Could not parse Disk: from free output:\n{free_output}")
+    return int(m.group(1)), int(m.group(2))
+
+
 def run(cmd, cwd=None):
     proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600)
     return proc.returncode, proc.stdout, proc.stderr
