@@ -309,32 +309,48 @@ def main() -> int:
         # still there for `jobs` and `%n`.  Until `fg` kept a job that was
         # stopped under it, the job was taken from the table whatever had
         # come of it, and this one could be reached by neither.  The job is a
-        # `sleep`, which runs on when it is continued.  A `cat` stopped in its
-        # read of the terminal does not: by the time the process runs again
-        # the read has failed, and it ends.  That is the kernel's, and is not
-        # mended here ---
-        sess.send("sleep 10")
-        sess.read_until("sleep 10", timeout=5.0)
+        # `cat`, and it reads what is typed each time it is brought back.
+        # The console echoes nothing to a job and the shell is not reading:
+        # the line is on the console because `cat` read it and wrote it.
+        # A read of the terminal cut short by a stop had failed with EINTR
+        # by the time the process ran again, and `cat` ended at the first
+        # `fg`: until the kernel sent a call cut short by a stop back to
+        # where it was called, the line typed here went to the shell, and
+        # there was no job left to stop a second time ---
+        sess.send("cat")
+        sess.read_until("cat", timeout=5.0)
         time.sleep(1.0)
         sess.send_raw(b"\x1a")
         zc_out = sess.read_until("malix:/# ", timeout=5.0)
-        m = re.search(r"\[(\d+)\]\+ Stopped sleep 10", zc_out)
-        assert m, f"Expected the stopped sleep to be told of:\n{zc_out}"
+        m = re.search(r"\[(\d+)\]\+ Stopped cat", zc_out)
+        assert m, f"Expected the stopped cat to be told of:\n{zc_out}"
         job = m.group(1)
         sess.send(f"fg %{job}")
         time.sleep(0.5)
+        sess.send("line one after fg")
+        sess.read_until("line one after fg", timeout=5.0)
         sess.send_raw(b"\x1a")
         zc_out = sess.read_until("malix:/# ", timeout=5.0)
-        assert f"[{job}]+ Stopped sleep 10" in zc_out, f"Expected the job to be told of stopped again:\n{zc_out}"
-        jobs_out = sess.run_cmd("jobs", [f"[{job}]", "Stopped", "sleep 10"])
-        end = f"[{job}]+ Done sleep 10"
+        assert f"[{job}]+ Stopped cat" in zc_out, (
+            f"Expected the job to be told of stopped again, with `cat` still reading:\n{zc_out}"
+        )
+        jobs_out = sess.run_cmd("jobs", [f"[{job}]", "Stopped", "cat"])
+        sess.send(f"fg %{job}")
+        time.sleep(0.5)
+        sess.send("line two after fg")
+        sess.read_until("line two after fg", timeout=5.0)
+        sess.send_raw(b"\x1a")
+        zc_out = sess.read_until("malix:/# ", timeout=5.0)
+        assert f"[{job}]+ Stopped cat" in zc_out, f"Expected the job to be told of stopped a third time:\n{zc_out}"
+        end = f"[{job}]+ Done cat"
         kill_out = sess.run_cmd(f"kill -9 %{job}", [])
         for _ in range(10):
             if end in kill_out:
                 break
             kill_out += sess.run_cmd("echo reaped_killed", ["reaped_killed"])
         assert end in kill_out, f"Expected the job's end to be told:\n{kill_out}"
-        print("[pass] a job stopped again under fg keeps its place: told of, in `jobs`, killed by %n")
+        print("[pass] a job stopped again under fg keeps its place: told of, in `jobs`, "
+              "and a `cat` brought back twice reads a line each time")
 
         # --- /proc/<pid>/status exposes PGid/Sid; ps has a PGID column ---
         status_out = sess.run_cmd("cat /proc/1/status", ["Name:", "Pid:", "PPid:", "PGid:", "Sid:", "State:"])

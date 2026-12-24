@@ -17,6 +17,10 @@ booted Malix (once on 1 CPU, once on 4 CPUs), the program checks:
   5. sigsuspend woken by a child's exit, including a tight fork/exit loop
   6. kill/unblock delivery and a stopped child waking pselect via SIGCHLD
   7. GNU make -j4 with 12 overlapping jobs exercising the pipe job server
+  8. what wait tells of how a child ended
+  9. a call a signal cuts short: -EINTR under a handler without SA_RESTART,
+     taken again under one with it, taken again when a stopped process is
+     continued; pselect still fails with EINTR under SA_RESTART
 
 Runs inside the build container:  make test-signals
   or directly:  python3 scripts/test_signals.py <build/malix.elf>
@@ -409,6 +413,114 @@ int main(void) {
     }
     check("a child killed by a signal comes back as killed by that signal",
           sig_wrong == 0);
+
+    /* 8. A call a signal cuts short returns -EINTR, and some calls are then
+     * taken again, as Linux takes them (signal(7)).  SIGCHLD has stood
+     * pending behind its mask since the children of 7 left */
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty);
+
+    usr1_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(150000);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    errno = 0;
+    r = (int)read(p[0], &b, 1);
+    check("read cut short by a handler without SA_RESTART fails with EINTR",
+          r == -1 && errno == EINTR && usr1_calls == 1);
+    waitpid(pid, &status, 0);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+    usr1_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(150000);
+        kill(getppid(), SIGUSR1);
+        usleep(150000);
+        b = 'r';
+        if (write(p[1], &b, 1) != 1)
+            _exit(2);
+        _exit(0);
+    }
+    errno = 0;
+    r = (int)read(p[0], &b, 1);
+    check("read cut short by a handler with SA_RESTART is taken again, and gives what is written after",
+          r == 1 && b == 'r' && usr1_calls == 1);
+    waitpid(pid, &status, 0);
+
+    /* The reader is a child of this process, not a job of the shell, so its
+     * stop is told to no one else.  It says through a pipe of its own what
+     * its read gave: the byte, e for EINTR, x for anything else */
+    int q[2];
+    if (pipe(q) != 0)
+        return 1;
+    pid = fork();
+    if (pid == 0) {
+        char c = 'x';
+        errno = 0;
+        r = (int)read(p[0], &b, 1);
+        if (r == 1)
+            c = b;
+        else if (r == -1 && errno == EINTR)
+            c = 'e';
+        if (write(q[1], &c, 1) != 1)
+            _exit(2);
+        _exit(0);
+    }
+    usleep(150000);
+    kill(pid, SIGSTOP);
+    wp = waitpid(pid, &status, WUNTRACED);
+    usleep(100000);
+    kill(pid, SIGCONT);
+    usleep(100000);
+    b = 's';
+    if (write(p[1], &b, 1) != 1)
+        return 1;
+    char c2 = 0;
+    r = (int)read(q[0], &c2, 1);
+    check("read cut short by a stop is taken again when the process is continued",
+          wp == pid && WIFSTOPPED(status) && r == 1 && c2 == 's');
+    waitpid(pid, &status, 0);
+
+    /* The waits a handler always has fail with EINTR, SA_RESTART or not.
+     * What a reader that read nothing left in the pipe is read here, until
+     * the pselect finds nothing ready and takes the SIGCHLD that is pending */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_chld;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, NULL);
+    FD_ZERO(&rfds);
+    FD_SET(p[0], &rfds);
+    while (pselect(p[0] + 1, &rfds, NULL, NULL, &ts, &empty) == 1) {
+        if (read(p[0], &b, 1) != 1)
+            return 1;
+        FD_ZERO(&rfds);
+        FD_SET(p[0], &rfds);
+    }
+    chld_calls = 0;
+    pid = fork();
+    if (pid == 0) {
+        usleep(150000);
+        _exit(0);
+    }
+    t0 = now();
+    errno = 0;
+    r = pselect(p[0] + 1, &rfds, NULL, NULL, NULL, &empty);
+    dt_s = now() - t0;
+    check("pselect cut short by a handler with SA_RESTART still fails with EINTR",
+          r == -1 && errno == EINTR && chld_calls == 1 && dt_s >= 0.10 && dt_s < 1.5);
+    waitpid(pid, &status, 0);
 
     close(p[0]);
     close(p[1]);

@@ -41,6 +41,9 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         struct proc *p = proc_current();
         if (p) {
             p->tf = tf;
+            /* for a call a signal cuts short to be taken again */
+            p->syscall_nr = tf->x[8];
+            p->syscall_arg0 = tf->x[0];
         }
         if (p && p->abi == ABI_LINUX) {
             linux_syscall_dispatch(tf);
@@ -52,6 +55,10 @@ void trap_sync_handler(struct trap_frame *tf, uint64_t esr, uint64_t far, uint64
         /* a process was woken while this one was in the kernel: it runs now */
         if (smp_cpu()->need_resched) {
             proc_yield();
+        }
+        if (p) {
+            /* back to the user: the frame is no longer a call's return */
+            p->syscall_nr = 0;
         }
         return;
     }

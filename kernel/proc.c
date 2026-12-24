@@ -1642,11 +1642,79 @@ void sig_set_blocked(struct proc *p, uint64_t mask, int how) {
     p->sig_blocked &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
 }
 
-/* Is the Linux-ABI syscall in x8 restartable after a SA_RESTART handler? */
-static bool sig_syscall_restartable(uint64_t nr) {
-    /* read, readv, wait4, nanosleep, clock_nanosleep, epoll_wait (aarch64) */
-    return nr == 63UL || nr == 65UL || nr == 260UL || nr == 101UL || nr == 115UL ||
-           nr == 22UL;
+/* A call a signal cuts short returns -EINTR.  Linux takes some calls again
+ * then, and so does the kernel: the frame goes back to the svc that made the
+ * call, x0 gets its first argument back, and the call runs anew when the
+ * thread resumes.  Which calls is Linux's account of it (signal(7)).  A
+ * handler sends back only what the caller asked of it with SA_RESTART.  A
+ * stop runs no handler and sends back every call that waits but epoll, which
+ * fails with EINTR there as well.  The sleeps are sent back by neither:
+ * Linux hands the rest of a sleep to restart_syscall, and here the call says
+ * -EINTR with the time left, which the callers of nanosleep make do with.
+ * The numbers are aarch64's. */
+static bool linux_call_taken_again(uint64_t nr, const struct trap_frame *tf, bool stopped) {
+    switch (nr) {
+    case 63:  /* read */
+    case 64:  /* write */
+    case 65:  /* readv */
+    case 66:  /* writev */
+    case 202: /* accept */
+    case 203: /* connect */
+    case 206: /* sendto */
+    case 207: /* recvfrom */
+    case 211: /* sendmsg */
+    case 212: /* recvmsg */
+    case 242: /* accept4 */
+    case 260: /* wait4 */
+        return true;
+    case 98:  /* futex: a wait for ever, or one that ends at a time of its own */
+        return (tf->x[1] & 127U) == FUTEX_WAIT ? tf->x[3] == 0
+                                              : (tf->x[1] & 127U) == FUTEX_WAIT_BITSET;
+    /* A handler has these fail with EINTR, SA_RESTART or not */
+    case 72:  /* pselect6 */
+    case 73:  /* ppoll */
+    case 133: /* rt_sigsuspend */
+        return stopped;
+    default:
+        return false;
+    }
+}
+
+/* Malix's own ABI has no SA_RESTART: a handler leaves the -EINTR to the
+ * caller, as it always has.  A stop takes these again: read, write, waitpid,
+ * poll, the socket calls that wait, and ping */
+static bool malix_call_taken_again(uint64_t nr) {
+    switch (nr) {
+    case SYS_READ:
+    case SYS_WRITE:
+    case SYS_WAITPID:
+    case SYS_POLL:
+    case SYS_ACCEPT:
+    case SYS_CONNECT:
+    case SYS_SEND:
+    case SYS_RECV:
+    case SYS_SENDTO:
+    case SYS_RECVFROM:
+    case SYS_PING:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Is the call the thread is returning from one that is taken again after
+ * what cut it short: a stop, or a handler (Linux ABI only, with SA_RESTART)?
+ * No call is being returned from once a handler has returned either: that
+ * frame is the code's own, whatever its registers hold */
+static bool call_taken_again(const struct proc *p, const struct trap_frame *tf,
+                             bool stopped) {
+    if (p->syscall_nr == 0) {
+        return false;
+    }
+    if (p->abi == ABI_LINUX) {
+        return linux_call_taken_again(p->syscall_nr, tf, stopped);
+    }
+    return stopped && malix_call_taken_again(p->syscall_nr);
 }
 
 /* Stop the calling thread for a group stop (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP
@@ -1791,8 +1859,11 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
                                 uint64_t handler, uint64_t flags, int si_code,
                                 int si_status, uint64_t si_addr,
                                 bool want_siginfo) {
-    uint64_t orig_ret = tf->x[0];
-    uint64_t orig_nr  = tf->x[8];
+    /* SA_RESTART has the handler return to the svc of a call the signal cut
+     * short, so that the call is taken again.  The saved frame is the only
+     * place to say so: the thread resumes at the handler */
+    bool again = (flags & SA_RESTART) && tf->x[0] == (uint64_t)-EINTR &&
+                 call_taken_again(p, tf, false);
     struct linux_rt_sigframe_k *frame = (struct linux_rt_sigframe_k *)kmalloc(sizeof(*frame));
     if (!frame) {
         proc_exit(DEATH_STATUS(SIGSEGV));
@@ -1827,8 +1898,11 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     for (int i = 0; i < 31; i++) {
         mc->regs[i] = tf->x[i];
     }
+    if (again) {
+        mc->regs[0] = p->syscall_arg0; /* the call's first argument, which its return displaced */
+    }
     mc->sp     = tf->sp_el0;
-    mc->pc     = tf->elr_el1;
+    mc->pc     = tf->elr_el1 - (again ? 4 : 0);
     mc->pstate = tf->spsr_el1 & 0xF0000000UL;
 
     /* The handler runs with sa_mask and the signal itself blocked (unless
@@ -1874,22 +1948,11 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
      * user stack is not +X. */
     tf->x[30]   = USER_SIGTRAMP_VA;
     tf->elr_el1 = handler;
-
-    /* SA_RESTART: the interrupted syscall returned -EINTR; rewind the SAVED
-     * pc in the frame so the handler returns to re-execute the svc.  Must
-     * touch only the saved context — tf->elr_el1 is the HANDLER entry. */
-    if ((flags & SA_RESTART) && sig_syscall_restartable(orig_nr) &&
-        orig_ret == (uint64_t)-EINTR) {
-        mc->pc -= 4;
-    }
 }
 
 /* Simplified legacy frame (Malix ABI + fast Linux path): saved trap_frame
  * followed by the 8-byte mask to restore at sigreturn */
-static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
-                                 uint64_t flags) {
-    uint64_t orig_ret = tf->x[0];
-    uint64_t orig_nr  = tf->x[8];
+static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig) {
     uint64_t handler  = p->sighand->sig_handlers[sig];
     uint64_t deliver_mask = p->sig_blocked | p->sighand->sig_sa_mask[sig];
     uint64_t new_sp = ALIGN_DOWN(tf->sp_el0 - sizeof(struct trap_frame), 16);
@@ -1916,13 +1979,6 @@ static void deliver_simple_frame(struct proc *p, struct trap_frame *tf, int sig,
 
     /* Handler runs with the signal's own mask additionally blocked */
     sig_set_blocked(p, deliver_mask, 2);
-
-    /* SA_RESTART: the interrupted syscall returned -EINTR; rewind elr to
-     * re-execute the svc when the handler returns. */
-    if (p->abi == ABI_LINUX && (flags & SA_RESTART) &&
-        orig_ret == (uint64_t)-EINTR && sig_syscall_restartable(orig_nr)) {
-        tf->elr_el1 -= 4;
-    }
 }
 
 void proc_force_sig(struct proc *p, int sig) {
@@ -2037,6 +2093,12 @@ void proc_check_signals(struct trap_frame *tf) {
                 continue; /* running already: nothing to resume */
             }
             if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
+                /* A call the signal cut short waits on where it was, and is
+                 * taken again once the thread is continued */
+                if (tf->x[0] == (uint64_t)-EINTR && call_taken_again(p, tf, true)) {
+                    tf->x[0] = p->syscall_arg0;
+                    tf->elr_el1 -= 4;
+                }
                 proc_stop_self(sig);
                 continue;
             }
@@ -2056,7 +2118,7 @@ void proc_check_signals(struct trap_frame *tf) {
             deliver_linux_frame(p, tf, sig, handler, flags, si_code, si_status,
                                 si_addr, want_si);
         } else {
-            deliver_simple_frame(p, tf, sig, flags);
+            deliver_simple_frame(p, tf, sig);
         }
         return;
     }
@@ -2064,6 +2126,10 @@ void proc_check_signals(struct trap_frame *tf) {
 
 int proc_sigreturn(struct trap_frame *tf) {
     struct proc *p = proc_current();
+
+    /* The frame about to be restored is the interrupted code's own, not the
+     * return of a call, whatever its x0 and x8 hold */
+    p->syscall_nr = 0;
 
     if (p->abi == ABI_LINUX) {
         /* Linux rt_sigframe: restore the full context + mask from the frame
