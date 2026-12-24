@@ -636,9 +636,14 @@ def main() -> int:
 
         killed, stopped_s = stop_build(g)
         left = [name for _, name in processes(g).values() if name == "make" or name in BUILD_NAMES]
+        left_said = ""
+        if left:
+            # what ps says of each one left, its state among it
+            said = g.run("ps", timeout=30.0).splitlines()
+            left_said = "\n" + "\n".join(l for l in said if l.split() and l.split()[-1] in left)
         check(killed > 0 and not left,
               f"the build stopped: {killed} processes killed, none left {stopped_s:.0f} s later",
-              f"left: {left}")
+              f"left: {left}{left_said}")
         reads1, writes1 = dt.disk_counts(g.run("free"))
         print(f"[time] the build, from its start to its end {time.monotonic() - build_from:.0f} s "
               f"later: {reads1 - reads0} reads of the disk and {writes1 - writes0} writes")
