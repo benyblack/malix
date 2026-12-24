@@ -1986,8 +1986,16 @@ def main() -> int:
         reads0 = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0]
         sess1.run_cmd("cat /disk/notes/hi.txt", ["persistent_hello", "line2"])
         cat_again = dt.disk_counts(sess1.run_cmd("free", ["Disk:"]))[0] - reads0
-        print(f"[time] reads of the disk: `ls /disk` {ls_reads}; `cat /disk/notes/hi.txt` {cat_first} "
-              f"the first time and {cat_again} right after")
+        # The metadata of the disk is kept in memory: an `ls` reads the blocks
+        # of it not seen before, and a `cat` the block of its file alone
+        assert ls_reads <= 4, (
+            f"`ls /disk` read the disk {ls_reads} times, where the blocks of it "
+            f"not seen before are four")
+        assert cat_first <= 1 and cat_again <= 1, (
+            f"`cat /disk/notes/hi.txt` read the disk {cat_first} times, and "
+            f"{cat_again} times right after, where the block of the file is one")
+        print(f"[pass] reads of the disk: `ls /disk` {ls_reads}; `cat /disk/notes/hi.txt` "
+              f"{cat_first} the first time and {cat_again} right after")
         # Exercise O_TRUNC on an existing ext2 file
         sess1.run_cmd("echo temp_overwrite > /disk/notes/trunc.txt", [])
         sess1.run_cmd("echo truncated_ok > /disk/notes/trunc.txt", [])
