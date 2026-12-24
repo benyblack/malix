@@ -213,6 +213,13 @@ struct proc {
 
     uintptr_t          kstack_top;
     struct trap_frame *tf;
+    /* The call the thread is returning from, as its caller made it: its
+     * number and its first argument, which the return value displaces.  Kept
+     * only from the call to its return to the user, for a call a signal cuts
+     * short to be taken again; 0 at every other frame (no call has that
+     * number) */
+    uint64_t           syscall_nr;
+    uint64_t           syscall_arg0;
     struct context     ctx;
     struct fp_state    fp;
 };
@@ -230,6 +237,7 @@ void         proc_yield(void);
 void         proc_sleep(void *chan);
 void         proc_sleep_unlock(void *chan, struct spinlock *lk);
 void         proc_sleep_ticks(uint64_t ticks);
+void         proc_sleep_whole(uint64_t ticks);
 void         proc_wakeup(void *chan);
 void         proc_tick(void);
 
