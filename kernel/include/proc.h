@@ -316,6 +316,10 @@ void         sig_wait_end(struct proc *p, uint64_t saved_blocked, bool interrupt
 int          proc_close_cloexec_fds(struct proc *p);
 int          proc_alloc_fd(struct file *f);
 int          proc_list(struct malix_procinfo *out, int max_count);
+/* The two below are for the files of /proc, and take no lock: they are
+ * called with the lock of the files held, which a fork's copy of a mapping
+ * takes under the lock of a space, as a thread waking takes that under the
+ * lock of the table.  They read the table and check what they read. */
 int          proc_get_info(pid_t pid, struct malix_procinfo *out);
 pid_t        proc_listed_pid(int index);
 void         proc_check_kstack(const struct proc *p);
