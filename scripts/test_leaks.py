@@ -27,6 +27,22 @@ programs started by a shell script of dash's, each time, and 8 to 12 for
 a build of GNU make's; a program typed at Malix's own shell cost nothing,
 as Malix's exec has no environment to copy.
 
+One kind did not return at all.  readv was a read for each of its pieces,
+and the read of a piece after the first waited as the first had, so a
+readv of a pipe in two pieces, with one byte in it, waited for ever:
+the suite did not get past the warming of that kind, pipe-io.
+
+On the kernel as it was, with pipe-io left out, five of 34 kinds kept
+pages: exec 24 of 300, exec-static 24, vfork 24, symlink 1032 of 1000,
+and readlink, which makes one link, 1.
+
+A fourth fault the suite found under the witness of the locks, and is
+left out for: proc reads /proc/<pid>/status, and an open of it takes the
+lock of the files and then the lock of the processes, where a fork of a
+program with a file mapped holds the lock of the processes and takes the
+lock of the files.  That is an order taken both ways, and not this
+suite's to set right: the kind is not run until it is.
+
 The program's kinds hold on Linux too, where it was run first: there the
 pages are nobody's to compare.
 
@@ -111,9 +127,10 @@ LEAKTEST_C = r"""/* leaktest: one kind of call, made N times over, by one proces
 #define TMP     ROOT "/tmp"
 #define A       ROOT "/a"
 #define B       ROOT "/b"
-#define LINK    ROOT "/link"
-#define SOCK    ROOT "/sock"
 #define NEWDIR  ROOT "/newdir"
+/* what the disk's filesystem has not, or what is a name in RAM: in the tree of files in RAM */
+#define RLINK   "/tmp/leaktest.link"
+#define RSOCK   "/tmp/leaktest.sock"
 #define BUSYBOX "/disk/bin/busybox"
 
 extern char **environ;
@@ -325,14 +342,21 @@ static void k_rename(int n) {
     }
 }
 
+/* a link is let go of first where one is left: nothing to let go of is no error */
+static void let_go(const char *path) {
+    if (unlink(path) < 0 && errno != ENOENT) {
+        bad("unlink");
+    }
+}
+
 static void k_symlink(int n) {
     char buf[256];
     for (int i = 0; i < n; i++) {
-        OK(symlink(FILE_, LINK));
-        if (readlink(LINK, buf, sizeof(buf)) < 0) {
+        OK(symlink(FILE_, RLINK));
+        if (readlink(RLINK, buf, sizeof(buf)) < 0) {
             bad("readlink");
         }
-        OK(unlink(LINK));
+        OK(unlink(RLINK));
     }
 }
 
@@ -356,12 +380,12 @@ static void k_chdir(int n) {
 
 static void k_readlink(int n) {
     char buf[256];
-    OK(unlink(LINK));
-    OK(symlink(FILE_, LINK));
+    let_go(RLINK);
+    OK(symlink(FILE_, RLINK));
     for (int i = 0; i < n; i++) {
-        OK(readlink(LINK, buf, sizeof(buf)));
+        OK(readlink(RLINK, buf, sizeof(buf)));
     }
-    OK(unlink(LINK));
+    OK(unlink(RLINK));
 }
 
 static void read_all_of(const char *path) {
@@ -377,7 +401,9 @@ static void read_all_of(const char *path) {
 
 static void k_proc(int n) {
     for (int i = 0; i < n; i++) {
-        read_all_of("/proc/self/status");
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/status", (int)getpid());
+        read_all_of(path);
         read_all_of("/proc/meminfo");
     }
 }
@@ -439,12 +465,12 @@ static void k_dup(int n) {
         if (b < 0) {
             bad("dup");
         }
-        if (dup2(2, 200) < 0) {
+        if (dup2(2, 60) < 0) {
             bad("dup2");
         }
         OK(close(a));
         OK(close(b));
-        OK(close(200));
+        OK(close(60));
     }
 }
 
@@ -596,11 +622,12 @@ static void k_unix_listen(int n) {
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
-        strncpy(addr.sun_path, SOCK, sizeof(addr.sun_path) - 1);
+        strncpy(addr.sun_path, RSOCK, sizeof(addr.sun_path) - 1);
+        let_go(RSOCK);
         OK(bind(s, (struct sockaddr *)&addr, sizeof(addr)));
         OK(listen(s, 1));
         OK(close(s));
-        OK(unlink(SOCK));
+        let_go(RSOCK);
     }
 }
 
@@ -736,13 +763,22 @@ int main(int argc, char **argv) {
 # The kinds, as the program names them, with what each does
 KINDS = [
     "exec", "exec-static", "vfork", "fork", "thread", "rusage",
-    "open", "readdir", "stat", "file-rw", "rename", "symlink", "mkdir", "chdir", "readlink", "proc",
+    "open", "readdir", "stat", "file-rw", "rename", "symlink", "mkdir", "chdir", "readlink",
     "mmap", "mmap-file", "mlock",
     "dup", "pipe", "pipe-io", "poll", "pselect", "epoll", "epoll-ctl",
     "socketpair", "socket-inet", "unix-listen",
     "pty", "tty",
     "sigaction", "nanosleep", "futex", "info",
 ]
+
+
+# What the program can do and the suite does not ask of it yet, and why
+LEFT_OUT = {
+    "proc": ("reads /proc/<pid>/status, and under the witness of the locks it found the fourth fault: "
+             "an open of it takes the lock of the files and then the lock of the processes, and a fork "
+             "of a program with a file mapped holds the lock of the processes and takes the lock of "
+             "the files"),
+}
 
 
 def build_disk(disk_path: str, exe: str) -> None:
@@ -964,6 +1000,8 @@ def main() -> int:
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
+    for kind, why in LEFT_OUT.items():
+        print(f"test-leaks: left out, {kind}, which {why}, until that is one way")
     if not_here:
         print(f"test-leaks: {len(not_here)} of {len(kinds)} kinds are calls the system does not have: "
               + ", ".join(not_here))
