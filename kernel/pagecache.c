@@ -205,18 +205,20 @@ static void kept_set_spare_locked(uint16_t i) {
 }
 
 /* A page of the pool for a page to be kept on: a spare, or the first of the
- * kept, its page freed.  0 when there is none. */
-static uint16_t kept_take_locked(void) {
+ * kept.  What page it gives up for the one kept, which brings its own, is
+ * said in LET_GO, to be freed by the caller: not under this lock.  0 when
+ * there is none. */
+static uint16_t kept_take_locked(void **let_go) {
     if (pc_kept_spare) {
         uint16_t i = pc_kept_spare;
         pc_kept_spare = pc_kept[i - 1U].next;
-        pfree(pc_kept[i - 1U].page); /* the page kept brings its own */
+        *let_go = pc_kept[i - 1U].page;
         return i;
     }
     if (pc_kept_first) {
         uint16_t i = pc_kept_first;
         kept_unlink_locked(i);
-        pfree(pc_kept[i - 1U].page);
+        *let_go = pc_kept[i - 1U].page;
         return i;
     }
     return 0;
@@ -344,7 +346,8 @@ static void cache_unlink_locked(struct pc_page *p) {
 }
 
 /* Out of the cache.  The page of one of the pool stays the pool's, spare;
- * another is freed. */
+ * another is freed.  With the lock held, as the allocators' locks are taken
+ * under it: for a page at a time. */
 static void remove_locked(struct pc_page *p) {
     cache_unlink_locked(p);
     if (p->pool_entry) {
@@ -356,45 +359,55 @@ static void remove_locked(struct pc_page *p) {
     kfree(p);
 }
 
-/* P, clean and held by nobody, goes into the pool, kept for the page of the
- * file it is and on the page it has, which is the pool's from now on: out of
- * the cache, with its page.  False when the pool has no page for it, and P is
- * freed as it was. */
-static bool keep_locked(struct pc_page *p) {
-    uint16_t i = p->pool_entry;
-    if (i == 0U) {
-        i = kept_take_locked();
-        if (!i) {
-            return false;
-        }
-        struct pc_kept *k = &pc_kept[i - 1U];
-        k->key   = p->key;
-        k->pgidx = p->pgidx;
-        k->page  = p->page;
-        p->pool_entry = i;
-    } else {
-        pc_kept[i - 1U].page = p->page; /* back from the cache */
-    }
-    kept_link_locked(i);
-    cache_unlink_locked(p);
-    kfree(p);
-    return true;
-}
-
 /* The clean pages of the files of the disk that nothing holds, all of them or
- * one file's: kept in the pool where they are read again without the disk, and
- * freed where the pool has no page for them. */
-static void release_clean_locked(struct pc_key key, bool all) {
+ * one file's, go out of the cache: kept in the pool where they are read again
+ * without the disk, and freed where the pool has no page for them.  Kept on
+ * the page it has, which is the pool's from then on: a spare gives up its own
+ * page for it, as the first of the kept gives up the page it kept.
+ *
+ * All that needs the lock is done here, and nothing else: the pages and the
+ * records that are to be freed go back in a list of their own, on all_next,
+ * each with the page to free in page (none, where the page kept is the
+ * pool's), for let_go_taken after the lock.  A sweep lets go of thousands of
+ * pages under four reading the disk, and it held the lock for them all:
+ * under the build that watches the locks, 53 ms at its longest. */
+static void take_clean_locked(struct pc_key key, bool all, struct pc_page **taken) {
     struct pc_page *p = pc_all;
     while (p) {
         struct pc_page *next = p->all_next;
         if (p->key.mount != NULL && !p->dirty && !p->dead && p->refcnt == 1U &&
             (all || (p->key.mount == key.mount && p->key.ino == key.ino))) {
-            if (!keep_locked(p)) {
-                remove_locked(p);
+            cache_unlink_locked(p);
+            void *let_go = NULL;
+            uint16_t i = p->pool_entry;
+            if (i == 0U) {
+                i = kept_take_locked(&let_go);
             }
+            if (i) {
+                struct pc_kept *k = &pc_kept[i - 1U];
+                k->key   = p->key;
+                k->pgidx = p->pgidx;
+                k->page  = p->page;
+                kept_link_locked(i);
+                p->pool_entry = i;
+            }
+            p->page    = let_go;
+            p->all_next = *taken;
+            *taken = p;
         }
         p = next;
+    }
+}
+
+/* What take_clean_locked took out, freed, with no lock of the cache held */
+static void let_go_taken(struct pc_page *taken) {
+    while (taken) {
+        struct pc_page *next = taken->all_next;
+        if (taken->page) {
+            pfree(taken->page);
+        }
+        kfree(taken);
+        taken = next;
     }
 }
 
@@ -757,9 +770,11 @@ void pagecache_zero_from(struct pc_key key, uint32_t from) {
 }
 
 void pagecache_evict_clean(struct pc_key key) {
+    struct pc_page *taken = NULL;
     uint64_t daif = spin_lock_irqsave(&pc_lock);
-    release_clean_locked(key, false);
+    take_clean_locked(key, false, &taken);
     spin_unlock_irqrestore(&pc_lock, daif);
+    let_go_taken(taken);
 }
 
 /* Syscall-driven periodic flush: called from syscall dispatch so device I/O
@@ -776,9 +791,11 @@ void pagecache_maybe_flush(void) {
     spin_unlock_irqrestore(&pc_lock, daif);
     if (due) {
         pagecache_flush_all();
+        struct pc_page *taken = NULL;
         daif = spin_lock_irqsave(&pc_lock);
-        release_clean_locked((struct pc_key){0}, true);
+        take_clean_locked((struct pc_key){0}, true, &taken);
         spin_unlock_irqrestore(&pc_lock, daif);
+        let_go_taken(taken);
         pc_last_flush_ms = timer_uptime_ms();
     }
 }
