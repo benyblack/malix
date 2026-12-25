@@ -1911,6 +1911,14 @@ int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
         return -EINVAL;
     }
 
+    /* the root is there, and is a directory: making it again is what making
+     * one that is is.  busybox's mkdir -p makes the root on its way down an
+     * absolute path, and goes on from EEXIST as Linux gives it */
+    if (strcmp(canon, "/") == 0) {
+        spin_unlock(&fs_lock);
+        return -EEXIST;
+    }
+
     const char *rel = "";
     struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
     if (mnt) {
