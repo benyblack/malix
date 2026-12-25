@@ -283,6 +283,15 @@ static void vma_remove_range(struct mm *m, uint64_t start, uint64_t len) {
         uint64_t zap_from = start > vs ? start : vs;
         uint64_t zap_to   = end < ve ? end : ve;
         zap_range(m, zap_from, zap_to - zap_from, v);
+        /* A file of the disk let go of here lets its pages go as at a close:
+         * a clean page that nothing holds any more leaves the cache now and
+         * does not wait for the periodic flush.  A library unloaded before
+         * its process ends goes this way, and left its first pages behind
+         * until the flush came. */
+        if (v->file && v->file->mount) {
+            struct pc_key key = { v->file->mount, v->file->ino };
+            pagecache_evict_clean(key);
+        }
 
         uint64_t left_off = start > vs ? start : vs;  /* split point (page aligned) */
 
