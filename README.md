@@ -292,7 +292,7 @@ What each built runs there and does what it is for:
 
 On the disk, the toolchain gained Debian's `sed`, `awk` and `cmp`, `gzip` and `bzip2` for tar, the C library's archives and link scripts for `-lm`, `-ldl`, `-lpthread` and `-lrt`, and `/disk/bin/gcc`: two lines of shell in front of Debian's gcc that give it the sysroot and the `-B`s.  It is first in the path the kernel gives a Linux program, so a Makefile that says `CC=gcc`, and a `configure` that looks for `gcc`, find a compiler that works.
 
-**Time.**  Natively on Apple Silicon the four builds and what they built at work take 38, 21, 32 and 28 seconds.  Under emulation they take about 5, 4, 3 and 9 minutes, twenty in all, with the Docker VM to themselves.
+**Time.**  Natively on Apple Silicon the four builds and what they built at work take 38, 21, 32 and 28 seconds.  Under emulation, with the kernel keeping the metadata of the disk and the pages it reads, they take 55, 60, 55 and 91 seconds in one run, the suite five minutes with the Docker VM to itself; before the disk was read once, about 5, 4, 3 and 9 minutes, twenty in all.
 
 **Honest limits**:
 
