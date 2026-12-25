@@ -40,11 +40,11 @@ program says how many named pipes can be had at once, sixteen on Malix,
 where a pipe is sixteen pages and there are sixteen: a pipe left behind by
 the script's writers in the background or by make and its three sub-makes
 is one fewer, and the number must be the same each time.  The free pages
-are not compared.  The kernel as it is does not give back all it gave a
-process that was exec'd out of a program of Linux's ABI: 24 programs so
-started and ended cost 2 to 3 pages, each time, and a build of make's 8 to
-12, on main as here.  That is older than named pipes and not this suite's
-to judge; a pipe is what is looked for here.
+are not compared over a whole pass: after a build of make's they differ
+from one pass to the next by a few pages, 2 and 3 on two of the images and
+none on the third in the runs measured, as the kernel's caches sit
+differently after work that ran four at once.  A pipe is what is looked
+for here.
 
 The program's lines hold on Linux, where it was run first, but one: mknod
 of a device is EPERM on Malix, where a device is the kernel's own to have,
