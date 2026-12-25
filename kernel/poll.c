@@ -104,7 +104,9 @@ uint32_t poll_file_events(struct fdtable *ft, int fd) {
                     ev |= POLLIN | POLLRDNORM;
                 }
                 if (f->pipe->writers == 0) {
-                    ev |= POLLIN | POLLRDHUP; /* EOF reads as data end */
+                    /* the last writer gone: the end of the file, which reads
+                     * as data end, and a hangup as Linux reports it */
+                    ev |= POLLIN | POLLRDHUP | POLLHUP;
                 }
             } else {
                 ev |= POLLHUP;

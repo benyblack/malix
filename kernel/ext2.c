@@ -17,8 +17,10 @@
 #define EXT2_S_IFMT                    0xF000U
 #define EXT2_S_IFREG                   0x8000U
 #define EXT2_S_IFDIR                   0x4000U
+#define EXT2_S_IFIFO                   0x1000U
 
 #define EXT2_FT_UNKNOWN                0U
+#define EXT2_FT_FIFO                   5U
 #define EXT2_FT_REG_FILE               1U
 #define EXT2_FT_DIR                    2U
 
@@ -860,6 +862,9 @@ static uint32_t ext2_mode_to_vfs_type(uint16_t mode) {
     if (fmt == EXT2_S_IFREG) {
         return FT_FILE;
     }
+    if (fmt == EXT2_S_IFIFO) {
+        return FT_FIFO;
+    }
     return FT_FILE;
 }
 
@@ -1080,6 +1085,9 @@ static uint8_t ext2_dir_type_of(const struct ext2_inode *di) {
     }
     if (fmt == EXT2_S_IFREG) {
         return EXT2_FT_REG_FILE;
+    }
+    if (fmt == EXT2_S_IFIFO) {
+        return EXT2_FT_FIFO;
     }
     return EXT2_FT_UNKNOWN;
 }
@@ -1310,7 +1318,7 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
     if (!fs || !fs->mounted) {
         return -EIO;
     }
-    if (type != FT_FILE && type != FT_DIR) {
+    if (type != FT_FILE && type != FT_DIR && type != FT_FIFO) {
         return -EINVAL;
     }
 
@@ -1385,6 +1393,12 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
         new_di.i_size        = fs->block_size;
         new_di.i_blocks      = fs->sectors_per_block;
         new_di.i_block[0]    = dir_blk;
+    } else if (type == FT_FIFO) {
+        /* a named pipe: an inode with nothing to it but its kind */
+        new_di.i_mode        = (uint16_t)(EXT2_S_IFIFO | bits);
+        new_di.i_links_count = 1U;
+        new_di.i_size        = 0;
+        new_di.i_blocks      = 0;
     } else {
         new_di.i_mode        = (uint16_t)(EXT2_S_IFREG | bits);
         new_di.i_links_count = 1U;
@@ -1408,7 +1422,7 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
     }
 
     rc = ext2_dir_add_u(fs, parent_ino, &parent_di, leaf, new_ino,
-                      is_dir ? EXT2_FT_DIR : EXT2_FT_REG_FILE);
+                      ext2_dir_type_of(&new_di));
     if (rc < 0) {
         ext2_free_all_blocks_u(fs, &new_di);
         ext2_free_inode_u(fs, new_ino, is_dir);
