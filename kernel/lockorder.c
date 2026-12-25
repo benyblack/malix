@@ -490,62 +490,88 @@ static void lo_check_edge(int outer, int inner,
  * lock it waits for, and so on: a CPU of the road waiting for a lock ME
  * holds closes a cycle that nothing will open.  A CPU that holds a lock
  * and waits for another has set waiting_for first and clears it only once
- * it has that lock, so the road is one that is taken now. */
+ * it has that lock, so the road is one that is taken now.
+ *
+ * Who holds a lock and what that CPU waits for are read one after the
+ * other, and between the two readings the owner may let its lock go and go
+ * on to wait for another: a close of a file of the disk writes it back
+ * under the lock of the disk and, a moment after, waits for the lock of the
+ * files.  Read so, that CPU holds the one and waits for the other, and
+ * with a CPU waiting the other way round it makes a cycle that is not: the
+ * race suite stopped at one, in one run of nine.  So the owner is read again
+ * once its wait is, and where it is another, the road is walked again from
+ * the start.  What is said of the road is what was read of it, and not
+ * what is read again as it is printed. */
 static void lo_check_live_deadlock(struct spinlock *lk,
                                    const char *file, int line) {
     uint32_t me = smp_cpu_id();
-    uint32_t visited = 1U << me;
-    /* each CPU of the road, and the lock it waits for */
-    uint32_t road_cpu[MAX_CPUS];
-    const struct spinlock *road_lk[MAX_CPUS];
-    int len = 1;
-    road_cpu[0] = me;
-    road_lk[0] = lk;
+    for (int times = 0; times < 4; times++) {
+        uint32_t visited = 1U << me;
+        /* each CPU of the road, the lock it waits for, and who held that
+         * lock as it was read */
+        uint32_t road_cpu[MAX_CPUS];
+        const struct spinlock *road_lk[MAX_CPUS];
+        int road_owner[MAX_CPUS];
+        int len = 1;
+        road_cpu[0] = me;
+        road_lk[0] = lk;
 
-    const struct spinlock *cur = lk;
-    for (uint32_t step = 0; step < MAX_CPUS; step++) {
-        int owner = *(volatile int *)&cur->owner_cpu;
-        if (owner < 0 || owner >= (int)MAX_CPUS) {
-            return;
-        }
-        if ((uint32_t)owner == me) {
-            lo_report_begin();
-            if (lo_cs()->saying) {
-                lo_puts("\n[lockorder] LIVE DEADLOCK, a cycle the CPUs are in now:\n");
-                for (int i = 0; i < len; i++) {
-                    uint32_t w = road_cpu[i];
-                    const struct lo_cpu_state *wcs = &lo_cpus[w];
-                    const struct spinlock *wlk = road_lk[i];
-                    lo_puts("  cpu ");
-                    lo_putu((uint64_t)w);
-                    lo_puts(" waits for ");
-                    lo_put_class((int)wlk->lo_class);
-                    lo_puts(" [");
-                    lo_put_site(w == me ? file : wcs->wait_file,
-                                w == me ? line : wcs->wait_line);
-                    lo_puts("], held by cpu ");
-                    lo_putu((uint64_t)wlk->owner_cpu);
-                    lo_puts(" [");
-                    lo_put_site(wlk->lo_acq_file, wlk->lo_acq_line);
-                    lo_puts("]\n");
-                }
+        const struct spinlock *cur = lk;
+        bool again = false;
+        for (uint32_t step = 0; step < MAX_CPUS; step++) {
+            int owner = *(volatile int *)&cur->owner_cpu;
+            if (owner < 0 || owner >= (int)MAX_CPUS) {
+                return;
             }
-            lo_halt("live deadlock cycle");
+            road_owner[step] = owner;
+            if ((uint32_t)owner == me) {
+                lo_report_begin();
+                if (lo_cs()->saying) {
+                    lo_puts("\n[lockorder] LIVE DEADLOCK, a cycle the CPUs are in now:\n");
+                    for (int i = 0; i < len; i++) {
+                        uint32_t w = road_cpu[i];
+                        const struct lo_cpu_state *wcs = &lo_cpus[w];
+                        const struct spinlock *wlk = road_lk[i];
+                        lo_puts("  cpu ");
+                        lo_putu((uint64_t)w);
+                        lo_puts(" waits for ");
+                        lo_put_class((int)wlk->lo_class);
+                        lo_puts(" [");
+                        lo_put_site(w == me ? file : wcs->wait_file,
+                                    w == me ? line : wcs->wait_line);
+                        lo_puts("], held by cpu ");
+                        lo_putu((uint64_t)road_owner[i]);
+                        lo_puts(" [");
+                        lo_put_site(wlk->lo_acq_file, wlk->lo_acq_line);
+                        lo_puts("]\n");
+                    }
+                }
+                lo_halt("live deadlock cycle");
+            }
+            if ((visited & (1U << (unsigned)owner)) != 0U) {
+                return;
+            }
+            visited |= 1U << (unsigned)owner;
+            __asm__ volatile("dmb ish" ::: "memory");
+            const struct spinlock *next = lo_cpus[owner].waiting_for;
+            __asm__ volatile("dmb ish" ::: "memory");
+            if (!next) {
+                return;
+            }
+            if (*(volatile int *)&cur->owner_cpu != owner) {
+                again = true;
+                break;
+            }
+            if (len < (int)MAX_CPUS) {
+                road_cpu[len] = (uint32_t)owner;
+                road_lk[len] = next;
+                len++;
+            }
+            cur = next;
         }
-        if ((visited & (1U << (unsigned)owner)) != 0U) {
+        if (!again) {
             return;
         }
-        visited |= 1U << (unsigned)owner;
-        const struct spinlock *next = lo_cpus[owner].waiting_for;
-        if (!next) {
-            return;
-        }
-        if (len < (int)MAX_CPUS) {
-            road_cpu[len] = (uint32_t)owner;
-            road_lk[len] = next;
-            len++;
-        }
-        cur = next;
     }
 }
 
