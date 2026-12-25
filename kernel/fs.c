@@ -163,6 +163,189 @@ static struct file *alloc_file(void) {
     return NULL;
 }
 
+/* --- Named pipes --- */
+
+/* A named pipe is an inode of a kind of its own, FT_FIFO, that opens as a pipe
+ * does: every descriptor open on it is an end of one pipe.  The pipe is made
+ * when the first end is opened and goes, with its pages, when the last is
+ * closed, as a pipe made by pipe() goes: what was written into it and never
+ * read is lost with it, and the next end to open it gets a pipe of its own.
+ * While an end is open the inode stands for its pipe in a table, by the mount
+ * it is on (none for the kernel's tree of files in RAM) and its number.
+ * pipe_lock guards the table. */
+struct fifo {
+    bool              used;
+    struct vfs_mount *mnt;
+    uint32_t          ino;
+    struct pipe      *pipe; /* made when the first end opened, gone with the last */
+};
+
+static struct fifo fifos[MAX_FIFOS];
+
+/* The kinds a mode says, as POSIX and Linux say them: what mknod is asked for.
+ * Malix keeps the kind of a file in its inode's type, not in its mode */
+#define FS_S_IFMT   0170000U
+#define FS_S_IFIFO  0010000U
+#define FS_S_IFREG  0100000U
+
+static struct fifo *fifo_by_pipe_locked(struct pipe *p) {
+    for (int i = 0; i < MAX_FIFOS; i++) {
+        if (fifos[i].used && fifos[i].pipe == p) {
+            return &fifos[i];
+        }
+    }
+    return NULL;
+}
+
+/* The pipe no end holds any more is gone, and its pages with it: taken out
+ * under the lock, before the slot is another pipe's, and given back by the
+ * caller outside it.  A named pipe's place in the table goes with it.
+ * pipe_lock held. */
+static void pipe_gone_locked(struct pipe *p, uint8_t *pages[PIPE_PAGES]) {
+    struct fifo *q = fifo_by_pipe_locked(p);
+    if (q) {
+        q->used  = false;
+        q->pipe = NULL;
+    }
+    memcpy(pages, p->pages, sizeof(p->pages));
+    memset(p->pages, 0, sizeof(p->pages));
+    p->used = false;
+}
+
+static void pipe_pages_free(uint8_t *pages[PIPE_PAGES]) {
+    for (int i = 0; i < PIPE_PAGES; i++) {
+        pfree(pages[i]);
+    }
+}
+
+/* The pipe the named pipe IN stands for, made now with its pages had before
+ * either end of it is anyone's, if no end of it was open.  NULL when the
+ * pipes are all had, the table is full, or a page was not to be had, and why
+ * in ERR.  pipe_lock held. */
+static struct pipe *fifo_pipe_locked(struct inode *in, int *err) {
+    struct fifo *slot = NULL;
+    for (int i = 0; i < MAX_FIFOS; i++) {
+        struct fifo *q = &fifos[i];
+        if (q->used) {
+            if (q->mnt == in->mount && q->ino == in->ino) {
+                return q->pipe;
+            }
+        } else if (!slot) {
+            slot = q;
+        }
+    }
+    struct pipe *p = NULL;
+    for (int i = 0; i < MAX_PIPES; i++) {
+        if (!pipes[i].used) {
+            p = &pipes[i];
+            break;
+        }
+    }
+    if (!slot || !p) {
+        *err = -ENOSPC;
+        return NULL;
+    }
+    memset(p, 0, sizeof(*p));
+    for (int i = 0; i < PIPE_PAGES; i++) {
+        p->pages[i] = palloc();
+        if (!p->pages[i]) {
+            while (i-- > 0) {
+                pfree(p->pages[i]);
+            }
+            memset(p, 0, sizeof(*p));
+            *err = -ENOMEM;
+            return NULL;
+        }
+    }
+    p->used      = true;
+    slot->used   = true;
+    slot->mnt    = in->mount;
+    slot->ino    = in->ino;
+    slot->pipe   = p;
+    return p;
+}
+
+/* A named pipe opened: fs_lock held, with the reference on IN that the file
+ * takes.  The descriptor is an end of the pipe the inode stands for, and the
+ * opening waits for the other end of it as POSIX says: a reader for a writer,
+ * a writer for a reader.  A descriptor not to block is not waited for: a
+ * reader has its end at once, and a writer with no one to read is told so
+ * with -ENXIO.  A signal ends the waiting. */
+static struct file *fifo_open(struct inode *in, uint32_t flags, int *err_out) {
+    struct file *f = alloc_file();
+    if (!f) {
+        inode_put_locked(in);
+        spin_unlock(&fs_lock);
+        if (err_out) *err_out = -EMFILE;
+        return NULL;
+    }
+    uint32_t acc = flags & O_ACCMODE;
+    bool reader = (acc != O_WRONLY);
+    bool writer = (acc != O_RDONLY);
+    f->type       = FT_PIPE;
+    f->flags      = flags;
+    f->inode      = in;
+    f->pipe_write = writer;
+    spin_unlock(&fs_lock);
+
+    int err = 0;
+    bool gone = false;
+    uint8_t *pages[PIPE_PAGES];
+    uint64_t daif = spin_lock_irqsave(&pipe_lock);
+    struct pipe *p = fifo_pipe_locked(in, &err);
+    if (p) {
+        if (reader) {
+            p->readers++;
+        }
+        if (writer) {
+            p->writers++;
+        }
+        proc_wakeup(p); /* an end waiting for one of this kind has it now */
+        while ((reader && p->writers == 0) || (writer && p->readers == 0)) {
+            if (flags & O_NONBLOCK) {
+                if (writer && p->readers == 0) {
+                    err = -ENXIO;
+                }
+                break;
+            }
+            if (proc_current() && sig_actionable_mask(proc_current()) != 0) {
+                err = -EINTR;
+                break;
+            }
+            proc_sleep_unlock(p, &pipe_lock);
+        }
+        if (err) {
+            /* this end is no one's, and with no end left the pipe is gone */
+            if (reader) {
+                p->readers--;
+            }
+            if (writer) {
+                p->writers--;
+            }
+            if (p->readers == 0 && p->writers == 0) {
+                pipe_gone_locked(p, pages);
+                gone = true;
+            }
+            proc_wakeup(p);
+        }
+        f->pipe = p;
+    }
+    spin_unlock_irqrestore(&pipe_lock, daif);
+    if (gone) {
+        pipe_pages_free(pages);
+        poll_wake();
+    }
+    if (!p || err) {
+        spin_lock(&fs_lock);
+        inode_put_locked(in);
+        memset(f, 0, sizeof(*f));
+        spin_unlock(&fs_lock);
+        if (err_out) *err_out = err;
+        return NULL;
+    }
+    return f;
+}
+
 /* Split next path component; returns updated cursor and copies token into name */
 static const char *next_component(const char *p, char *name) {
     while (*p == '/') {
@@ -1048,7 +1231,8 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
                     dir->mode = fmode;
                     dir->mtime_ns = fmtime_ns;
                 }
-            } else if (typeflag == '0' || typeflag == '\0') {
+            } else if (typeflag == '0' || typeflag == '\0' || typeflag == 'p') {
+                /* a file, or a named pipe: made as one, with nothing in it */
                 char dirbuf[PATH_MAX];
                 const char *last_slash = NULL;
                 for (const char *q = rel; *q; q++) {
@@ -1071,7 +1255,7 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
                 if (*fname) {
                     struct inode *in = find_child(parent, fname);
                     if (!in) {
-                        in = alloc_inode(FT_FILE, fname, parent);
+                        in = alloc_inode(typeflag == 'p' ? FT_FIFO : FT_FILE, fname, parent);
                     }
                     if (!in) {
                         kpanic("fs: out of memory allocating inode");
@@ -1464,6 +1648,10 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
         }
     }
 
+    if (in->type == FT_FIFO) {
+        return fifo_open(in, flags, err_out);
+    }
+
     struct file *f = alloc_file();
     if (!f) {
         inode_put_locked(in);
@@ -1546,23 +1734,20 @@ void fs_close(struct file *f) {
         spin_lock(&pipe_lock);
         if (pipe_write) {
             if (pipe->writers > 0) pipe->writers--;
-        } else {
+        }
+        /* a named pipe's descriptor opened for reading and writing is both
+         * of its ends */
+        if (!pipe_write || acc == O_RDWR) {
             if (pipe->readers > 0) pipe->readers--;
         }
         proc_wakeup(pipe);
         if (pipe->readers == 0 && pipe->writers == 0) {
-            /* the pipe is gone, and its pages with it: taken out under the
-             * lock, before the slot is another pipe's */
-            memcpy(pages, pipe->pages, sizeof(pages));
-            memset(pipe->pages, 0, sizeof(pipe->pages));
-            pipe->used = false;
+            pipe_gone_locked(pipe, pages);
         } else {
             memset(pages, 0, sizeof(pages));
         }
         spin_unlock(&pipe_lock);
-        for (int i = 0; i < PIPE_PAGES; i++) {
-            pfree(pages[i]);
-        }
+        pipe_pages_free(pages);
         /* EOF for readers (last writer gone) / EPIPE+POLLOUT for writers is
          * a poll event: a select() on the pipe must rescan */
         poll_wake();
@@ -1903,14 +2088,16 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
     return 0; /* End of directory */
 }
 
-int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
+/* A file of the kind TYPE where the path says, in the kernel's tree of files
+ * in RAM or on a mounted filesystem, with the permission bits MODE; where the
+ * path already has one is -EEXIST.  What mkdir and mknod come to. */
+static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_t mode) {
     spin_lock(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
         spin_unlock(&fs_lock);
         return -EINVAL;
     }
-
     /* the root is there, and is a directory: making it again is what making
      * one that is is.  busybox's mkdir -p makes the root on its way down an
      * absolute path, and goes on from EEXIST as Linux gives it */
@@ -1931,7 +2118,7 @@ int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
             return vfs_readonly_err(mnt);
         }
         struct inode *in = NULL;
-        int rc = mnt->ops->create(mnt, rel, FT_DIR, mode, &in);
+        int rc = mnt->ops->create(mnt, rel, type, mode, &in);
         if (rc == 0 && in) {
             in->mount = mnt;
             if (in->refcnt == 0) in->refcnt = 1;
@@ -1955,7 +2142,7 @@ int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
         spin_unlock(&fs_lock);
         return -EEXIST;
     }
-    struct inode *in = alloc_inode(FT_DIR, leaf, parent);
+    struct inode *in = alloc_inode(type, leaf, parent);
     if (!in) {
         spin_unlock(&fs_lock);
         return -ENOMEM;
@@ -1963,6 +2150,26 @@ int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
     in->mode = mode & 07777;
     spin_unlock(&fs_lock);
     return 0;
+}
+
+int fs_mkdir(struct inode *cwd, const char *path, uint32_t mode) {
+    return make_node(cwd, path, FT_DIR, mode);
+}
+
+int fs_mknod(struct inode *cwd, const char *path, uint32_t mode, uint64_t dev) {
+    (void)dev; /* what a device would be: no device is made here */
+    uint32_t kind = mode & FS_S_IFMT;
+    if (kind == FS_S_IFIFO) {
+        return make_node(cwd, path, FT_FIFO, mode);
+    }
+    /* a file where a file is asked for, as where no kind is: Linux makes one
+     * of a mode with no kind in it */
+    if (kind == FS_S_IFREG || kind == 0U) {
+        return make_node(cwd, path, FT_FILE, mode);
+    }
+    /* a device, a directory or a socket: a device is the kernel's own to
+     * have, and the others are not made by mknod on Linux either */
+    return -EPERM;
 }
 
 /* chmod(2) and utime(2): the file's permission bits, and the time of its

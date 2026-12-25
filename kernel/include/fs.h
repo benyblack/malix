@@ -6,6 +6,9 @@
 
 #define MAX_FILES        128
 #define MAX_PIPES        16
+/* A named pipe with an end of it open stands in a table of its own, by the
+ * inode that names it: there are never more of them than pipes */
+#define MAX_FIFOS        MAX_PIPES
 #define MAX_MOUNTS       16
 /* What a pipe holds, as a pipe does on Linux: sixteen pages, taken when the
  * pipe is made and given back when its last end is closed.  Debian's dash
@@ -169,6 +172,10 @@ int           fs_ioctl(struct file *f, uint32_t req, uint64_t arg);
 int           fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st);
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);
 int           fs_mkdir(struct inode *cwd, const char *path, uint32_t mode);
+/* mknod(2): a file of the kind the mode says where the path says, a named
+ * pipe or a plain file.  A device is the kernel's own to have: any other kind
+ * is not made. */
+int           fs_mknod(struct inode *cwd, const char *path, uint32_t mode, uint64_t dev);
 int           fs_chmod(struct inode *cwd, const char *path, uint32_t mode);
 int           fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns);
 /* The same two through an open descriptor */

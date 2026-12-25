@@ -46,6 +46,7 @@ typedef uint32_t mode_t;
 #define FT_LNK     6
 #define FT_EPOLL   7   /* epoll interest-list pseudo-file */
 #define FT_TTY     8   /* tty (console, pty master, pty slave) */
+#define FT_FIFO    9   /* named pipe: an inode of a filesystem, opened as a pipe */
 
 /* Reboot commands */
 #define MALIX_REBOOT_POWEROFF 1

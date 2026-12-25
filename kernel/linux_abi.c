@@ -481,6 +481,7 @@ static uint32_t linux_file_kind(uint32_t type) {
     case FT_DEV:  return LINUX_S_IFCHR;
     case FT_TTY:  return LINUX_S_IFCHR;
     case FT_PIPE: return LINUX_S_IFIFO;
+    case FT_FIFO: return LINUX_S_IFIFO;
     case FT_SOCK: return LINUX_S_IFSOCK;
     case FT_LNK:  return LINUX_S_IFLNK;
     default:      return LINUX_S_IFREG;
@@ -799,6 +800,7 @@ static uint8_t file_dtype(uint32_t type) {
     case FT_DIR:  return LINUX_DT_DIR;
     case FT_DEV:  return LINUX_DT_CHR;
     case FT_PIPE: return LINUX_DT_FIFO;
+    case FT_FIFO: return LINUX_DT_FIFO;
     case FT_SOCK: return LINUX_DT_SOCK;
     case FT_LNK:  return LINUX_DT_LNK;
     case FT_FILE: return LINUX_DT_REG;
@@ -1844,7 +1846,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         if (!base) { ret = -EBADF; break; }
         if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
         uint32_t lflags = (uint32_t)a2;
-        uint32_t mflags = lflags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND);
+        /* O_NONBLOCK goes in from the start: on a named pipe it says whether
+         * the opening itself waits for the other end */
+        uint32_t mflags = lflags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_NONBLOCK);
         if ((lflags & LINUX_O_EXCL) && (lflags & O_CREAT)) {
             struct malix_stat st;
             if (fs_stat_path(base, path, &st) == 0) {
@@ -2240,13 +2244,22 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_PIDFD_OPEN:
     case LNR_IO_URING_SETUP:
     case LNR_COPY_FILE_RANGE:
-    case LNR_MKNODAT:
         ret = -ENOSYS; /* known-unimplemented: fail quietly (glibc/python
                         * fall back without a kernel log; cp begins each
                         * file with copy_file_range and copies it by read
-                        * and write when that is declined; GNU make -j tries
-                        * mkfifo first and falls back to a pipe job server) */
+                        * and write when that is declined) */
         break;
+
+    case LNR_MKNODAT: {
+        /* mknodat(2), which mkfifo(3) is on Linux: a named pipe where the
+         * mode says one, on the kernel's tree of files in RAM or on a disk */
+        struct inode *base = dirfd_base(p, (int)a0);
+        char path[PATH_MAX];
+        if (!base) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
+        ret = fs_mknod(base, path, (uint32_t)a2 & ~proc_get_umask(p), a3);
+        break;
+    }
 
     case LNR_FCHOWNAT:
     case LNR_FCHOWN:
