@@ -53,11 +53,11 @@ holds across its operation on the disk: the echo pings are 13 to 22 ms
 now, and are held to 60.
 
 Two controls say when a host cannot measure the times, and then they are
-said with their numbers and not judged.  What the machine does is judged
-either way: the build is under way and still going at the end, the desktop
-is given most of what was sent into it, the build stops when it is told to,
-the machine powers off, and e2fsck finds nothing to do on the disk the build
-was writing to.
+said with their numbers, each with whether it was within its bound, and not
+judged.  What the machine does is judged either way: the build is under way
+and still going at the end, the desktop is given most of what was sent into
+it, the build stops when it is told to, the machine powers off, and e2fsck
+finds nothing to do on the disk the build was writing to.
 
 One is the quiet run: with nothing else running a ping later than 2 seconds
 or a sleep more than 100 milliseconds late is a host too busy to measure a
@@ -67,23 +67,63 @@ The other is the disk.  The interrupt of the console comes to CPU 0, a
 spinlock is taken with the interrupts off, and the lock of the filesystem is
 held across each operation on the disk.  Four processes busy in user mode
 and reading nothing take all four CPUs and leave the pings where they were
-with nothing else running.  When four read the disk as fast as it answers,
-a read costs 0.7 to 1.0 ms on a host with a core to spare for each CPU of the
-guest and for QEMU's thread that answers the disk, whichever kernel runs,
-and 6.6 to 12.3 ms on four cores, with none to spare: there the console
-waits behind the reads on any kernel, and under the build the shell answered
-a ping of its own in 15.0 and 17.4 ms on the kernel as it is and in 41 and
-45 on the kernel as it was.  So when the build is stopped, four processes
-read a block of the disk for one phase and each says what its reads cost it;
-at more than 2 ms at the mean, the times under the build are not judged.
-With a read at 0.94 to 0.97 ms the kernel as it was is judged, and the ping
-of the shell fails.  A runner of CI has four cores.  In the first run of
-this suite on one, on the kernel as it is, the shell answered a ping of its
-own in 27.8 ms under the build and an echo in 50 ms, one ping took 1.4 s,
-and 11 sleeps were later than 100 ms.  In the run that carried this
+with nothing else running; four reading the disk as fast as it answers are
+another thing: under that load alone, with no build, an echo ping took 110
+to 149 ms at the median in four runs on a host with a core to spare for
+each CPU of the guest and for QEMU's thread that answers the disk, and the
+shell's own 5.8 to 10.2 ms; on the kernel before the disk was read once, in
+one run, 164 and 11.1.  So when the build is stopped, four processes read
+the disk for one phase and each says what its reads cost it.  At more than
+5 ms at the mean, or at more than 250 ms in one read, as long as the latest
+sleep allowed, the times under the build are not judged.  Five is more than
+four times the most that host has shown with this load, and under it every
+verdict the suite has recorded stands as it was: the reads of the old load
+were under 1.0 ms where the times were judged and over 6.6 ms where they
+were not, and this load reads at 6.9 ms with the container given four
+cores.
+
+The load reads a file of 192 MiB with no zero in it, in four parts of 48
+MiB, each a third again what the kernel keeps of a disk (8192 pages of 4
+KiB at the most).  Each of the four reads its own part from the start to the
+end and from the start again, so that no page it reads is still kept, its
+own or another's, and every read is a read of the disk, one request: what
+`free` counts of the disk around the phase must say that at least nine in
+ten of its reads went to the disk, or the suite fails.  It did: a process
+reading the whole file from its own place in it caught up with a slower one
+in the end and read what that one had just read, and in two runs of five 63
+and 65 in ten of the load's reads went to the disk.  On that host a read
+costs 0.67 to 1.13 ms at the mean under the load, in six runs on the
+default and the gcc images, and 66 to 125 ms at the worst, where one process
+reading alone is answered in 0.24 ms: the rest is the wait for the other
+three.  The kernel before the disk was read once made seven requests of the
+disk for a read, at 2.2 to 2.4 ms in three runs.  Four commands are sent
+back to back for the load, and the suite waits for the four prompts: a
+prompt left over answers the pings that follow, each with the prompt of a
+command sent three before it, and what is measured then is the shell's rate
+with a backlog.
+
+Until the kernel kept what it reads of the disk, the load read one block
+again and again.  It cost 0.7 to 1.0 ms on that Mac whichever kernel ran,
+and 6.6 to 12.3 ms with the container given four cores, with none to spare:
+there under the build the shell answered a ping of its own in 15.0 and 17.4
+ms on the kernel as it was then and in 41 and 45 on the one before it, and
+a read at more than 2 ms at the mean said the host could not measure.  With
+a read at 0.94 to 0.97 ms the kernel before the disk was read once was
+judged, and the ping of the shell failed.  A runner of CI has four cores.
+In the first run of this suite on one, the shell answered a ping of its own
+in 27.8 ms under the build and an echo in 50 ms, one ping took 1.4 s, and
+11 sleeps were later than 100 ms.  In the run of CI that carried this
 control, a read cost 7.8 ms at the mean there and 157 ms at the worst, and
 the times under the build, 25.6 ms for the ping of the shell's own, were
 said and not judged.
+
+With the kernel that keeps what it reads, that old load read its one block
+425,594 and 448,702 times on a runner in 25 s, at 0.2 ms each: a read of the
+memory and not of the disk, so the control said nothing of the disk there,
+and the times were judged and passed.  Under the build the shell answered a
+ping of its own in 0.51 and 0.78 ms and an echo at 7 ms, and no sleep was
+later than 100 ms, where two runs of the kernel before on a runner said 20
+to 27 ms, 38 to 40 ms and seven or eight sleeps, said and not judged.
 
 The build guests build with three jobs; this one runs four, to have all
 four CPUs taken and the desktop live with it.  The numbers are those of a
@@ -128,8 +168,10 @@ ECHO_MEDIAN_S = 0.060  # an echo ping is a fork and an exec: the filesystem's lo
 LATE_SHARE = 250       # one sleep in so many at the most...
 LATE_BOUND_US = 100000  # ...later than this
 WORST_SLEEP_US = 250000
-READ_US = 2000          # under the disk load: a read that costs more says the host cannot measure a build
+READ_US = 5000          # under the disk load: a read that costs more says the host cannot measure a build
+WORST_READ_US = WORST_SLEEP_US   # ...at the mean, or one that costs as long as the latest sleep allowed
 LOAD_PROCS = 4          # the processes of the disk load, one to a CPU
+BIG_BYTES = 192 << 20   # the file the disk load reads, in four parts: each a third again what the kernel keeps of a disk, at its most
 # the names the build's processes have in ps, besides make
 BUILD_NAMES = ("cc1", "gcc", "as", "ld", "collect2")
 
@@ -212,14 +254,17 @@ JITTER_LINE = re.compile(
     r"(\d+) later than 50 ms, (\d+) later than 100 ms")
 
 DISKLOAD_C = r"""
-/* Reads a block of the disk again and again, as fast as it answers, and
- * says what a read cost.  Built by gcc, one piece, and put on the desktop
- * load test's disk. */
+/* Reads a part of a file too large for the kernel to keep in memory, a
+ * page at a time and as fast as the disk answers, from the start of the
+ * part to its end and from the start again, so that every read is a read of
+ * the disk; and says what a read cost.  Built by gcc, one piece, and put on
+ * the desktop load test's disk. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -234,11 +279,25 @@ int main(int argc, char **argv) {
     if (seconds <= 0.0) {
         return 2;
     }
-    int fd = open("/disk/malix/Makefile", O_RDONLY);
+    off_t from = argc > 2 ? (off_t)atol(argv[2]) : 0;    /* where the part begins */
+    off_t until = argc > 3 ? (off_t)atol(argv[3]) : 0;   /* and ends */
+    int fd = open("/disk/big.bin", O_RDONLY);
     if (fd < 0) {
         printf("[diskload] open: errno %d\n", errno);
         return 1;
     }
+    off_t size = lseek(fd, 0, SEEK_END);
+    if (size <= 0) {
+        printf("[diskload] lseek: errno %d\n", errno);
+        return 1;
+    }
+    if (from >= size) {
+        from = 0;
+    }
+    if (until > size || until <= from) {
+        until = size;
+    }
+    off_t off = from;
     setvbuf(stdout, NULL, _IONBF, 0);
     char buf[4096];
     double t0 = now();
@@ -246,11 +305,15 @@ int main(int argc, char **argv) {
     double sum = 0.0;
     while (now() - t0 < seconds) {
         double a = now();
-        if (pread(fd, buf, sizeof(buf), 0) <= 0) {
+        if (pread(fd, buf, sizeof(buf), off) <= 0) {
             printf("[diskload] pread: errno %d\n", errno);
             return 1;
         }
         long us = (long)((now() - a) * 1e6);
+        off += (off_t)sizeof(buf);
+        if (off >= until) {
+            off = from;
+        }
         n++;
         sum += (double)us;
         if (us > worst_us) {
@@ -335,6 +398,27 @@ class Guest:
             elif self.proc.poll() is not None:
                 break
         raise AssertionError(self.stuck(f"no {marker!r}", timeout))
+
+    def read_prompts(self, count: int, timeout: float) -> None:
+        """Until the shell has printed COUNT prompts from here on.  A prompt
+        left over from a command sent back to back with others would answer
+        the pings that follow, each with the prompt of a command sent three
+        before it: then what is measured is the shell's rate with a backlog,
+        not a ping's round trip."""
+        start = len(self.buf)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.buf.count("malix:/# ", start) >= count:
+                return
+            rlist, _, _ = select.select([self.master_fd], [], [], 0.1)
+            if rlist:
+                chunk = self.read_chunk()
+                if chunk:
+                    self.buf += chunk.decode("utf-8", errors="replace")
+            elif self.proc.poll() is not None:
+                break
+        raise AssertionError(self.stuck(
+            f"only {self.buf.count('malix:/# ', start)} of {count} prompts", timeout))
 
     def send(self, line: str) -> None:
         for ch in (line + "\n").encode("utf-8"):
@@ -505,6 +589,7 @@ def main() -> int:
     failures = 0
     judged = True   # false when a control says this host cannot measure the times under the build
     why = []        # what the control that said so saw
+    outside = 0     # of the times not judged, how many were outside their bound as said
 
     def check(cond, message, detail=""):
         nonlocal failures
@@ -515,12 +600,16 @@ def main() -> int:
 
     def time_check(cond, message, detail=""):
         """A check of the machine under the build against its time: not judged
-        when a control says this host cannot measure it"""
+        when a control says this host cannot measure it, and then said with
+        whether it was within its bound"""
+        nonlocal outside
         if judged:
             check(cond, message, detail)
         else:
-            print("[note] not judged, this host cannot measure it: " + message + "  " + str(detail),
-                  flush=True)
+            if not cond:
+                outside += 1
+            print("[note] not judged, this host cannot measure it: " + message + "  " + str(detail)
+                  + ("; said within its bound" if cond else "; said outside its bound"), flush=True)
 
     workdir = tempfile.mkdtemp(prefix="malix-desktop-load-")
     disk_img = os.path.join(workdir, "load.img")
@@ -536,6 +625,18 @@ def main() -> int:
                                      src, "-o", path])
             assert code == 0, f"failed to compile {name}:\n" + out + err
             programs.append((path, "bin/" + name))
+        # what the disk load reads, in a part for each of its four: more
+        # than the kernel keeps of a disk, so that a process finds none of
+        # its own pages still kept when it comes round to them, and no page
+        # of another's, which a process reading the whole file would find on
+        # catching up with a slower one; and no zero in it, for mke2fs makes
+        # a file of zeros a hole, and a hole is read without the disk
+        big = os.path.join(workdir, "big.bin")
+        piece = bytes(range(256)) * 256
+        with open(big, "wb") as f:
+            for _ in range(BIG_BYTES // len(piece)):
+                f.write(piece)
+        programs.append((big, "big.bin"))
         script = os.path.join(workdir, "load.sh")
         with open(script, "w") as f:
             # dash, the sh of the disk, for the redirection; the console's
@@ -546,7 +647,8 @@ def main() -> int:
 
         tree = [(src_path, "malix/" + rel) for src_path, rel in tree_files()]
         print(f"[test-desktop-load] Staging the disk: the toolchain, {len(tree)} files of the tree, "
-              "and two programs of the guest...", flush=True)
+              f"two programs of the guest and a file of {BIG_BYTES >> 20} MiB for the disk load...",
+              flush=True)
         dt.make_disk(disk_img, parts, tree=tree + programs + [(script, "load.sh")], size_mib=1024)
 
         g = Guest(kernel_elf, disk_img, cpus)
@@ -577,6 +679,8 @@ def main() -> int:
                   "build are said below and not judged", flush=True)
 
         # the build, until it has the CPUs: compiles going, not make only
+        reads0, writes0 = dt.disk_counts(g.run("free"))
+        build_from = time.monotonic()
         g.send("/disk/bin/sh /disk/load.sh &")
         g.read_until("malix:/# ", 10.0)
         deadline = time.monotonic() + 120.0
@@ -634,29 +738,47 @@ def main() -> int:
 
         killed, stopped_s = stop_build(g)
         left = [name for _, name in processes(g).values() if name == "make" or name in BUILD_NAMES]
+        left_said = ""
+        if left:
+            # what ps says of each one left, its state among it
+            said = g.run("ps", timeout=30.0).splitlines()
+            left_said = "\n" + "\n".join(l for l in said if l.split() and l.split()[-1] in left)
         check(killed > 0 and not left,
               f"the build stopped: {killed} processes killed, none left {stopped_s:.0f} s later",
-              f"left: {left}")
+              f"left: {left}{left_said}")
+        reads1, writes1 = dt.disk_counts(g.run("free"))
+        print(f"[time] the build, from its start to its end {time.monotonic() - build_from:.0f} s "
+              f"later: {reads1 - reads0} reads of the disk and {writes1 - writes0} writes")
 
-        # the other control, of the disk of the host: with the build over, four
-        # processes read a block of the disk as fast as it answers, and each
-        # says what its reads cost it.  The build read the disk under the same
-        # locks; on a host where a read costs milliseconds the console waits
-        # behind them on any kernel, and the times under the build are the
-        # host's
-        for _ in range(LOAD_PROCS):
-            g.send(f"/disk/bin/diskload {int(PHASE_SECONDS)} &")
-        g.read_until("malix:/# ", 10.0)
+        # the other control, of the disk of the host: with the build over,
+        # four processes read a file too large to be kept as fast as the disk
+        # answers, each in a part of it of its own, and each says what its
+        # reads cost it; what `free` counts says they were reads of the disk.
+        # The build read the disk under the same locks; on a host where a
+        # read costs milliseconds the console waits behind them on any
+        # kernel, and the times under the build are the host's
+        part = BIG_BYTES // LOAD_PROCS
+        for i in range(LOAD_PROCS):
+            g.send(f"/disk/bin/diskload {int(PHASE_SECONDS)} {i * part} {(i + 1) * part} &")
+        g.read_prompts(LOAD_PROCS, 10.0)   # one for each of them, that no prompt is left for a ping
         disk_echoes, disk_own, disk_jit = phase(g, "d", steps)
         said = g.said_load(LOAD_PROCS)
-        read_us = sum(s[2] for s in said) / len(said)
+        reads2, _ = dt.disk_counts(g.run("free"))
+        preads = sum(s[0] for s in said)
+        disk_reads = reads2 - reads1
+        read_us = sum(s[0] * s[2] for s in said) / preads
         worst_read_us = max(s[3] for s in said)
         print(f"[time] under the disk load: {say(disk_echoes, disk_own, disk_jit)}")
-        print(f"[time] the disk load: {sum(s[0] for s in said)} reads of the disk, {read_us:.0f} us at the "
-              f"mean of a read, the worst {worst_read_us} us")
-        if read_us > READ_US:
+        print(f"[time] the disk load: {preads} reads of {BIG_BYTES >> 20} MiB in four parts, "
+              f"{disk_reads} of them reads of the disk, {read_us:.0f} us at the mean of a read, "
+              f"the worst {worst_read_us} us")
+        check(disk_reads >= preads * 9 // 10,
+              "the disk load read the disk: at least nine of ten of its reads went to the disk",
+              f"{disk_reads} reads of the disk for {preads} reads by the load")
+        if read_us > READ_US or worst_read_us > WORST_READ_US:
             judged = False
-            why.append(f"a read of its disk costing {read_us / 1000:.1f} ms under load")
+            why.append(f"a read of its disk costing {read_us / 1000:.1f} ms at the mean under load"
+                       f" and {worst_read_us / 1000:.0f} ms at the worst")
             print(f"[note] this host cannot measure a build: under load a read of its disk costs "
                   f"{read_us / 1000:.1f} ms at the mean and {worst_read_us / 1000:.0f} ms at the worst, "
                   f"and under the build the shell answered a ping of its own in {median_of(busy_own) * 1000:.2f} ms "
@@ -719,7 +841,9 @@ def main() -> int:
         return 1
     if not judged:
         print("test-desktop-load: every check passed that this host could judge; the times "
-              "under the build were not judged, " + " and ".join(why))
+              "under the build were not judged, " + " and ".join(why) + "; "
+              + ("all five were within their bounds as said" if outside == 0
+                 else f"{outside} of the five were outside their bounds as said"))
         return 0
     print("test-desktop-load: all checks passed!")
     return 0

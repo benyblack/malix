@@ -18,5 +18,6 @@ int main(void) {
     printf("%-10s %10lu %10lu %10lu\n", "Pages(4K):",
            mi.total_pages, used_pages, mi.free_pages);
     printf("%-10s %18lu K\n", "Cached:", cached_kb);
+    printf("%-10s %10lu reads %10lu writes\n", "Disk:", mi.disk_reads, mi.disk_writes);
     return 0;
 }

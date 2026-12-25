@@ -4,6 +4,7 @@
 #include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
+#include "mm.h"
 #include "pagecache.h"
 #include "spinlock.h"
 #include "blkdev.h"
@@ -171,6 +172,82 @@ static uint8_t dind_buf[EXT2_MAX_BLOCK_SIZE];
 static uint8_t dir_buf[EXT2_MAX_BLOCK_SIZE];
 static const uint8_t zero_buf[EXT2_MAX_BLOCK_SIZE];
 
+/* --- The metadata kept in memory (callers hold ext2_io_lock) --- */
+
+/* The blocks a filesystem is made of, other than those that hold what the
+ * files hold, are read once: its group descriptors, its bitmaps, its inode
+ * table, its directories and its indirect blocks.  A block is looked up by its
+ * number in the set its number selects, where four blocks have a place: on a
+ * small disk the block of the root's directory lies 256 blocks after the first
+ * of the inode table, the two come to one set, and with a place for one only
+ * each read of either read the other again.  A slot keeps a page as the disk
+ * has it.  A write through here writes the block to the disk as it always did
+ * and keeps the page after, so what reaches the disk, and when, is what
+ * reached it before.  A block given out, freed or written past here is
+ * forgotten, so that a block which comes to hold a file's bytes is never
+ * served from what it was.  The pages are had when the filesystem is mounted,
+ * all of them or none: where none were, the metadata is read as it was. */
+#define EXT2_META_SETS 32U
+#define EXT2_META_WAYS 4U
+
+struct ext2_meta {
+    uint8_t *page;    /* as the disk has the block */
+    uint32_t blk;     /* the block kept, and 1: 0 is none */
+    uint8_t  age;     /* 0 the one of its set looked at longest ago */
+};
+
+static struct ext2_meta ext2_meta[EXT2_META_SETS][EXT2_META_WAYS];
+static bool ext2_meta_kept;
+
+static struct ext2_meta *ext2_meta_set_of(uint32_t blk) {
+    return ext2_meta[blk % EXT2_META_SETS];
+}
+
+/* The slot that keeps BLK, NULL when none does */
+static struct ext2_meta *ext2_meta_of(uint32_t blk) {
+    struct ext2_meta *set = ext2_meta_set_of(blk);
+    for (uint32_t w = 0; w < EXT2_META_WAYS; w++) {
+        if (set[w].blk == blk + 1U) {
+            return &set[w];
+        }
+    }
+    return NULL;
+}
+
+/* The slot of a set for a block it keeps nowhere: one that keeps nothing, or
+ * the one of its set looked at longest ago */
+static struct ext2_meta *ext2_meta_place(struct ext2_meta *set) {
+    struct ext2_meta *best = &set[0];
+    for (uint32_t w = 1; w < EXT2_META_WAYS; w++) {
+        bool best_empty = best->blk == 0U;
+        bool empty = set[w].blk == 0U;
+        if ((empty && !best_empty) || (empty == best_empty && set[w].age < best->age)) {
+            best = &set[w];
+        }
+    }
+    return best;
+}
+
+/* SLOT was looked at: it is the last of its set to give way */
+static void ext2_meta_touched(struct ext2_meta *slot) {
+    struct ext2_meta *set = ext2_meta[(size_t)(slot - &ext2_meta[0][0]) / EXT2_META_WAYS];
+    uint8_t was = slot->age;
+    for (uint32_t w = 0; w < EXT2_META_WAYS; w++) {
+        if (&set[w] != slot && set[w].age > was) {
+            set[w].age--;
+        }
+    }
+    slot->age = EXT2_META_WAYS - 1U;
+}
+
+static void ext2_meta_forget_u(uint32_t blk) {
+    struct ext2_meta *m = ext2_meta_of(blk);
+    if (m) {
+        m->blk = 0U;
+        m->age = 0U;
+    }
+}
+
 /* --- Low-level block & metadata I/O (callers hold ext2_io_lock) --- */
 
 static int ext2_read_block_u(const struct ext2_fs *fs, uint32_t block, void *buf) {
@@ -181,12 +258,44 @@ static int ext2_read_block_u(const struct ext2_fs *fs, uint32_t block, void *buf
     return blkdev_read(fs->dev, sector, fs->sectors_per_block, buf);
 }
 
+/* A block as the disk has it, past the cache: what the files hold */
 static int ext2_write_block_u(const struct ext2_fs *fs, uint32_t block, const void *buf) {
     if (block >= fs->sb.s_blocks_count) {
         return -EINVAL;
     }
     uint64_t sector = (uint64_t)block * (uint64_t)fs->sectors_per_block;
-    return blkdev_write(fs->dev, sector, fs->sectors_per_block, buf);
+    int rc = blkdev_write(fs->dev, sector, fs->sectors_per_block, buf);
+    ext2_meta_forget_u(block);
+    return rc;
+}
+
+static int ext2_meta_read_u(const struct ext2_fs *fs, uint32_t blk, void *buf) {
+    if (!ext2_meta_kept) {
+        return ext2_read_block_u(fs, blk, buf);
+    }
+    struct ext2_meta *m = ext2_meta_of(blk);
+    if (!m) {
+        m = ext2_meta_place(ext2_meta_set_of(blk));
+        int rc = ext2_read_block_u(fs, blk, m->page);
+        if (rc < 0) {
+            return rc;
+        }
+        m->blk = blk + 1U;
+    }
+    ext2_meta_touched(m);
+    memcpy(buf, m->page, fs->block_size);
+    return 0;
+}
+
+static int ext2_meta_write_u(const struct ext2_fs *fs, uint32_t blk, const void *buf) {
+    int rc = ext2_write_block_u(fs, blk, buf);
+    if (rc == 0 && ext2_meta_kept) {
+        struct ext2_meta *m = ext2_meta_place(ext2_meta_set_of(blk));
+        memcpy(m->page, buf, fs->block_size);
+        m->blk = blk + 1U;
+        ext2_meta_touched(m);
+    }
+    return rc;
 }
 
 static int ext2_flush_sb_u(struct ext2_fs *fs) {
@@ -203,7 +312,7 @@ static int ext2_read_bgd_u(const struct ext2_fs *fs, uint32_t group, struct ext2
     uint32_t blk = fs->bgdt_block + (group / descs_per_blk);
     uint32_t off = (group % descs_per_blk) * desc_size;
 
-    int rc = ext2_read_block_u(fs, blk, bmap_buf);
+    int rc = ext2_meta_read_u(fs, blk, bmap_buf);
     if (rc < 0) {
         return rc;
     }
@@ -220,12 +329,12 @@ static int ext2_write_bgd_u(const struct ext2_fs *fs, uint32_t group, const stru
     uint32_t blk = fs->bgdt_block + (group / descs_per_blk);
     uint32_t off = (group % descs_per_blk) * desc_size;
 
-    int rc = ext2_read_block_u(fs, blk, bmap_buf);
+    int rc = ext2_meta_read_u(fs, blk, bmap_buf);
     if (rc < 0) {
         return rc;
     }
     memcpy(bmap_buf + off, gd, sizeof(*gd));
-    return ext2_write_block_u(fs, blk, bmap_buf);
+    return ext2_meta_write_u(fs, blk, bmap_buf);
 }
 
 static int ext2_read_inode_u(const struct ext2_fs *fs, uint32_t ino, struct ext2_inode *out) {
@@ -245,7 +354,7 @@ static int ext2_read_inode_u(const struct ext2_fs *fs, uint32_t ino, struct ext2
     uint32_t blk      = gd.bg_inode_table + (byte_off / fs->block_size);
     uint32_t off      = byte_off % fs->block_size;
 
-    rc = ext2_read_block_u(fs, blk, bmap_buf);
+    rc = ext2_meta_read_u(fs, blk, bmap_buf);
     if (rc < 0) {
         return rc;
     }
@@ -271,7 +380,7 @@ static int ext2_write_inode_u(const struct ext2_fs *fs, uint32_t ino,
     uint32_t blk      = gd.bg_inode_table + (byte_off / fs->block_size);
     uint32_t off      = byte_off % fs->block_size;
 
-    rc = ext2_read_block_u(fs, blk, bmap_buf);
+    rc = ext2_meta_read_u(fs, blk, bmap_buf);
     if (rc < 0) {
         return rc;
     }
@@ -284,7 +393,7 @@ static int ext2_write_inode_u(const struct ext2_fs *fs, uint32_t ino,
         }
     }
     memcpy(bmap_buf + off, in, sizeof(*in));
-    return ext2_write_block_u(fs, blk, bmap_buf);
+    return ext2_meta_write_u(fs, blk, bmap_buf);
 }
 
 /* --- Bitmap block & inode allocators --- */
@@ -298,7 +407,7 @@ static uint32_t ext2_alloc_block_u(struct ext2_fs *fs) {
         if (gd.bg_free_blocks_count == 0) {
             continue;
         }
-        if (ext2_read_block_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
+        if (ext2_meta_read_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
             return 0;
         }
 
@@ -312,7 +421,7 @@ static uint32_t ext2_alloc_block_u(struct ext2_fs *fs) {
             uint8_t mask = (uint8_t)(1U << (bit & 7U));
             if (!(bmap_buf[bit >> 3] & mask)) {
                 bmap_buf[bit >> 3] |= mask;
-                if (ext2_write_block_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
+                if (ext2_meta_write_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
                     return 0;
                 }
                 gd.bg_free_blocks_count--;
@@ -323,6 +432,8 @@ static uint32_t ext2_alloc_block_u(struct ext2_fs *fs) {
                     fs->sb.s_free_blocks_count--;
                 }
                 ext2_flush_sb_u(fs);
+                /* given out: what it held is not what it will */
+                ext2_meta_forget_u(group_start + bit);
                 return group_start + bit;
             }
         }
@@ -362,6 +473,7 @@ static void ext2_free_block_u(struct ext2_fs *fs, uint32_t blk) {
         return;
     }
     set_fresh(fs, blk, false);
+    ext2_meta_forget_u(blk);
     uint32_t rel = blk - fs->sb.s_first_data_block;
     uint32_t g   = rel / fs->sb.s_blocks_per_group;
     uint32_t bit = rel % fs->sb.s_blocks_per_group;
@@ -370,7 +482,7 @@ static void ext2_free_block_u(struct ext2_fs *fs, uint32_t blk) {
     if (ext2_read_bgd_u(fs, g, &gd) < 0) {
         return;
     }
-    if (ext2_read_block_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
+    if (ext2_meta_read_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
         return;
     }
 
@@ -379,7 +491,7 @@ static void ext2_free_block_u(struct ext2_fs *fs, uint32_t blk) {
         return;
     }
     bmap_buf[bit >> 3] &= (uint8_t)~mask;
-    if (ext2_write_block_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
+    if (ext2_meta_write_u(fs, gd.bg_block_bitmap, bmap_buf) < 0) {
         return;
     }
 
@@ -398,7 +510,7 @@ static uint32_t ext2_alloc_inode_u(struct ext2_fs *fs, bool is_dir) {
         if (gd.bg_free_inodes_count == 0) {
             continue;
         }
-        if (ext2_read_block_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
+        if (ext2_meta_read_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
             return 0;
         }
 
@@ -410,7 +522,7 @@ static uint32_t ext2_alloc_inode_u(struct ext2_fs *fs, bool is_dir) {
             uint8_t mask = (uint8_t)(1U << (idx & 7U));
             if (!(bmap_buf[idx >> 3] & mask)) {
                 bmap_buf[idx >> 3] |= mask;
-                if (ext2_write_block_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
+                if (ext2_meta_write_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
                     return 0;
                 }
                 gd.bg_free_inodes_count--;
@@ -442,7 +554,7 @@ static void ext2_free_inode_u(struct ext2_fs *fs, uint32_t ino, bool is_dir) {
     if (ext2_read_bgd_u(fs, g, &gd) < 0) {
         return;
     }
-    if (ext2_read_block_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
+    if (ext2_meta_read_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
         return;
     }
 
@@ -451,7 +563,7 @@ static void ext2_free_inode_u(struct ext2_fs *fs, uint32_t ino, bool is_dir) {
         return;
     }
     bmap_buf[idx >> 3] &= (uint8_t)~mask;
-    if (ext2_write_block_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
+    if (ext2_meta_write_u(fs, gd.bg_inode_bitmap, bmap_buf) < 0) {
         return;
     }
 
@@ -480,7 +592,7 @@ static uint32_t ext2_get_block_u(const struct ext2_fs *fs, const struct ext2_ino
         if (ind_blk == 0) {
             return 0;
         }
-        if (ext2_read_block_u(fs, ind_blk, ind_buf) < 0) {
+        if (ext2_meta_read_u(fs, ind_blk, ind_buf) < 0) {
             return 0;
         }
         const uint32_t *ptrs = (const uint32_t *)ind_buf;
@@ -493,7 +605,7 @@ static uint32_t ext2_get_block_u(const struct ext2_fs *fs, const struct ext2_ino
         if (dind_blk == 0) {
             return 0;
         }
-        if (ext2_read_block_u(fs, dind_blk, dind_buf) < 0) {
+        if (ext2_meta_read_u(fs, dind_blk, dind_buf) < 0) {
             return 0;
         }
         const uint32_t *dptrs = (const uint32_t *)dind_buf;
@@ -501,7 +613,7 @@ static uint32_t ext2_get_block_u(const struct ext2_fs *fs, const struct ext2_ino
         if (ind_blk == 0) {
             return 0;
         }
-        if (ext2_read_block_u(fs, ind_blk, ind_buf) < 0) {
+        if (ext2_meta_read_u(fs, ind_blk, ind_buf) < 0) {
             return 0;
         }
         const uint32_t *ptrs = (const uint32_t *)ind_buf;
@@ -545,7 +657,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             di->i_blocks += fs->sectors_per_block;
         }
         uint32_t ind_blk = di->i_block[EXT2_IND_BLOCK];
-        if (ext2_read_block_u(fs, ind_blk, ind_buf) < 0) {
+        if (ext2_meta_read_u(fs, ind_blk, ind_buf) < 0) {
             return 0;
         }
         uint32_t *ptrs = (uint32_t *)ind_buf;
@@ -555,7 +667,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
                 return 0;
             }
             ptrs[lblock] = blk;
-            if (ext2_write_block_u(fs, ind_blk, ind_buf) < 0) {
+            if (ext2_meta_write_u(fs, ind_blk, ind_buf) < 0) {
                 ext2_free_block_u(fs, blk);
                 return 0;
             }
@@ -581,7 +693,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
             di->i_blocks += fs->sectors_per_block;
         }
         uint32_t dind_blk = di->i_block[EXT2_DIND_BLOCK];
-        if (ext2_read_block_u(fs, dind_blk, dind_buf) < 0) {
+        if (ext2_meta_read_u(fs, dind_blk, dind_buf) < 0) {
             return 0;
         }
         uint32_t *dptrs = (uint32_t *)dind_buf;
@@ -598,7 +710,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
                 return 0;
             }
             dptrs[i1] = iblk;
-            if (ext2_write_block_u(fs, dind_blk, dind_buf) < 0) {
+            if (ext2_meta_write_u(fs, dind_blk, dind_buf) < 0) {
                 ext2_free_block_u(fs, iblk);
                 return 0;
             }
@@ -606,7 +718,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
         }
 
         uint32_t ind_blk = dptrs[i1];
-        if (ext2_read_block_u(fs, ind_blk, ind_buf) < 0) {
+        if (ext2_meta_read_u(fs, ind_blk, ind_buf) < 0) {
             return 0;
         }
         uint32_t *ptrs = (uint32_t *)ind_buf;
@@ -616,7 +728,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
                 return 0;
             }
             ptrs[i2] = blk;
-            if (ext2_write_block_u(fs, ind_blk, ind_buf) < 0) {
+            if (ext2_meta_write_u(fs, ind_blk, ind_buf) < 0) {
                 ext2_free_block_u(fs, blk);
                 return 0;
             }
@@ -634,7 +746,7 @@ static uint32_t ext2_get_or_alloc_block_u(struct ext2_fs *fs, struct ext2_inode 
  * them: how many blocks went, that one among them.  (ext2_io_lock held.) */
 static uint32_t ext2_free_ind_u(struct ext2_fs *fs, uint32_t ind_blk) {
     uint32_t gone = 1;
-    if (ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
+    if (ext2_meta_read_u(fs, ind_blk, ind_buf) == 0) {
         const uint32_t *ptrs = (const uint32_t *)ind_buf;
         for (uint32_t i = 0; i < fs->ptrs_per_block; i++) {
             if (ptrs[i] != 0) {
@@ -671,7 +783,7 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
         if (first == 0) {
             gone += ext2_free_ind_u(fs, ind_blk);
             di->i_block[EXT2_IND_BLOCK] = 0;
-        } else if (first < ppb && ext2_read_block_u(fs, ind_blk, ind_buf) == 0) {
+        } else if (first < ppb && ext2_meta_read_u(fs, ind_blk, ind_buf) == 0) {
             uint32_t *ptrs = (uint32_t *)ind_buf;
             for (uint64_t i = first; i < ppb; i++) {
                 if (ptrs[i] != 0) {
@@ -680,7 +792,7 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
                     gone++;
                 }
             }
-            ext2_write_block_u(fs, ind_blk, ind_buf);
+            ext2_meta_write_u(fs, ind_blk, ind_buf);
         }
     }
 
@@ -690,7 +802,7 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
     if (dind_blk != 0) {
         uint64_t base = EXT2_NDIR_BLOCKS + ppb;
         if (from <= base) {
-            if (ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
+            if (ext2_meta_read_u(fs, dind_blk, dind_buf) == 0) {
                 const uint32_t *dptrs = (const uint32_t *)dind_buf;
                 for (uint32_t i = 0; i < ppb; i++) {
                     if (dptrs[i] != 0) {
@@ -702,7 +814,7 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
             gone++;
             di->i_block[EXT2_DIND_BLOCK] = 0;
         } else if (from < base + (uint64_t)ppb * ppb &&
-                   ext2_read_block_u(fs, dind_blk, dind_buf) == 0) {
+                   ext2_meta_read_u(fs, dind_blk, dind_buf) == 0) {
             uint32_t *dptrs = (uint32_t *)dind_buf;
             uint64_t d = from - base;
             for (uint64_t i = d / ppb; i < ppb; i++) {
@@ -713,7 +825,7 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
                 if (first == 0) {
                     gone += ext2_free_ind_u(fs, dptrs[i]);
                     dptrs[i] = 0;
-                } else if (ext2_read_block_u(fs, dptrs[i], ind_buf) == 0) {
+                } else if (ext2_meta_read_u(fs, dptrs[i], ind_buf) == 0) {
                     uint32_t *ptrs = (uint32_t *)ind_buf;
                     for (uint64_t j = first; j < ppb; j++) {
                         if (ptrs[j] != 0) {
@@ -722,10 +834,10 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
                             gone++;
                         }
                     }
-                    ext2_write_block_u(fs, dptrs[i], ind_buf);
+                    ext2_meta_write_u(fs, dptrs[i], ind_buf);
                 }
             }
-            ext2_write_block_u(fs, dind_blk, dind_buf);
+            ext2_meta_write_u(fs, dind_blk, dind_buf);
         }
     }
 
@@ -760,7 +872,7 @@ static int ext2_dir_find_u(const struct ext2_fs *fs, const struct ext2_inode *di
         if (pblk == 0) {
             continue;
         }
-        if (ext2_read_block_u(fs, pblk, dir_buf) < 0) {
+        if (ext2_meta_read_u(fs, pblk, dir_buf) < 0) {
             return -EIO;
         }
 
@@ -791,7 +903,7 @@ static bool ext2_dir_is_empty_u(const struct ext2_fs *fs, const struct ext2_inod
         if (pblk == 0) {
             continue;
         }
-        if (ext2_read_block_u(fs, pblk, dir_buf) < 0) {
+        if (ext2_meta_read_u(fs, pblk, dir_buf) < 0) {
             return false;
         }
 
@@ -839,7 +951,7 @@ static int ext2_dir_add_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext2_i
         if (pblk == 0) {
             continue;
         }
-        int rc = ext2_read_block_u(fs, pblk, dir_buf);
+        int rc = ext2_meta_read_u(fs, pblk, dir_buf);
         if (rc < 0) {
             return rc;
         }
@@ -857,7 +969,7 @@ static int ext2_dir_add_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext2_i
                 de->name_len  = (uint8_t)nlen;
                 de->file_type = ft;
                 memcpy(de->name, name, nlen);
-                rc = ext2_write_block_u(fs, pblk, dir_buf);
+                rc = ext2_meta_write_u(fs, pblk, dir_buf);
                 if (rc == 0 && parent_dirty) {
                     rc = ext2_write_inode_u(fs, parent_ino, parent_di, false);
                 }
@@ -877,7 +989,7 @@ static int ext2_dir_add_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext2_i
                     nde->file_type = ft;
                     memcpy(nde->name, name, nlen);
 
-                    rc = ext2_write_block_u(fs, pblk, dir_buf);
+                    rc = ext2_meta_write_u(fs, pblk, dir_buf);
                     if (rc == 0 && parent_dirty) {
                         rc = ext2_write_inode_u(fs, parent_ino, parent_di, false);
                     }
@@ -904,7 +1016,7 @@ static int ext2_dir_add_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext2_i
     nde->file_type = ft;
     memcpy(nde->name, name, nlen);
 
-    int rc = ext2_write_block_u(fs, new_pblk, dir_buf);
+    int rc = ext2_meta_write_u(fs, new_pblk, dir_buf);
     if (rc < 0) {
         return rc;
     }
@@ -924,7 +1036,7 @@ static int ext2_dir_remove_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext
         if (pblk == 0) {
             continue;
         }
-        int rc = ext2_read_block_u(fs, pblk, dir_buf);
+        int rc = ext2_meta_read_u(fs, pblk, dir_buf);
         if (rc < 0) {
             return rc;
         }
@@ -945,7 +1057,7 @@ static int ext2_dir_remove_u(struct ext2_fs *fs, uint32_t parent_ino, struct ext
                 } else {
                     de->inode = 0;
                 }
-                rc = ext2_write_block_u(fs, pblk, dir_buf);
+                rc = ext2_meta_write_u(fs, pblk, dir_buf);
                 if (rc == 0 && (parent_di->i_flags & EXT2_INDEX_FL)) {
                     parent_di->i_flags &= ~EXT2_INDEX_FL;
                     rc = ext2_write_inode_u(fs, parent_ino, parent_di, false);
@@ -980,7 +1092,7 @@ static int ext2_dir_set_dotdot_u(const struct ext2_fs *fs, const struct ext2_ino
     if (pblk == 0) {
         return -EIO;
     }
-    int rc = ext2_read_block_u(fs, pblk, dir_buf);
+    int rc = ext2_meta_read_u(fs, pblk, dir_buf);
     if (rc < 0) {
         return rc;
     }
@@ -993,7 +1105,7 @@ static int ext2_dir_set_dotdot_u(const struct ext2_fs *fs, const struct ext2_ino
         }
         if (de->inode != 0 && de->name_len == 2U && de->name[0] == '.' && de->name[1] == '.') {
             de->inode = parent;
-            return ext2_write_block_u(fs, pblk, dir_buf);
+            return ext2_meta_write_u(fs, pblk, dir_buf);
         }
         off += de->rec_len;
     }
@@ -1261,7 +1373,7 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
         dotdot->name[0]   = '.';
         dotdot->name[1]   = '.';
 
-        rc = ext2_write_block_u(fs, dir_blk, dir_buf);
+        rc = ext2_meta_write_u(fs, dir_blk, dir_buf);
         if (rc < 0) {
             ext2_free_block_u(fs, dir_blk);
             ext2_free_inode_u(fs, new_ino, true);
@@ -1923,7 +2035,7 @@ static int ext2_readdir_l(struct inode *dir, uint32_t index, struct malix_dirent
         if (pblk == 0) {
             continue;
         }
-        rc = ext2_read_block_u(fs, pblk, dir_buf);
+        rc = ext2_meta_read_u(fs, pblk, dir_buf);
         if (rc < 0) {
             return rc;
         }
@@ -2193,6 +2305,31 @@ void ext2_init(void) {
     if (!ext2_state.fresh_bits) {
         kprintf("[ext2] no room for the bits of the blocks just given: "
                 "a page of such a block is read from the disk as it is\n");
+    }
+
+    /* The pages that keep the metadata are had now, for the same reason, and
+     * all of them or none */
+    ext2_meta_kept = true;
+    memset(ext2_meta, 0, sizeof(ext2_meta));
+    for (uint32_t s = 0; s < EXT2_META_SETS; s++) {
+        for (uint32_t w = 0; w < EXT2_META_WAYS; w++) {
+            ext2_meta[s][w].page = palloc_zero();
+            if (!ext2_meta[s][w].page) {
+                ext2_meta_kept = false;
+            }
+        }
+    }
+    if (!ext2_meta_kept) {
+        for (uint32_t s = 0; s < EXT2_META_SETS; s++) {
+            for (uint32_t w = 0; w < EXT2_META_WAYS; w++) {
+                if (ext2_meta[s][w].page) {
+                    pfree(ext2_meta[s][w].page);
+                    ext2_meta[s][w].page = NULL;
+                }
+            }
+        }
+        kprintf("[ext2] no room to keep the metadata of the disk in memory: "
+                "it is read as it is\n");
     }
 
     ext2_state.mounted = true;

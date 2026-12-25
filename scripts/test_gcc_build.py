@@ -112,11 +112,15 @@ def main() -> int:
 
         print("[test-gcc-build] make -j3 build-gcc: GNU make and Debian's gcc build the reference "
               "image (minutes under emulation)...", flush=True)
+        reads0, writes0 = dt.disk_counts(sess.run("free"))
         started = time.monotonic()
         cmd = ('/disk/usr/bin/make -j3 -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh BUILD_EPOCH=0 '
                'CC="%s" build-gcc' % dt.cc_freestanding(parts))
         out = sess.run(cmd, timeout=BUILD_TIMEOUT)
         took = time.monotonic() - started
+        reads1, writes1 = dt.disk_counts(sess.run("free"))
+        print(f"[time] the build made {reads1 - reads0} reads of the disk and {writes1 - writes0} "
+              f"writes, in {took:.0f} s")
         for needle in ("make: Entering directory '/disk/malix'",
                        "printf '\\377' | dd of=build-gcc/rootfs/bin/sh ",
                        "initrd: /lib/ld-linux-aarch64.so.1 included",
@@ -135,6 +139,9 @@ def main() -> int:
         out = sess.run("/disk/usr/bin/make -C /disk/malix USE_DOCKER=0 SHELL=/disk/bin/sh "
                        "BUILD_EPOCH=0 CC=\"%s\" build-gcc" % dt.cc_freestanding(parts))
         assert "make: Nothing to be done for 'build-gcc'." in out, f"make again:\n{out[-3000:]}"
+        reads2, writes2 = dt.disk_counts(sess.run("free"))
+        print(f"[time] make again, with nothing to do: {reads2 - reads1} reads of the disk and "
+              f"{writes2 - writes1} writes")
         print("[pass] make again: nothing to be done")
 
         got = dt.hash_lines(sess.run("sha256sum " + " ".join("/disk/malix/build-gcc/" + n

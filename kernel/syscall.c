@@ -16,6 +16,7 @@
 #include "pagecache.h"
 #include "spinlock.h"
 #include "timer.h"
+#include "virtio_blk.h"
 #include "vm.h"
 
 #include <malix/syscall.h>
@@ -885,6 +886,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         mi.total_bytes = mi.total_pages * PAGE_SIZE;
         mi.free_bytes  = mi.free_pages * PAGE_SIZE;
         mi.cached_pages = pagecache_page_count();
+        virtio_blk_counts(&mi.disk_reads, &mi.disk_writes);
         ret = copy_to_user(p, a0, &mi, sizeof(mi)) < 0 ? -EFAULT : 0;
         break;
     }
