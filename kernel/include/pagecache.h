@@ -57,9 +57,10 @@ void     pagecache_put_page(void *page_va);   /* drop one reference from get */
 void    *pagecache_get_page_to_write(struct pc_key key, uint32_t pgidx);
 void     pagecache_filled(void *page_va);
 bool     pagecache_page_filling(void *page_va);
-/* Take one reference on a cached page identified by physical address (used by
- * fork: every user PTE mapping of a cache page holds exactly one ref) */
-void     pagecache_ref_pa(uint64_t pa);
+/* Take the references of a fork's copy on pages by physical address (every
+ * user PTE mapping of a cache page holds exactly one ref): a piece of a
+ * table of the last level at a time, under the lock once */
+void     pagecache_ref_pas(const uint64_t *pas, bool *kept, uint32_t n);
 void     pagecache_mark_dirty(void *page_va);
 bool     pagecache_owns_pa(uint64_t pa);      /* reverse lookup pa -> cache */
 

@@ -569,13 +569,21 @@ void pagecache_put_page(void *page_va) {
     spin_unlock_irqrestore(&pc_lock, daif);
 }
 
-void pagecache_ref_pa(uint64_t pa) {
+/* Take the references of a fork's copy on N pages by physical address, a
+ * piece of a table of the last level at a time: each page that is the
+ * cache's gets the reference of the copy's mapping and says so in KEPT, and
+ * the others are left alone, for the memory to count them.  The lock is
+ * taken once for the piece: taken for every page, it was most of what a
+ * fork held the lock of its address space for. */
+void pagecache_ref_pas(const uint64_t *pas, bool *kept, uint32_t n) {
     uint64_t daif = spin_lock_irqsave(&pc_lock);
-    size_t idx = frame_idx_of(pa & PAGE_MASK);
-    struct pc_page *p = pc_owner[idx];
-    if (p && (uint64_t)VIRT_TO_PHYS((uintptr_t)p->page) == (pa & PAGE_MASK) &&
-        p->refcnt < UINT32_MAX - 1U) {
-        p->refcnt++;
+    for (uint32_t i = 0; i < n; i++) {
+        size_t idx = frame_idx_of(pas[i]);
+        struct pc_page *p = pc_owner[idx];
+        kept[i] = p && (uint64_t)VIRT_TO_PHYS((uintptr_t)p->page) == pas[i];
+        if (kept[i] && p->refcnt < UINT32_MAX - 1U) {
+            p->refcnt++;
+        }
     }
     spin_unlock_irqrestore(&pc_lock, daif);
 }

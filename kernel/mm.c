@@ -196,6 +196,27 @@ void page_ref_inc(void *va) {
     spin_unlock_irqrestore(&mm_lock, daif);
 }
 
+/* The references of a fork's copy on N pages by physical address where KEPT
+ * does not say the page cache took the page's: as page_ref_inc, under the
+ * lock once for them all. */
+void page_ref_inc_pas(const uint64_t *pas, const bool *kept, uint32_t n) {
+    uint64_t daif = spin_lock_irqsave(&mm_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        if (kept[i]) {
+            continue;
+        }
+        size_t idx = (size_t)((pas[i] - mm_ram_base) >> PAGE_SHIFT);
+        if (page_ref[idx] == 0 || page_ref[idx] >= PAGE_REF_RESERVED - 1U) {
+            uint16_t ref = page_ref[idx];
+            spin_unlock_irqrestore(&mm_lock, daif);
+            kpanic("page_ref_inc: invalid ref %u for 0x%lx", ref,
+                   (uintptr_t)PHYS_TO_VIRT(pas[i]));
+        }
+        page_ref[idx]++;
+    }
+    spin_unlock_irqrestore(&mm_lock, daif);
+}
+
 uint16_t page_ref_get(void *va) {
     uint64_t daif = spin_lock_irqsave(&mm_lock);
     size_t idx = page_to_idx(va);

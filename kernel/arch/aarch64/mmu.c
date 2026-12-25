@@ -278,6 +278,15 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
         return -EINVAL;
     }
 
+    /* A table of the last level is copied a piece at a time, and the
+     * references of the copy are taken for a piece under the locks of the
+     * page cache and of the memory once each.  They were taken for every
+     * page: a fork of a program with a hundred thousand pages mapped held
+     * the lock of its address space for the most of the copy's time. */
+    enum { PIECE = 128 };
+    uint64_t pas[PIECE];
+    bool kept[PIECE];
+
     for (int i1 = 0; i1 < USER_L1_COUNT; i1++) {
         if (!(src_l1[i1] & PTE_VALID)) {
             continue;
@@ -288,43 +297,57 @@ int mmu_copy_user_space(uint64_t *dst_l1, uint64_t *src_l1) {
                 continue;
             }
             uint64_t *src_l3 = (uint64_t *)PHYS_TO_VIRT(src_l2[i2] & PTE_ADDR_MASK);
-            for (int i3 = 0; i3 < 512; i3++) {
-                uint64_t pte = src_l3[i3];
-                if (!(pte & PTE_VALID)) {
+            uint64_t *dst_l3 = NULL;
+            for (uint32_t first = 0; first < 512; first += PIECE) {
+                uint32_t present = 0, n = 0;
+                for (uint32_t i3 = first; i3 < first + PIECE; i3++) {
+                    uint64_t pte = src_l3[i3];
+                    if (!(pte & PTE_VALID)) {
+                        continue;
+                    }
+                    present++;
+                    uint64_t pa = pte & PTE_ADDR_MASK;
+                    if (pa != mmu_zero_page_pa()) {
+                        pas[n++] = pa;
+                    }
+                }
+                if (present == 0) {
                     continue;
                 }
-                uint64_t pa = pte & PTE_ADDR_MASK;
-
-                uint64_t *dst_l3 = walk_or_alloc_l3(dst_l1, (uint64_t)i1, (uint64_t)i2);
                 if (!dst_l3) {
-                    tlb_flush_all();
-                    return -ENOMEM;
+                    dst_l3 = walk_or_alloc_l3(dst_l1, (uint64_t)i1, (uint64_t)i2);
+                    if (!dst_l3) {
+                        tlb_flush_all();
+                        return -ENOMEM;
+                    }
                 }
+                pagecache_ref_pas(pas, kept, n);
+                page_ref_inc_pas(pas, kept, n);
 
-                if (pa == mmu_zero_page_pa()) {
-                    /* Shared zero page: copy as-is, no reference tracking */
+                uint32_t k = 0;
+                for (uint32_t i3 = first; i3 < first + PIECE; i3++) {
+                    uint64_t pte = src_l3[i3];
+                    if (!(pte & PTE_VALID)) {
+                        continue;
+                    }
+                    if ((pte & PTE_ADDR_MASK) == mmu_zero_page_pa()) {
+                        /* Shared zero page: copy as-is, no reference tracking */
+                        dst_l3[i3] = pte;
+                        continue;
+                    }
+                    /* A page-cache page (file mmap / ELF) keeps its
+                     * permissions exactly (shared mappings stay writable for
+                     * both sides, private mappings stay RO+COW); each PTE
+                     * mapping holds one page-cache reference, matching the
+                     * teardown path.  Any other that is writable is demoted:
+                     * True Copy-on-Write, RO + PTE_COW. */
+                    if (!kept[k] && (pte & PTE_AP_MASK) == PTE_AP_EL0_RW) {
+                        pte = (pte & ~PTE_AP_MASK) | PTE_AP_EL0_RO | PTE_COW;
+                        src_l3[i3] = pte;
+                    }
                     dst_l3[i3] = pte;
-                    continue;
+                    k++;
                 }
-
-                if (pagecache_owns_pa(pa)) {
-                    /* Page-cache page (file mmap / ELF): keep permissions
-                     * exactly (shared mappings stay writable for both sides,
-                     * private mappings stay RO+COW); each PTE mapping holds
-                     * one page-cache reference, matching the teardown path. */
-                    pagecache_ref_pa(pa);
-                    dst_l3[i3] = pte;
-                    continue;
-                }
-
-                /* True Copy-on-Write: demote writable pages to RO + PTE_COW */
-                if ((pte & PTE_AP_MASK) == PTE_AP_EL0_RW) {
-                    pte = (pte & ~PTE_AP_MASK) | PTE_AP_EL0_RO | PTE_COW;
-                    src_l3[i3] = pte;
-                }
-
-                dst_l3[i3] = pte;
-                page_ref_inc((void *)PHYS_TO_VIRT(pa));
             }
         }
     }
