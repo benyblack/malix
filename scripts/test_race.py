@@ -111,14 +111,20 @@ j%%:
 # GNU make -j4 of the project, again and again until the eight are done and
 # the stop file is there; then how many builds, how many failed, and how
 # many files the builds made, which is the jobs of each build, in a file
-# (on the console a line of another process could land inside this one)
+# (on the console a line of another process could land inside this one).
+# What a make that failed said goes in a file too, that of the first one
+# kept: the program says it where it says that one failed
 RUN_SH = """\
 #!/disk/bin/sh
 makes=0
 fails=0
 while [ ! -f /tmp/race-stop ]; do
-    /disk/usr/bin/make -C /disk/jobtest -j4 RUN=$makes > /dev/null 2>&1
-    if [ "$?" = 0 ]; then makes=$((makes + 1)); else fails=$((fails + 1)); fi
+    /disk/usr/bin/make -C /disk/jobtest -j4 RUN=$makes > /tmp/race-make.log 2>&1
+    rc=$?
+    if [ "$rc" = 0 ]; then makes=$((makes + 1)); else
+        fails=$((fails + 1))
+        [ -f /tmp/race-mkfail.log ] || /bin/cat /tmp/race-make.log > /tmp/race-mkfail.log
+    fi
 done
 n=0
 for f in /tmp/race-job-*; do [ -f "$f" ] && n=$((n + 1)); done
@@ -158,6 +164,8 @@ RACETEST_C = r"""
 #define RUN_SH     RACE_DIR "/run.sh"
 #define STOP_FILE  "/tmp/race-stop"
 #define MK_FILE    "/tmp/race-mk"
+/* what the first make that failed said, as its loop kept it */
+#define MKFAIL_FILE "/tmp/race-mkfail.log"
 /* the jobs of the project, as scripts/test_race.py writes its Makefile */
 #define MK_JOBS    48
 
@@ -1464,6 +1472,36 @@ int main(int argc, char **argv) {
         } else {
             say('F', "GNU make -j4 built the project of %d jobs %d times, failed %d times, and made %d files, not %d",
                 MK_JOBS, makes, mfails, mfiles, MK_JOBS * makes);
+            if (mfails > 0) {
+                /* what the first of them said: the first lines of it, and
+                 * how many lines more there were */
+                FILE *fl = fopen(MKFAIL_FILE, "r");
+                if (!fl) {
+                    printf("    the words of the make that failed were not kept\n");
+                } else {
+                    char line[256];
+                    int shown = 0, more = 0;
+                    while (fgets(line, sizeof line, fl)) {
+                        if (shown == 12) {
+                            more++;
+                        } else {
+                            size_t len = strlen(line);
+                            if (len + 1 < sizeof line && (len == 0 || line[len - 1] != '\n')) {
+                                line[len++] = '\n';
+                                line[len] = '\0';
+                            }
+                            printf("    make said: %s", line);
+                            shown++;
+                        }
+                    }
+                    fclose(fl);
+                    if (shown == 0) {
+                        printf("    make said nothing\n");
+                    } else if (more) {
+                        printf("    ... and %d lines more of it\n", more);
+                    }
+                }
+            }
         }
     }
 #endif
