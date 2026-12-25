@@ -631,17 +631,29 @@ def main() -> int:
         print("[pass] 7c. python REPL on the pty (canonical echo)")
 
         # 8. leak check + clean poweroff
-        free1 = vm.run_cmd("free", ["Pages(4K):"], timeout=60.0)
-        free2 = vm.run_cmd("free", ["Pages(4K):"], timeout=60.0)
-        m1 = re.search(r"Pages\(4K\):\s*\d+\s*\d+\s*(\d+)", free1)
-        m2 = re.search(r"Pages\(4K\):\s*\d+\s*\d+\s*(\d+)", free2)
-        assert m1 and m2
-        stable = m1.group(1) == m2.group(1)
-        assert stable, (m1.group(1), m2.group(1))
+        # Two readings in a row must agree.  The page cache's flush comes
+        # every two seconds, at the first syscall after, and takes whatever a
+        # command left clean and unheld in the cache: taken back to back on a
+        # slow host, two readings can fall on either side of it, as two did
+        # on a runner of CI.  So three readings are taken at least, a second
+        # apart, which spans a flush, and more until two in a row agree,
+        # twelve at the most.
+        readings = []
+        for i in range(12):
+            out = vm.run_cmd("free", ["Pages(4K):"], timeout=60.0)
+            m = re.search(r"Pages\(4K\):\s*\d+\s*\d+\s*(\d+)", out)
+            assert m, out
+            readings.append(m.group(1))
+            if i >= 2 and readings[-1] == readings[-2]:
+                break
+            time.sleep(1.0)
+        stable = len(readings) >= 3 and readings[-1] == readings[-2]
+        assert stable, readings
         vm.send("poweroff")
         rc = vm.wait_exit(timeout=60.0)
         assert rc == 0, rc
-        print(f"[pass] 8. stable free pages + clean poweroff (rc=0)")
+        said = f", {len(readings)} readings" if len(readings) > 3 else ""
+        print(f"[pass] 8. stable free pages{said} + clean poweroff (rc=0)")
 
         print(f"\nAll python3 tests passed (smp={smp})!")
         return 0
