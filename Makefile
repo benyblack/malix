@@ -186,7 +186,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
-        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-apps test-smp test-busybox test-mcc test-dyn \
+        test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-fifo test-apps test-smp test-busybox test-mcc test-dyn \
         test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
@@ -368,6 +368,9 @@ test-signals: build
 
 test-race: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-race
+
+test-fifo: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-fifo
 
 test-slowdisk: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-slowdisk
@@ -594,6 +597,11 @@ test-signals: $(KERNEL_ELF)
 test-race: $(KERNEL_ELF)
 	python3 scripts/test_race.py $(KERNEL_ELF)
 
+# Named pipes: mknod and mkfifo, what a program, a shell script and GNU
+# make's job server see of a fifo in the tree in RAM and on the disk
+test-fifo: $(KERNEL_ELF)
+	python3 scripts/test_fifo.py $(KERNEL_ELF)
+
 # The desktop under a build on four CPUs: GNU make -j4 with Debian's gcc has
 # all four, and meanwhile keys, pointer moves and clicks go into the desktop,
 # the shell is pinged without a pause, and a program says how late each of its
@@ -725,7 +733,7 @@ test-sdcard: sdcard
 # (.github/workflows/ci.yml) runs jobs of similar length side by side
 TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
                     test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals test-race test-slowdisk \
-                    test-desktop-load
+                    test-desktop-load test-fifo
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
                     test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard
@@ -902,7 +910,7 @@ $(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 # not among them.
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
-                test-python test-image
+                test-python test-image test-fifo
 
 # The reference is built first and told from the default image: it is gcc
 # that makes it, and it is never the same file
