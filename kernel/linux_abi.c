@@ -770,6 +770,12 @@ static int64_t linux_writev(struct proc *p, int fd, uint64_t iov_va, int iovcnt)
     return total;
 }
 
+/* readv(2) is one read over pieces: it waits as a read does until something
+ * is there, and then gives what is there, piece after piece.  It was a read
+ * for each piece, and the read of a piece after the first waited as the
+ * first had: a program that read a pipe or a socket by readv, asking in two
+ * pieces for more than was in it, waited for ever.  So the reads after the
+ * first are made with the descriptor not to block, and for them alone. */
 static int64_t linux_readv(struct proc *p, int fd, uint64_t iov_va, int iovcnt) {
     if (iovcnt < 0 || iovcnt > 64) {
         return -EINVAL;
@@ -783,7 +789,19 @@ static int64_t linux_readv(struct proc *p, int fd, uint64_t iov_va, int iovcnt) 
         if (iov.iov_len == 0) {
             continue;
         }
-        int64_t n = sys_read(p, fd, iov.iov_base, (size_t)iov.iov_len);
+        struct file *f = proc_get_file(p, fd);
+        int64_t n;
+        if (total == 0 || !f) {
+            n = sys_read(p, fd, iov.iov_base, (size_t)iov.iov_len);
+        } else {
+            uint32_t flags = f->flags;
+            f->flags |= O_NONBLOCK;
+            n = sys_read(p, fd, iov.iov_base, (size_t)iov.iov_len);
+            f->flags = flags;
+            if (n == -EAGAIN) {
+                break;
+            }
+        }
         if (n < 0) {
             return total > 0 ? total : n;
         }
