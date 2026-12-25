@@ -40,6 +40,53 @@ REFUSED = [
      "static void a(void) { }\n"
      "int main(void) { b(); return 0; }\n",
      "implicit declaration of function 'a'"),
+    # A struct or a union stands as a value of its own type alone: gcc
+    # refuses each of these, with words near these
+    ("a struct where a pointer is expected",
+     "struct S { int a; };\n"
+     "static int f(struct S *p) { return p->a; }\n"
+     "int main(void) { struct S s; s.a = 3; return f(s); }\n",
+     "incompatible type for argument 1 of 'f'"),
+    ("a pointer where a struct is expected",
+     "struct S { int a; };\n"
+     "static int g(struct S v) { return v.a; }\n"
+     "int main(void) { struct S s; s.a = 3; return g(&s); }\n",
+     "incompatible type for argument 1 of 'g'"),
+    ("a struct of another type assigned",
+     "struct A { int x; };\n"
+     "struct B { int y; };\n"
+     "int main(void) { struct A a; struct B b; b.y = 1; a = b; return a.x; }\n",
+     "incompatible types when assigning to type 'struct A' from type 'struct B'"),
+    ("a struct assigned to an int",
+     "struct S { int a; };\n"
+     "int main(void) { struct S s; int n; s.a = 1; n = s; return n; }\n",
+     "incompatible types when assigning to type 'int' from type 'struct S'"),
+    ("a struct of another type returned",
+     "struct A { int x; };\n"
+     "struct B { int y; };\n"
+     "static struct A f(void) { struct B b; b.y = 1; return b; }\n"
+     "int main(void) { struct A a = f(); return a.x; }\n",
+     "incompatible types when returning type 'struct B' but 'struct A' was defined to return"),
+    ("a struct initializing an int",
+     "struct S { int a; };\n"
+     "int main(void) { struct S s; s.a = 1; int n = s; return n; }\n",
+     "incompatible types when initializing to type 'int' from type 'struct S'"),
+    ("an int initializing a struct",
+     "struct S { int a; };\n"
+     "int main(void) { struct S s = 5; return s.a; }\n",
+     "incompatible types when initializing to type 'struct S' from type 'int'"),
+    ("a struct initializing a pointer",
+     "struct S { int a; };\n"
+     "int main(void) { struct S s; s.a = 1; struct S *p = s; return p->a; }\n",
+     "incompatible types when initializing to type 'pointer to struct S' from type 'struct S'"),
+    ("a struct as a condition",
+     "struct S { int a; };\n"
+     "int main(void) { struct S s; s.a = 1; if (s) return 1; return 0; }\n",
+     "struct S given where _Bool is required"),
+    ("a struct and an int in ?:",
+     "struct S { int a; };\n"
+     "int main(void) { struct S s; s.a = 1; return 1 ? s : 2; }\n",
+     "type mismatch in conditional expression"),
 ]
 
 # -Wno-missing-braces and -Wno-missing-field-initializers: filling an

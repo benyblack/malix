@@ -2325,6 +2325,21 @@ static bool is_compatible(Type *a, Type *b) {
     return false;
 }
 
+static bool is_struct_type(Type *ty) {
+    return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+/* Whether a value of type FROM may stand where one of type TO is looked
+ * for, as in an assignment: a struct or a union as the same struct or
+ * union, and as nothing else, and nothing else as one.  Scalars pass among
+ * themselves as they did. */
+static bool value_fits_type(Type *to, Type *from) {
+    if (is_struct_type(to) || is_struct_type(from)) {
+        return is_compatible(to, from);
+    }
+    return true;
+}
+
 /* integer promotion + usual arithmetic conversions */
 static Type *common_type(Type *a, Type *b) {
     if (a->kind == TY_ENUM) {
@@ -2379,6 +2394,15 @@ static char *type_name(Type *ty) {
     case TY_ENUM:   return strcat2((char *)"enum ", ty->tag ? ty->tag : (char *)"<anon>");
     }
     return (char *)"?";
+}
+
+/* The words of a value of type FROM standing where one of type TO is looked
+ * for, with WHAT is looked for: "incompatible types when assigning to type
+ * 'struct A' from type 'struct B'", as gcc says it */
+static char *types_given(const char *what, Type *to, Type *from) {
+    return strcat2(strcat2(strcat2(what, strcat2("to type '", type_name(to))),
+                           "' from type '"),
+                   strcat2(type_name(from), "'"));
 }
 
 /* ================= AST + symbols ================= */
@@ -2612,6 +2636,15 @@ static Node *new_num(int64_t v, Token *t) {
 }
 
 static Node *new_cast(Node *expr, Type *ty) {
+    /* A struct or a union cast to another type would be read as something
+     * it is not.  Every place a scalar is looked for comes through here: a
+     * condition, an operand of an arithmetic operation, a scalar parameter,
+     * a return, an assignment.  Cast to void it is let go of, as C lets it. */
+    if (is_struct_type(expr->ty) && ty->kind != TY_VOID &&
+        !is_compatible(expr->ty, ty)) {
+        error_tok(expr->tok, strcat2(strcat2(type_name(expr->ty), " given where "),
+                                     strcat2(type_name(ty), " is required")));
+    }
     if (expr->ty == ty) {
         return expr;
     }
@@ -3843,6 +3876,16 @@ static void init_element(Token **rest, Token *t, Initializer *init,
     initializer_elided(rest, t, init, desg);
 }
 
+/* The expression an initializer ends in must be of the type initialized: a
+ * struct or a union of another type, or one where a scalar is, would be
+ * read alike */
+static void check_init_type(Initializer *init, Type *ty) {
+    if (init->expr && !value_fits_type(ty, init->expr->ty)) {
+        error_tok(init->expr->tok,
+                  types_given("incompatible types when initializing ", ty, init->expr->ty));
+    }
+}
+
 static void initializer2(Token **rest, Token *t, Initializer *init,
                          InitDesg *desg) {
     Type *ty = init->ty;
@@ -3886,13 +3929,14 @@ static void initializer2(Token **rest, Token *t, Initializer *init,
         }
     }
 
-    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+    if (is_struct_type(ty)) {
         if (equal_tok(t, "{")) {
             struct_initializer1(rest, t, init, ty, desg);
             return;
         }
         /* struct copy from an expression: recorded as expr, codegen copies */
         init->expr = assign(rest, t);
+        check_init_type(init, ty);
         return;
     }
 
@@ -3901,6 +3945,7 @@ static void initializer2(Token **rest, Token *t, Initializer *init,
         Token *t2 = t->next;
         if (!equal_tok(t2, "}")) {
             init->expr = assign(&t2, t2);
+            check_init_type(init, ty);
             if (equal_tok(t2, ",")) {
                 t2 = t2->next;
             }
@@ -3910,6 +3955,7 @@ static void initializer2(Token **rest, Token *t, Initializer *init,
         return;
     }
     init->expr = assign(rest, t);
+    check_init_type(init, ty);
 }
 
 /* ================= initializer -> IR ================= */
@@ -5382,11 +5428,13 @@ static Node *assign(Token **rest, Token *t) {
 
     if (equal_tok(t, "=")) {
         Node *rhs = assign(&t, t->next);
-        if (!is_scalar(lhs->ty) && lhs->ty->kind != TY_STRUCT &&
-            lhs->ty->kind != TY_UNION) {
+        if (!is_scalar(lhs->ty) && !is_struct_type(lhs->ty)) {
             error_tok(t, "invalid assignment target");
         }
-        if (lhs->ty->kind != TY_STRUCT && lhs->ty->kind != TY_UNION) {
+        if (!value_fits_type(lhs->ty, rhs->ty)) {
+            error_tok(t, types_given("incompatible types when assigning ", lhs->ty, rhs->ty));
+        }
+        if (!is_struct_type(lhs->ty)) {
             rhs = new_cast(rhs, lhs->ty);
         }
         Node *n = new_binary(ND_ASSIGN, lhs, rhs, t);
@@ -5459,6 +5507,11 @@ static Node *conditional(Token **rest, Token *t) {
 
     Type *t1 = decay_node(n->then_s)->ty;
     Type *t2 = decay_node(n->els)->ty;
+    /* a struct or a union on one side only, or one of another type: the
+     * two would be read alike */
+    if (!value_fits_type(t1, t2)) {
+        error_tok(t, "type mismatch in conditional expression");
+    }
     if (is_integer(t1) && is_integer(t2)) {
         Type *ct = common_type(t1, t2);
         n->then_s = new_cast(n->then_s, ct);
@@ -5855,18 +5908,27 @@ static Node *funcall(Token **rest, Token *t, Node *fn) {
             if (target->kind == TY_ARRAY) {
                 target = pointer_to(target->base);
             }
-            if (!is_scalar(target) && target->kind != TY_STRUCT &&
-                target->kind != TY_UNION) {
+            if (!is_scalar(target) && !is_struct_type(target)) {
                 error_tok(arg->tok, "unsupported parameter type");
             }
-            if (target->kind == TY_STRUCT || target->kind == TY_UNION) {
+            /* The argument must be of the parameter's type: a struct or a
+             * union of another type, or one where a scalar is looked for,
+             * would be read by the callee as something it is not. */
+            if (!value_fits_type(target, arg->ty)) {
+                char *of = (fn->kind == ND_VAR && fn->var->name)
+                             ? strcat2((char *)" of '", strcat2(fn->var->name, (char *)"'"))
+                             : (char *)"";
+                error_tok(arg->tok, strcat2(strcat2((char *)"incompatible type for argument ",
+                                                   i2s((long)(i + 1))), of));
+            }
+            if (is_struct_type(target)) {
                 arg = struct_arg_copy(arg);
             } else {
                 arg = new_cast(arg, target);
             }
         } else {
             /* variadic / unprototyped: default argument promotions */
-            if (arg->ty->kind == TY_STRUCT || arg->ty->kind == TY_UNION) {
+            if (is_struct_type(arg->ty)) {
                 arg = struct_arg_copy(arg);
             } else if (is_integer(arg->ty) && arg->ty->size < 4) {
                 arg = new_cast(arg, ty_int);
@@ -6538,8 +6600,16 @@ static Node *stmt(Token **rest, Token *t) {
             return n;
         }
         Node *e = expr(&t, t->next);
-        if (ret->kind != TY_STRUCT && ret->kind != TY_UNION &&
-            ret->kind != TY_VOID) {
+        /* of the type the function was defined to return: a struct or a
+         * union of another type would be read by the caller as something
+         * it is not */
+        if (ret->kind != TY_VOID && !value_fits_type(ret, e->ty)) {
+            error_tok(e->tok,
+                      strcat2(strcat2("incompatible types when returning type '",
+                                      strcat2(type_name(e->ty), "' but '")),
+                              strcat2(type_name(ret), "' was defined to return")));
+        }
+        if (!is_struct_type(ret) && ret->kind != TY_VOID) {
             e = new_cast(e, ret);
         }
         n->lhs = e;
@@ -8830,10 +8900,6 @@ static void gen_logic_value(Node *node, int dst) {
     define_label(lshort);
     load_const(ty_int, dst, is_and ? 0 : 1);
     define_label(lend);
-}
-
-static bool is_struct_type(Type *ty) {
-    return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
 }
 
 /* str rt, [sp, #off] */
