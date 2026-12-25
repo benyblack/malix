@@ -291,14 +291,14 @@ test-toolchain: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-toolchain
 
 # The reference image built on Malix, with Debian's gcc: to the host's
-# bytes, and the image boots.  The build takes eleven minutes under
+# bytes, and the image boots.  The build takes three minutes under
 # emulation
 test-gcc-build: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-gcc-build
 
 # Other software built on Malix with Debian's gcc: zlib, lua, tcc and dash,
 # each by its own build system, to what the build host's tools build and run.
-# The four builds take about half an hour under emulation, one after another
+# The four builds take five minutes under emulation, one after another
 test-software: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=$(BOARD) test-software
 
