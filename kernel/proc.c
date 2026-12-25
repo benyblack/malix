@@ -311,47 +311,36 @@ static int fsx_copy_from(struct proc *child, struct proc *parent) {
     return 0;
 }
 
-/* Copy the shared sub-objects for a fork-style child: fresh copies of the
- * fdtable (with file refs), sighand (dispositions preserved) and fs ctx
- * (cwd ref).  The caller provides child->mm (fresh, COW pagetable already
- * installed).  Returns 0 or -ENOMEM (caller tears down the child). */
-static int proc_share_copy(struct proc *child, struct proc *parent) {
-    int rc = fsx_copy_from(child, parent);
-    if (rc == 0) {
-        rc = sighand_copy_from(child, parent);
+/* The context of files, the handlers of signals and the table of descriptors
+ * a fork copied for its child (proc_clone, before it takes the lock of its
+ * address space), let go of: the fork failed after them */
+static void fork_copies_release(struct proc *child) {
+    if (child->fdtab) {
+        fdtab_release(child->fdtab);
+        child->fdtab = NULL;
     }
-    if (rc == 0) {
-        rc = fdtab_copy_from(child, parent);
+    if (child->sighand) {
+        sighand_release(child->sighand);
+        child->sighand = NULL;
     }
-    if (rc != 0) {
-        /* Release the partially built objects */
-        if (child->fsx) {
-            fsx_release(child->fsx);
-            child->fsx = NULL;
-        }
-        if (child->sighand) {
-            sighand_release(child->sighand);
-            child->sighand = NULL;
-        }
-        if (child->fdtab) {
-            fdtab_release(child->fdtab);
-            child->fdtab = NULL;
-        }
-        return rc;
+    if (child->fsx) {
+        fsx_release(child->fsx);
+        child->fsx = NULL;
     }
-    if (!child->mm) {
-        return -ENOMEM;
+}
+
+/* A fork's copy of the rest of the parent's space, its page tables copied:
+ * the cursors, the program's inode and the mappings.  The caller holds the
+ * parent's lock, which keeps a sibling thread from changing a mapping or
+ * breaking COW in the middle of the copy. */
+static int mm_copy_rest(struct mm *child, struct mm *parent) {
+    child->brk_start = parent->brk_start;
+    child->brk_end   = parent->brk_end;
+    child->mmap_next = parent->mmap_next;
+    if (parent->exec_inode) {
+        child->exec_inode = fs_inode_get(parent->exec_inode);
     }
-    /* mm page tables are built by the caller (COW); copy the cursors.
-     * Caller HOLDS parent->mm->lock (proc_clone serializes the pagetable
-     * copy + VMA copy against sibling COW breaks / PTE installs). */
-    child->mm->brk_start = parent->mm->brk_start;
-    child->mm->brk_end   = parent->mm->brk_end;
-    child->mm->mmap_next = parent->mm->mmap_next;
-    if (parent->mm->exec_inode) {
-        child->mm->exec_inode = fs_inode_get(parent->mm->exec_inode);
-    }
-    return vm_copy_vmas(child->mm, parent->mm);
+    return vm_copy_vmas(child, parent);
 }
 
 /* Share the sub-objects with an existing process (CLONE_VM/FILES/SIGHAND/FS) */
@@ -1441,24 +1430,48 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
     }
 
     if (!share_vm) {
-        /* fork-style: fresh COW address space.  The whole copy (pagetable +
-         * cursors + VMAs) runs under parent->mm->lock so a sibling thread
-         * on another CPU cannot break COW or install PTEs mid-copy and
-         * hand the child a stale PTE whose ref was already dropped. */
+        /* fork-style: fresh COW address space.  The copy of the page tables,
+         * the cursors and the mappings runs under parent->mm->lock so a
+         * sibling thread on another CPU cannot break COW or install PTEs
+         * mid-copy and hand the child a stale PTE whose ref was already
+         * dropped. */
+        /* The child's context of files, its handlers of signals and its
+         * table of descriptors are copied first: none of them is the
+         * business of the lock of the parent's space, and two of the three
+         * take the lock of the files, which every read and write of the disk
+         * holds across the operation.  A fork held the lock of its space
+         * through all of them, and under a build waited there for the disk
+         * as many times: 134 ms at its longest in the desktop load, 0.25 ms
+         * of it in the page tables. */
+        int rc = fsx_copy_from(child, parent);
+        if (rc == 0) {
+            rc = sighand_copy_from(child, parent);
+        }
+        if (rc == 0) {
+            rc = fdtab_copy_from(child, parent);
+        }
+        if (rc != 0) {
+            fork_copies_release(child);
+            uint64_t daif = spin_lock_irqsave(&proc_lock);
+            child->state = PSTATE_UNUSED;
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return rc;
+        }
         uint64_t *pt = mmu_create_user_pt();
         if (!pt) {
+            fork_copies_release(child);
             uint64_t daif = spin_lock_irqsave(&proc_lock);
             child->state = PSTATE_UNUSED;
             spin_unlock_irqrestore(&proc_lock, daif);
             return -ENOMEM;
         }
         uint64_t dpt = spin_lock_irqsave(&parent->mm->lock);
-        int rc = mmu_copy_user_space(pt, parent->mm->pagetable);
+        rc = mmu_copy_user_space(pt, parent->mm->pagetable);
         if (rc == 0) {
             child->mm = mm_create();
             if (child->mm) {
                 child->mm->pagetable = pt;
-                rc = proc_share_copy(child, parent);
+                rc = mm_copy_rest(child->mm, parent->mm);
             } else {
                 rc = -ENOMEM;
             }
@@ -1471,6 +1484,7 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
             } else {
                 mmu_destroy_user_pt(pt); /* ref-aware per-PTE release */
             }
+            fork_copies_release(child);
             uint64_t daif = spin_lock_irqsave(&proc_lock);
             child->state = PSTATE_UNUSED;
             spin_unlock_irqrestore(&proc_lock, daif);

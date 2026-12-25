@@ -138,6 +138,8 @@ int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t m
 
 struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
+/* the same on N inodes, the lock of the files taken once for them all */
+void          fs_inodes_get(struct inode **ins, uint32_t n);
 void          fs_inode_put(struct inode *in);
 /* The inodes held of the file INO of MNT are let go of their name, as an
  * unlink lets a file go and a rename does of what was under the new name.
