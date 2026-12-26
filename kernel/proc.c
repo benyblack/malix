@@ -50,11 +50,81 @@ void proc_check_kstack(const struct proc *p) {
     }
 }
 
+/* Whether a state is of a process that takes part in lookups: slot_live's
+ * test, for a state read without the lock */
+static bool state_alive(uint32_t state) {
+    return state != PSTATE_UNUSED && state != PSTATE_EMBRYO && state != PSTATE_DEAD &&
+           state != PSTATE_EXITING;
+}
+
 /* A slot that takes part in process-table lookups: neither free nor being
  * built, and not torn down (DEAD) or tearing itself down (EXITING). */
 static bool slot_live(const struct proc *q) {
-    return q->state != PSTATE_UNUSED && q->state != PSTATE_EMBRYO &&
-           q->state != PSTATE_DEAD && q->state != PSTATE_EXITING;
+    return state_alive(q->state);
+}
+
+/* The table of processes is read by the files of /proc without its lock.
+ * An open of /proc/<pid>/status takes the lock of the files, and took the
+ * lock of the table for its record; and the lock of the table is taken
+ * before the lock of the files the long way round: a thread that wakes with
+ * the table's lock handed over writes into the user's memory under the lock
+ * of its space, and a fork's copy of a mapping takes a file's inode under
+ * the lock of the parent's space.  Three locks in a ring: the witness of
+ * the locks saw each of the three orders taken, and two CPUs taking them
+ * round at once would wait for each other for ever.  So the table is read
+ * here without its lock, and what was read is checked.
+ *
+ * A slot is set up and let go of under the lock, and its count below says
+ * odd from the one to the other.  A reading looks at the count before and
+ * after, and takes what it read where the two are the same and even: a slot
+ * whose count moved was not alive at one end of the reading, and is passed
+ * over.  Nothing in a slot is followed by a reading, its values and its
+ * name are copied and that is all, so a slot half let go of is harmless.
+ * What a live slot says as it changes is what the one reading it saw. */
+static uint32_t slot_epoch[NPROC];
+
+/* the count of slot I, and after it what is read of the slot */
+static uint32_t epoch_of(int i) {
+    uint32_t e = *(volatile uint32_t *)&slot_epoch[i];
+    __asm__ volatile("dmb ishld" ::: "memory");
+    return e;
+}
+
+/* a slot is being set up or let go of: its count says so until it is */
+static void epoch_changes(int i) {
+    slot_epoch[i]++;
+}
+
+/* what was written into the slot is seen before the count that says it is
+ * whole again */
+static void epoch_whole_again(int i) {
+    __asm__ volatile("dmb ish" ::: "memory");
+    slot_epoch[i]++;
+}
+
+/* whether what was read of slot I since its count was WAS is what the slot
+ * held all the while: it was neither set up nor let go of meanwhile */
+static bool epoch_steady(int i, uint32_t was) {
+    /* what was read of the slot comes before the count read after it */
+    __asm__ volatile("dmb ishld" ::: "memory");
+    return (was & 1U) == 0U && *(volatile uint32_t *)&slot_epoch[i] == was;
+}
+
+/* proc_lock held.  A slot that was being set up is made alive.  Its state
+ * is seen after all the rest of it by a reading that takes no lock. */
+static void slot_go_alive(struct proc *p) {
+    __asm__ volatile("dmb ish" ::: "memory");
+    p->state = PSTATE_RUNNABLE;
+    p->woke = true;
+}
+
+/* Whether a slot read without the lock is of a process alive, and then all
+ * that it reads of the slot is of that process: the state that says alive
+ * came after the rest, and is read first */
+static bool slot_alive_reading(const volatile struct proc *p) {
+    uint32_t state = p->state;
+    __asm__ volatile("dmb ishld" ::: "memory");
+    return state_alive(state);
 }
 
 static bool proc_wakeup_locked(void *chan);
@@ -85,12 +155,14 @@ static struct proc *alloc_proc(void) {
     for (int i = 0; i < NPROC; i++) {
         if (procs[i].state == PSTATE_UNUSED) {
             struct proc *p = &procs[i];
+            epoch_changes(i);
             memset(p, 0, sizeof(*p));
             p->state = PSTATE_EMBRYO;
             p->pid = next_pid++;
             p->kstack_top = (uintptr_t)&kstacks[i][KSTACK_SIZE];
             kstack_guard_arm(p);
             p->tf = (struct trap_frame *)(p->kstack_top - sizeof(struct trap_frame));
+            epoch_whole_again(i);
             spin_unlock_irqrestore(&proc_lock, daif);
             return p;
         }
@@ -983,8 +1055,7 @@ void proc_spawn_init(const char *path) {
     p->ctx.x30 = (uint64_t)forkret_tramp;
 
     uint64_t daif = spin_lock_irqsave(&proc_lock);
-    p->state = PSTATE_RUNNABLE;
-    p->woke = true;
+    slot_go_alive(p);
     spin_unlock_irqrestore(&proc_lock, daif);
     smp_wakeup_others();
 }
@@ -1004,8 +1075,10 @@ static void proc_reap_dead_locked(void) {
         if (p->leader == p && p->nthreads > 0) {
             continue; /* leader anchors a live group */
         }
+        epoch_changes(i);
         memset(p, 0, sizeof(*p));
         dead_count--;
+        epoch_whole_again(i);
     }
 }
 
@@ -1549,8 +1622,7 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
 
     pid_t cpid = child->pid;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
-    child->state = PSTATE_RUNNABLE;
-    child->woke = true;
+    slot_go_alive(child);
     spin_unlock_irqrestore(&proc_lock, daif);
     smp_wakeup_others();
 
@@ -2588,8 +2660,11 @@ pid_t proc_waitpid(pid_t pid, int *status_out, int options) {
     }
 }
 
-/* Fill the listing record of one thread-group leader.  proc_lock held. */
-static void proc_fill_info(const struct proc *p, struct malix_procinfo *out) {
+/* Fill the listing record of one thread-group leader.  proc_lock held, or
+ * the slot read without it with its count read before and after, as below.
+ * The slot is read through eyes that do not look away because the compiler
+ * kept what it saw. */
+static void proc_fill_info(const volatile struct proc *p, struct malix_procinfo *out) {
     out->pid    = p->tgid;
     out->ppid   = p->ppid;
     out->pgrp   = p->pgrp;
@@ -2598,8 +2673,17 @@ static void proc_fill_info(const struct proc *p, struct malix_procinfo *out) {
     out->state  = (p->state == PSTATE_LIMBO) ? PSTATE_SLEEPING : p->state;
     out->cpu_id = p->cpu_id;
     out->ticks  = p->ticks;
-    strncpy(out->name, p->name, PROC_NAME_MAX - 1);
-    out->name[PROC_NAME_MAX - 1] = '\0';
+    int k = 0;
+    for (; k < PROC_NAME_MAX - 1; k++) {
+        char c = p->name[k];
+        out->name[k] = c;
+        if (c == '\0') {
+            break;
+        }
+    }
+    for (; k < PROC_NAME_MAX; k++) {
+        out->name[k] = '\0'; /* the rest of the name is nothing, as strncpy wrote it */
+    }
 }
 
 int proc_list(struct malix_procinfo *out, int max_count) {
@@ -2619,37 +2703,38 @@ int proc_list(struct malix_procinfo *out, int max_count) {
 
 /* Record of one listed process (the same set proc_list reports), so callers
  * never need an NPROC-entry copy of the whole table. */
+/* For the files of /proc, which call them with the lock of the files held:
+ * the table is read without its lock, and a reading that found its slot
+ * being let go of says the process is gone.  See the count of a slot. */
 int proc_get_info(pid_t pid, struct malix_procinfo *out) {
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    int rc = -ESRCH;
     for (int i = 0; i < NPROC; i++) {
-        struct proc *p = &procs[i];
-        if (slot_live(p) && p->leader == p && p->tgid == pid) {
-            if (out) {
-                proc_fill_info(p, out);
-            }
-            rc = 0;
-            break;
+        uint32_t was = epoch_of(i);
+        const volatile struct proc *p = &procs[i];
+        if (!slot_alive_reading(p) || p->leader != p || p->tgid != pid) {
+            continue;
         }
+        if (out) {
+            proc_fill_info(p, out);
+        }
+        return epoch_steady(i, was) ? 0 : -ESRCH;
     }
-    spin_unlock_irqrestore(&proc_lock, daif);
-    return rc;
+    return -ESRCH;
 }
 
 /* pid of the index-th process in proc_list order, 0 when the listing is
- * shorter than that */
+ * shorter than that.  A slot being let go of as it was read is passed
+ * over: it is not alive now. */
 pid_t proc_listed_pid(int index) {
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
-    pid_t pid = 0;
     for (int i = 0; i < NPROC && index >= 0; i++) {
-        struct proc *p = &procs[i];
-        if (!slot_live(p) || p->leader != p) {
+        uint32_t was = epoch_of(i);
+        const volatile struct proc *p = &procs[i];
+        if (!slot_alive_reading(p) || p->leader != p) {
             continue;
         }
-        if (index-- == 0) {
-            pid = p->tgid;
+        pid_t here = p->tgid;
+        if (epoch_steady(i, was) && index-- == 0) {
+            return here;
         }
     }
-    spin_unlock_irqrestore(&proc_lock, daif);
-    return pid;
+    return 0;
 }

@@ -36,12 +36,13 @@ On the kernel as it was, with pipe-io left out, five of 34 kinds kept
 pages: exec 24 of 300, exec-static 24, vfork 24, symlink 1032 of 1000,
 and readlink, which makes one link, 1.
 
-A fourth fault the suite found under the witness of the locks, and is
-left out for: proc reads /proc/<pid>/status, and an open of it takes the
-lock of the files and then the lock of the processes, where a fork of a
-program with a file mapped holds the lock of the processes and takes the
-lock of the files.  That is an order taken both ways, and not this
-suite's to set right: the kind is not run until it is.
+A fourth fault the suite found under the witness of the locks, in proc,
+which reads /proc/<pid>/status: an open of it took the lock of the files
+and then the lock of the processes, where a fork of a program with a file
+mapped holds the lock of the processes and takes the lock of the files.
+That was an order taken both ways, and the witness stopped the suite at
+it.  The files of /proc now read the table of processes without its
+lock, and the kind runs with the others.
 
 The program's kinds hold on Linux too, where it was run first: there the
 pages are nobody's to compare.
@@ -764,6 +765,7 @@ int main(int argc, char **argv) {
 KINDS = [
     "exec", "exec-static", "vfork", "fork", "thread", "rusage",
     "open", "readdir", "stat", "file-rw", "rename", "symlink", "mkdir", "chdir", "readlink",
+    "proc",
     "mmap", "mmap-file", "mlock",
     "dup", "pipe", "pipe-io", "poll", "pselect", "epoll", "epoll-ctl",
     "socketpair", "socket-inet", "unix-listen",
@@ -773,12 +775,7 @@ KINDS = [
 
 
 # What the program can do and the suite does not ask of it yet, and why
-LEFT_OUT = {
-    "proc": ("reads /proc/<pid>/status, and under the witness of the locks it found the fourth fault: "
-             "an open of it takes the lock of the files and then the lock of the processes, and a fork "
-             "of a program with a file mapped holds the lock of the processes and takes the lock of "
-             "the files"),
-}
+LEFT_OUT = {}
 
 
 def build_disk(disk_path: str, exe: str) -> None:
