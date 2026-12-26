@@ -36,8 +36,12 @@ static char *kstrdup(const char *s) {
 /* Ramfs file content lives in the unified page cache (pinned pages keyed by
  * mount==NULL + ino, since ramfs has no backing store).  Truncate/destroy
  * drops those pages; dirty accounting does not apply (nothing to write back). */
+/* The pages of a file of the tree in RAM go with its inode: a plain file's,
+ * and a link's, whose target is what it holds.  A link's did not go, and
+ * every link made and let go of its name kept a page of the cache for good:
+ * a thousand of them, 1032 pages, as the suite of leaks says. */
 static void free_inode_pages(struct inode *in) {
-    if (in->type == FT_FILE && !in->mount) {
+    if (!in->mount && (in->type == FT_FILE || in->type == FT_LNK)) {
         struct pc_key key = { NULL, in->ino };
         pagecache_invalidate(key);
     }

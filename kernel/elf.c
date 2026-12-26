@@ -773,9 +773,7 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
         uint64_t va = USER_STACK_TOP - (i + 1UL) * PAGE_SIZE;
         void *pg = palloc_zero();
         if (!pg) {
-            if (env_from_kernel) {
-                exec_vec_free(&envvec);
-            }
+            exec_vec_free(&envvec); /* nothing to free when the kernel's own */
             mmu_destroy_user_pt(new_pt);
             tmp_vmas_release(tmp);
             fs_inode_put(in);
@@ -783,9 +781,7 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
         }
         if (mmu_map_user_page(new_pt, va, VIRT_TO_PHYS(pg), MMU_USER_RW) < 0) {
             pfree(pg);
-            if (env_from_kernel) {
-                exec_vec_free(&envvec);
-            }
+            exec_vec_free(&envvec);
             mmu_destroy_user_pt(new_pt);
             tmp_vmas_release(tmp);
             fs_inode_put(in);
@@ -912,9 +908,12 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
         init_x1 = argv_va;
     }
 
-    if (env_from_kernel) {
-        exec_vec_free(&envvec);
-    }
+    /* The copy of an environment the caller gave is let go of here; where the
+     * kernel's own was put on the stack there is none to let go of.  It was
+     * let go of the other way round, and each execve of a program of
+     * Linux's ABI kept its environment: a build of GNU make's on Malix cost
+     * eight to twelve pages of the kernel's memory, every time */
+    exec_vec_free(&envvec);
     /* tmp table (refs held) + inode ref transfer into the process */
     elf_commit(p, path, new_pt, tmp, entry_va, init_x0, init_x1, sp,
                max_elf_vaddr, is_linux_abi);
@@ -923,9 +922,7 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
     return 0;
 
 fail_stack:
-    if (env_from_kernel) {
-        exec_vec_free(&envvec);
-    }
+    exec_vec_free(&envvec);
     kfree(argv_vas);
     mmu_destroy_user_pt(new_pt);
     tmp_vmas_release(tmp);
