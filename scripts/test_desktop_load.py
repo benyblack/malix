@@ -121,8 +121,11 @@ build the shell answers a ping of its own in 0.03 to 0.95 ms at the median
 and an echo in 5 to 9.  All five were within their bounds in five of the six;
 in the sixth, on the default image, 15 sleeps of 2500 were later than 100 ms,
 the worst by 246 ms, where ten are allowed.  All six were said and not
-judged, for the control was on the four.  What a read alone costs on a
-runner, no run has said yet.
+judged, for the control was on the four.  In the first run of this control on
+a runner, a read alone cost 0.39 ms at the mean on each image and 65 ms at
+the worst, and the runner was judged: under the build the shell answered a
+ping of its own in 0.39 and 0.93 ms at the median and an echo in 8 and 10,
+and no sleep was later than 100 ms.
 
 The build guests build with three jobs; this one runs four, to have all
 four CPUs taken and the desktop live with it.  The numbers are those of a
