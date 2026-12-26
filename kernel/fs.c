@@ -132,6 +132,16 @@ struct inode *fs_inode_get(struct inode *in) {
     return res;
 }
 
+/* The same on N inodes at once, the lock of the files taken once for them
+ * all: a fork's copy of its mappings takes it for the files they map */
+void fs_inodes_get(struct inode **ins, uint32_t n) {
+    spin_lock(&fs_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        (void)inode_get_locked(ins[i]);
+    }
+    spin_unlock(&fs_lock);
+}
+
 void fs_inode_put(struct inode *in) {
     spin_lock(&fs_lock);
     inode_put_locked(in);

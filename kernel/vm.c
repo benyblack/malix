@@ -1387,10 +1387,23 @@ int vm_copy_vmas(struct mm *child, struct mm *parent) {
     }
     memcpy(child->vmas, parent->vmas, parent->vma_cap * sizeof(struct vma));
     child->vma_cap = parent->vma_cap;
+    /* A reference on the inode of every file mapped.  The lock of the files
+     * is taken once for sixty-four of them: a fork holds the lock of its
+     * address space here, and each take waits for whatever read or write of
+     * the disk holds that lock. */
+    struct inode *files[64];
+    uint32_t n = 0;
     for (uint32_t i = 0; i < child->vma_cap; i++) {
         if (child->vmas[i].len > 0 && child->vmas[i].file) {
-            child->vmas[i].file = fs_inode_get(child->vmas[i].file);
+            files[n++] = child->vmas[i].file;
+            if (n == 64U) {
+                fs_inodes_get(files, n);
+                n = 0;
+            }
         }
+    }
+    if (n > 0U) {
+        fs_inodes_get(files, n);
     }
     return 0;
 }
