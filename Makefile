@@ -135,6 +135,7 @@ KERNEL_C_SRCS := \
 	kernel/kstring.c \
 	kernel/fdt.c \
 	kernel/spinlock.c \
+	kernel/sleeplock.c \
 	kernel/smp.c \
 	kernel/mm.c \
 	kernel/pagecache.c \

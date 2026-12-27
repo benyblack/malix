@@ -3,6 +3,8 @@
 #include "arch.h"
 #include "board.h"
 #include "kstring.h"
+#include "proc.h"
+#include "sleeplock.h"
 #include "smp.h"
 #include "timer.h"
 #include "uart.h"
@@ -29,6 +31,12 @@
  *   swtch      a context switch with anything held but proc_lock, or with
  *              the interrupt count of a lock that is not proc_lock's still
  *              on the CPU
+ *   sleep      a lock that sleeps (kernel/sleeplock.c), which may give up
+ *              the CPU to wait: taken with a spinlock held, taken again by
+ *              the one holding it, or given by one not holding it.  The
+ *              orders among the locks that sleep are watched as the others
+ *              are (each is held by a thread, and not by a CPU), and how
+ *              long each was held
  *   hold time  how long each lock was held at its longest, and where
  *
  * A violation halts the kernel as kpanic does, both ends of it named by
@@ -789,6 +797,166 @@ void lo_spin_lock_raw(struct spinlock *lk, const char *name, const char *file, i
 void lo_spin_unlock_raw(struct spinlock *lk, const char *file, int line) {
     lo_before_release(lk, file, line);
     lo_unlock(&lk->locked);
+}
+
+/* --- Locks that sleep --- */
+
+/* Every lock that sleeps the kernel has, each a class of its own: the order
+ * of two of them is asked of all of them, for a thread holds them, and what
+ * a thread holds is not kept with the CPU. */
+#define LO_MAX_SLEEPLOCKS 16
+static struct sleeplock *lo_sleeplocks[LO_MAX_SLEEPLOCKS];
+static int               lo_num_sleeplocks;
+
+static bool lo_sleep_held_by(const struct sleeplock *sl, struct proc *me, uint32_t cpu) {
+    if (!sl->locked) {
+        return false;
+    }
+    if (me) {
+        return sl->owner == me;
+    }
+    return sl->owner == NULL && sl->owner_cpu == (int)cpu;
+}
+
+/* The class of SL, made where it is initialised: one lock, one class */
+static int lo_sleep_class(struct sleeplock *sl, const char *name,
+                          const char *file, int line) {
+    if (sl->lo_class > 0) {
+        return (int)sl->lo_class;
+    }
+    uint64_t daif = irq_save();
+    lo_lock(&lo_meta_lk);
+    int cid = 0;
+    uintptr_t addr = (uintptr_t)sl;
+    for (int i = 1; i <= lo_num_classes; i++) {
+        if (lo_classes[i].static_addr == addr) {
+            cid = i;
+            break;
+        }
+    }
+    if (cid == 0 && lo_num_classes < LO_MAX_CLASSES - 1) {
+        cid = ++lo_num_classes;
+        lo_classes[cid].name = lo_clean_name(name);
+        lo_classes[cid].init_file = file;
+        lo_classes[cid].init_line = line;
+        lo_classes[cid].static_addr = addr;
+    }
+    if (cid > 0) {
+        sl->lo_class = (int16_t)cid;
+        bool known = false;
+        for (int i = 0; i < lo_num_sleeplocks; i++) {
+            known = known || lo_sleeplocks[i] == sl;
+        }
+        if (!known && lo_num_sleeplocks < LO_MAX_SLEEPLOCKS) {
+            lo_sleeplocks[lo_num_sleeplocks++] = sl;
+        }
+    }
+    lo_unlock(&lo_meta_lk);
+    irq_restore(daif);
+    return cid;
+}
+
+void lo_acquire_sleep(struct sleeplock *sl, const char *name,
+                      const char *file, int line) {
+    struct lo_cpu_state *cs = lo_cs();
+    struct cpu *c = smp_cpu();
+    struct proc *me = proc_current();
+
+    /* It may give up the CPU: nothing that a CPU holds may be held, for what
+     * it holds would be held through the switch. */
+    bool held = cs->held_count != 0 || c->noff != 0;
+    if (held) {
+        lo_report_begin();
+        if (cs->saying) {
+            lo_puts("\n[lockorder] A LOCK THAT SLEEPS TAKEN WHERE IT MAY NOT at ");
+            lo_put_site(file, line);
+            lo_puts(" on cpu ");
+            lo_putu((uint64_t)c->id);
+            lo_puts(": a spinlock is held, and what it holds would be held through a switch:\n");
+            for (int i = 0; i < cs->held_count; i++) {
+                lo_puts("  held[");
+                lo_putu((uint64_t)i);
+                lo_puts("]: ");
+                lo_put_class(cs->held[i].cls);
+                lo_puts(" [");
+                lo_put_site(cs->held[i].file, cs->held[i].line);
+                lo_puts("]\n");
+            }
+        }
+        if (lo_report_mode()) {
+            lo_report_end();
+        } else {
+            lo_halt("a lock that sleeps taken with a spinlock held");
+        }
+    }
+
+    int cls = lo_sleep_class(sl, name, file, line);
+    uint32_t cpu = (uint32_t)c->id;
+    for (int i = 0; i < lo_num_sleeplocks; i++) {
+        /* every other lock that sleeps this thread holds is taken before it */
+        struct sleeplock *o = lo_sleeplocks[i];
+        if (o != sl && o->lo_class > 0 && lo_sleep_held_by(o, me, cpu)) {
+            lo_check_edge((int)o->lo_class, cls, o->lo_acq_file, o->lo_acq_line, file, line);
+        }
+    }
+    if (lo_sleep_held_by(sl, me, cpu)) {
+        lo_report_begin();
+        if (cs->saying) {
+            lo_puts("\n[lockorder] A LOCK THAT SLEEPS TAKEN AGAIN by the one holding it, at ");
+            lo_put_site(file, line);
+            lo_puts(": ");
+            lo_put_class(cls);
+            lo_puts(", taken at ");
+            lo_put_site(sl->lo_acq_file, sl->lo_acq_line);
+            lo_puts("\n");
+        }
+        if (lo_report_mode()) {
+            lo_report_end();
+        } else {
+            lo_halt("a lock that sleeps taken again");
+        }
+    }
+
+    sleeplock_take(sl);
+    sl->lo_acq_file = file;
+    sl->lo_acq_line = line;
+    sl->lo_acq_ns   = timer_mono_ns();
+}
+
+void lo_release_sleep(struct sleeplock *sl, const char *file, int line) {
+    struct lo_cpu_state *cs = lo_cs();
+    struct proc *me = proc_current();
+    if (!lo_sleep_held_by(sl, me, (uint32_t)smp_cpu_id())) {
+        lo_report_begin();
+        if (cs->saying) {
+            lo_puts("\n[lockorder] A LOCK THAT SLEEPS GIVEN BY ONE NOT HOLDING IT at ");
+            lo_put_site(file, line);
+            lo_puts(" on cpu ");
+            lo_putu((uint64_t)smp_cpu_id());
+            lo_puts(": ");
+            lo_put_class((int)sl->lo_class);
+            lo_puts("\n");
+        }
+        if (lo_report_mode()) {
+            lo_report_end();
+        } else {
+            lo_halt("a lock that sleeps given by one not holding it");
+        }
+        return;
+    }
+
+    int cls = (int)sl->lo_class;
+    uint64_t held_ns = timer_mono_ns() - sl->lo_acq_ns;
+    if (cls > 0 && cls < LO_MAX_CLASSES) {
+        struct lo_stat *st = &lo_stats[smp_cpu_id()][cls];
+        st->acq_count++;
+        if (held_ns > st->max_hold_ns) {
+            st->max_hold_ns = held_ns;
+            st->max_file    = sl->lo_acq_file;
+            st->max_line    = sl->lo_acq_line;
+        }
+    }
+    sleeplock_give(sl);
 }
 
 /* --- Context switches --- */
