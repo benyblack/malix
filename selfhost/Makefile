@@ -27,8 +27,10 @@ CC          := /bin/mcc
 TAR         ?= /bin/tar
 # One directory below the tree: the initrd's recipe counts on it
 OUT         ?= out
-# Where make install puts the image: the disk
-INSTALL_DIR ?= /disk
+# Where make install puts the image: /boot on a system whose root is on the
+# disk, and on the disk itself, as /malix.img, on one whose root is the tree in
+# the image, which has no /boot
+INSTALL_DIR ?= $(if $(wildcard /boot),/boot,/disk)
 
 # The board: what the kernel is compiled with, where the loader puts it,
 # and the files of the kernel that only it has
@@ -182,14 +184,22 @@ $(OUT)/obj/kernel/initrd.o: $(OUT)/initrd.tar
 $(OUT)/malix.img: $(KERNEL_OBJS)
 	$(CC) -kernel $(KERNEL_BASE) -o $(OUT)/malix.elf $(KERNEL_OBJS)
 
-# The image installed on the disk, where the window of an Apple Silicon Mac
-# reads it whenever it starts the machine: the image first, then its sha256
-# beside it.  The window boots an image only when the two agree, so an
-# install cut short leaves none that looks whole.  sha256sum writes its line
-# to the file itself: a recipe has no shell here to redirect with.
+# The image installed, where the loader reads it: the image with its sha256
+# beside it, and the window of an Apple Silicon Mac boots an image only when
+# the two agree.  The image of before is kept as malix.old.img, with its sum:
+# it is the one to go back to where the new one does not start.  The new one
+# is written under another name and takes its own only when its sum is
+# written, so that an install cut short leaves either the image of before or
+# the new one, each whole and under its own sum, and never an image under the
+# sum of another.  sha256sum writes its line to the file itself: a recipe has
+# no shell here to redirect with.
 install: $(OUT)/malix.img
-	cp $(OUT)/malix.img $(INSTALL_DIR)/malix.img
-	sha256sum -o $(INSTALL_DIR)/malix.img.sha256 $(OUT)/malix.img
+	$(if $(wildcard $(INSTALL_DIR)/malix.img),mv $(INSTALL_DIR)/malix.img $(INSTALL_DIR)/malix.old.img)
+	$(if $(wildcard $(INSTALL_DIR)/malix.img.sha256),mv $(INSTALL_DIR)/malix.img.sha256 $(INSTALL_DIR)/malix.old.img.sha256)
+	cp $(OUT)/malix.img $(INSTALL_DIR)/malix.new.img
+	sha256sum -o $(INSTALL_DIR)/malix.new.img.sha256 $(INSTALL_DIR)/malix.new.img
+	mv $(INSTALL_DIR)/malix.new.img $(INSTALL_DIR)/malix.img
+	mv $(INSTALL_DIR)/malix.new.img.sha256 $(INSTALL_DIR)/malix.img.sha256
 
 dirs:
 	mkdir -p $(DIRS)
