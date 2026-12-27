@@ -71,6 +71,9 @@
 #define SYS_WALLTIME     65
 #define SYS_SETTIME      66
 
+/* A file under another name, in one step: (old, new) */
+#define SYS_RENAME       67
+
 /* A datagram to an address, and one from wherever it came, with the address
  * of who sent it: (fd, buf, len, ip, port), the address and the port each
  * one word */

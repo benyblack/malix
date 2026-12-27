@@ -36,6 +36,7 @@ int          chmod(const char *path, uint32_t mode);
  * when MTIME_NS is NULL: what touch and a tool that keeps times use */
 int          utime(const char *path, const uint64_t *mtime_ns);
 int          unlink(const char *path);
+int          rename(const char *oldpath, const char *newpath);
 int          chdir(const char *path);
 int          getcwd(char *buf, size_t size);
 int          dup2(int oldfd, int newfd);
