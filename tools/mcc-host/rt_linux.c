@@ -16,6 +16,7 @@
 #define LS_GETCWD     17
 #define LS_MKDIRAT    34
 #define LS_UNLINKAT   35
+#define LS_SYMLINKAT  36
 #define LS_CHDIR      49
 #define LS_FCHMODAT   53
 #define LS_OPENAT     56
@@ -25,6 +26,7 @@
 #define LS_READ       63
 #define LS_WRITE      64
 #define LS_NEWFSTATAT 79
+#define LS_READLINKAT 78
 #define LS_UTIMENSAT  88
 #define LS_EXIT_GROUP 94
 #define LS_KILL       129
@@ -37,6 +39,7 @@
 #define LS_WAIT4      260
 
 #define AT_FDCWD (-100L)
+#define AT_SYMLINK_NOFOLLOW 0x100
 
 void *memcpy(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
@@ -134,9 +137,9 @@ struct linux_stat {
     uint32_t unused[2];
 };
 
-int stat(const char *path, struct malix_stat *st) {
+static int stat_of(const char *path, struct malix_stat *st, long flags) {
     struct linux_stat ls;
-    long r = sys_call(LS_NEWFSTATAT, AT_FDCWD, (long)path, (long)&ls, 0, 0, 0);
+    long r = sys_call(LS_NEWFSTATAT, AT_FDCWD, (long)path, (long)&ls, flags, 0, 0);
     if (r < 0) {
         return (int)r;
     }
@@ -150,6 +153,8 @@ int stat(const char *path, struct malix_stat *st) {
         type = FT_SOCK;
     } else if (kind == 0020000u || kind == 0060000u) {
         type = FT_DEV;
+    } else if (kind == 0120000u) {
+        type = FT_LNK;
     }
     st->type     = type;
     st->size     = (uint32_t)ls.size;
@@ -157,6 +162,26 @@ int stat(const char *path, struct malix_stat *st) {
     st->mode     = ls.mode & 07777u;
     st->mtime_ns = (uint64_t)ls.mtime * 1000000000ul + (uint64_t)ls.mtime_nsec;
     return 0;
+}
+
+int stat(const char *path, struct malix_stat *st) {
+    return stat_of(path, st, 0);
+}
+
+/* the last name taken for what it is, a link included */
+int lstat(const char *path, struct malix_stat *st) {
+    return stat_of(path, st, AT_SYMLINK_NOFOLLOW);
+}
+
+/* what the link PATH names, in BUF as far as SIZE holds it: how many
+ * characters that is, as Linux's call says it and Malix's */
+ssize_t readlink(const char *path, char *buf, size_t size) {
+    return (ssize_t)sys_call(LS_READLINKAT, AT_FDCWD, (long)path, (long)buf, (long)size, 0, 0);
+}
+
+/* a link at LINKPATH, naming TARGET */
+int symlink(const char *target, const char *linkpath) {
+    return (int)sys_call(LS_SYMLINKAT, (long)target, AT_FDCWD, (long)linkpath, 0, 0, 0);
 }
 
 int mkdir_mode(const char *path, uint32_t mode) {
