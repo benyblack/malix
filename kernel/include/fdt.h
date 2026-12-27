@@ -24,6 +24,7 @@ struct fdt_board_info {
     uint64_t uart_base;
     uint32_t uart_irq;
     bool     uart_is_pl011;
+    uint64_t rtc_base;                       /* ARM PL031, or 0 if the tree names none */
     uint64_t gicd_base;
     uint64_t gicc_base;
     uint32_t gic_version; /* 2 or 3 */

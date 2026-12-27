@@ -61,6 +61,65 @@ static int cmdline_has_token(const char *token) {
     return 0;
 }
 
+/* The value the boot command line gives a word, NAME=VALUE, with NAME the
+ * word and its equals sign: copied into OUT as far as MAX holds it, and 0
+ * where the command line has no such word */
+static size_t cmdline_value(const char *name, char *out, size_t max) {
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+
+    size_t nlen = strlen(name);
+    size_t i = 0;
+    while (buf[i] != '\0') {
+        while (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r') {
+            i++;
+        }
+        size_t start = i;
+        while (buf[i] != '\0' && buf[i] != ' ' && buf[i] != '\t' &&
+               buf[i] != '\n' && buf[i] != '\r') {
+            i++;
+        }
+        if (i - start > nlen && strncmp(buf + start, name, nlen) == 0) {
+            size_t len = i - start - nlen;
+            if (len < max) {
+                memcpy(out, buf + start + nlen, len);
+                out[len] = '\0';
+                return len;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The clock set from a time server where the boot command line names one,
+ * ntp=<address>, by /bin/ntpdate in a child of its own: the boot does not
+ * wait for the answer. */
+static void start_ntpdate(void) {
+    char server[64];
+    if (cmdline_value("ntp=", server, sizeof(server)) == 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        return;
+    }
+    if (pid == 0) {
+        char *argv[] = { "/bin/ntpdate", server, NULL };
+        exec("/bin/ntpdate", argv);
+        dprintf(STDERR_FILENO, "init: exec /bin/ntpdate failed\n");
+        exit(1);
+    }
+}
+
 /* The desktop session: started once from the boot command line ("desktop"
  * token) and never restarted when it exits; only the shell's exit makes
  * init respawn anything. */
@@ -85,6 +144,7 @@ static void start_desktop(void) {
 
 int main(void) {
     print_motd();
+    start_ntpdate();
     start_desktop();
 
     for (;;) {

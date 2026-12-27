@@ -5,6 +5,7 @@
 #include "input.h"
 #include "net.h"
 #include "proc.h"
+#include "rtc.h"
 #include "kprintf.h"
 #include "kstring.h"
 #include "smp.h"
@@ -25,15 +26,37 @@ static uint64_t g_mono0;
 #define BUILD_EPOCH 1700000000UL
 #endif
 
-/* Where the wall clock counts from: the build's epoch, or the seconds the
- * loader names on the command line, epoch=<seconds>, a word of its own.  An
- * image has no time of its own in it, so that two builds of one tree are
- * the same file; the loader knows the time of the day, and make run and
- * the window of a Mac give it.  The build by Malix's own compiler sets no
- * epoch: booted without one on the command line, its clock counts from
- * 1970. */
+/* Where the wall clock counts from, in nanoseconds at the moment the timer
+ * started (g_mono0, above): one word, which every CPU reads whole.  Three
+ * things say where, the first that can: the seconds the loader names on the
+ * command line, epoch=<seconds>, a word of its own, since the loader knows
+ * the time of the day and make run and the window of a Mac give it; the
+ * clock of the machine, where it has one (kernel/drivers/rtc.c); and the
+ * build's epoch.  An image has no time of its own in it, so that two builds
+ * of one tree are the same file.  The build by Malix's own compiler sets no
+ * epoch: booted without a clock and without one on the command line, its
+ * clock counts from 1970.  From then on the time can be set from inside
+ * (timer_set_walltime_ns), and where the machine has a clock it is written
+ * to it, so that the next boot finds it. */
 static uint64_t wall_epoch = BUILD_EPOCH;
+static uint64_t wall_base_ns = (uint64_t)BUILD_EPOCH * 1000000000UL;
 static bool     epoch_from_cmdline;
+
+/* What the wall clock may be set to: from the first second of 2000, since
+ * a clock before it was never told, to the last second a clock of a machine
+ * can keep in its count of thirty-two bits */
+#define WALL_LEAST_S 946684800UL
+#define WALL_MOST_S  0xFFFFFFFFUL
+
+static inline uint64_t wall_base_load(void) {
+    uint64_t v;
+    __asm__ volatile("ldar %0, [%1]" : "=r"(v) : "r"(&wall_base_ns) : "memory");
+    return v;
+}
+
+static inline void wall_base_store(uint64_t v) {
+    __asm__ volatile("stlr %0, [%1]" :: "r"(v), "r"(&wall_base_ns) : "memory");
+}
 
 static void read_epoch(void) {
     const char *s = g_board.cmdline;
@@ -106,13 +129,19 @@ void timer_init(void) {
     }
     tick_interval = freq / TIMER_HZ;
     read_epoch();
+    uint32_t from_rtc = 0;
     if (epoch_from_cmdline) {
         kprintf("[time] wall clock from the command line: epoch=%lu\n", (unsigned long)wall_epoch);
+    } else if (rtc_read(&from_rtc)) {
+        wall_epoch = from_rtc;
+        kprintf("[time] wall clock from the clock of the machine: %lu\n", (unsigned long)wall_epoch);
     } else if (BUILD_EPOCH == 0) {
-        kprintf("[time] wall clock from 1970: the build set no epoch and the command line names none\n");
+        kprintf("[time] wall clock from 1970: the build set no epoch, the command line names none "
+                "and the machine has no clock\n");
     } else {
         kprintf("[time] wall clock from the build's epoch: %lu\n", (unsigned long)BUILD_EPOCH);
     }
+    wall_base_store(wall_epoch * 1000000000UL);
     g_cntpct0 = read_cntpct();
     g_mono0 = timer_mono_ns();
 
@@ -174,11 +203,27 @@ uint64_t timer_mono_ns(void) {
  * made from it a moment before, where a time to the second could not. */
 uint64_t timer_walltime_ns(void) {
     uint64_t since = g_mono0 ? timer_mono_ns() - g_mono0 : 0;
-    return wall_epoch * 1000000000UL + since;
+    return wall_base_load() + since;
 }
 
 uint64_t timer_walltime_s(void) {
     return timer_walltime_ns() / 1000000000UL;
+}
+
+/* The wall clock says NS from now, nanoseconds since the epoch, and goes on
+ * from there.  Where the machine has a clock it is written to it, to the
+ * second, and says so again at the next boot.  A time before 2000 or after
+ * the last a clock of a machine can keep is not set: false. */
+bool timer_set_walltime_ns(uint64_t ns) {
+    uint64_t s = ns / 1000000000UL;
+    if (s < WALL_LEAST_S || s > WALL_MOST_S) {
+        return false;
+    }
+    uint64_t since = g_mono0 ? timer_mono_ns() - g_mono0 : 0;
+    wall_base_store(ns - since);
+    bool kept = rtc_write((uint32_t)s);
+    kprintf("[time] the clock set to %lu%s\n", (unsigned long)s, kept ? ", and to the clock of the machine" : "");
+    return true;
 }
 
 static struct spinlock rand_lock = SPINLOCK_INIT;

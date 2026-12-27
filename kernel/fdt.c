@@ -332,6 +332,14 @@ static void process_node(struct fdt_node_ctx *stack, int depth,
         return;
     }
 
+    /* The real-time clock, an ARM PL031: the first one the tree names */
+    if (compat_contains(node->compat, node->compat_len, "arm,pl031")) {
+        if (out->rtc_base == 0) {
+            out->rtc_base = translate_addr(stack, depth, read_cells(node->reg, p_ac));
+        }
+        return;
+    }
+
     /* Interrupt controller (GICv2 / GIC-400 / GICv3; ignore GICv3 ITS child nodes) */
     bool is_gicv3 = compat_contains(node->compat, node->compat_len, "arm,gic-v3") &&
                     !compat_contains(node->compat, node->compat_len, "arm,gic-v3-its");

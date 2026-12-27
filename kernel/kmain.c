@@ -18,6 +18,7 @@
 #include "poll.h"
 #include "tty.h"
 #include "procfs.h"
+#include "rtc.h"
 #include "sdhci.h"
 #include "smp.h"
 #include "spinlock.h"
@@ -116,6 +117,7 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
 
     gic_init();
     uart_enable_irq();
+    rtc_init(); /* before the timer: the wall clock is read from it */
     timer_init();
     kprintf("[irq]  GICv%u + %s (IRQ %u) + Generic Timer (IRQ %u, %u Hz)\n",
             g_board.gic_version,

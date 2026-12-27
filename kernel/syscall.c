@@ -897,6 +897,14 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = (int64_t)timer_uptime_ms();
         break;
 
+    case SYS_WALLTIME:
+        ret = (int64_t)timer_walltime_ns();
+        break;
+
+    case SYS_SETTIME:
+        ret = timer_set_walltime_ns(a0) ? 0 : -EINVAL;
+        break;
+
     case SYS_POLL: {
         /* poll(fds, nfds, timeout_ms): timeout < 0 waits forever,
          * 0 scans once; shares the readiness core with the Linux ABI */

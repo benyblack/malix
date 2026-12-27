@@ -109,7 +109,8 @@ static int menu_x, menu_y;           /* the menu's top-left corner */
 static int kb_shift, kb_ctrl, kb_alt, kb_caps;
 static int rep_code = -1;            /* held key that auto-repeats */
 static uint64_t rep_deadline;
-static int last_sec = -1;
+static int last_sec = -1;            /* the second at which the panel's clock was last looked at */
+static char last_clock[9] = "........"; /* what it said when it was last drawn */
 static int running = 1;
 
 static void drop_client(int ci);
@@ -143,6 +144,35 @@ static uint32_t cur_buf[CUR_W * CUR_H];
 
 static uint64_t now_ms(void) {
     return (uint64_t)uptime_ms();
+}
+
+/* What the panel's clock says, eight characters and their end: the time of
+ * day, hh:mm:ss, where the clock of the kernel has been told, which is a
+ * year from 2000 on; and until then the uptime, which is all that a machine
+ * with no time of its own has to show. */
+static void clock_text(char out[9]) {
+    unsigned h, m, s;
+    struct tm tm;
+    gmtime(walltime_ns(), &tm);
+    if (tm.tm_year + 1900 >= 2000) {
+        h = (unsigned)tm.tm_hour;
+        m = (unsigned)tm.tm_min;
+        s = (unsigned)tm.tm_sec;
+    } else {
+        uint64_t up = now_ms() / 1000;
+        h = (unsigned)((up / 3600) % 100);
+        m = (unsigned)((up / 60) % 60);
+        s = (unsigned)(up % 60);
+    }
+    out[0] = (char)('0' + h / 10);
+    out[1] = (char)('0' + h % 10);
+    out[2] = ':';
+    out[3] = (char)('0' + m / 10);
+    out[4] = (char)('0' + m % 10);
+    out[5] = ':';
+    out[6] = (char)('0' + s / 10);
+    out[7] = (char)('0' + s % 10);
+    out[8] = 0;
 }
 
 static int imin(int a, int b) { return a < b ? a : b; }
@@ -372,21 +402,10 @@ static void paint_panel(const struct rect *clip) {
         }
         text_px(canvas, (int)sw, (int)sh, r.x + 3, 3, t, tl, C_PANELTEXT, clip);
     }
-    /* uptime as hh:mm:ss (the kernel has no wall clock) */
+    /* the clock of the panel: the time of day, or the uptime where the clock
+     * was never told */
     char ub[9];
-    uint64_t s = now_ms() / 1000;
-    unsigned h = (unsigned)((s / 3600) % 100);
-    unsigned m = (unsigned)((s / 60) % 60);
-    unsigned ss = (unsigned)(s % 60);
-    ub[0] = (char)('0' + h / 10);
-    ub[1] = (char)('0' + h % 10);
-    ub[2] = ':';
-    ub[3] = (char)('0' + m / 10);
-    ub[4] = (char)('0' + m % 10);
-    ub[5] = ':';
-    ub[6] = (char)('0' + ss / 10);
-    ub[7] = (char)('0' + ss % 10);
-    ub[8] = 0;
+    clock_text(ub);
     text_px(canvas, (int)sw, (int)sh, (int)sw - 72, 3, ub, 8, C_PANELTEXT, clip);
 }
 
@@ -1671,11 +1690,17 @@ static void event_loop(void) {
             rep_deadline = now + 33;
         }
 
-        /* panel clock */
+        /* panel clock: looked at once a second, and drawn again when what it
+         * says changed, at the turn of a second or after the time was set */
         int sec = (int)(now / 1000);
         if (sec != last_sec) {
             last_sec = sec;
-            dirty_add((int)sw - 74, 0, 74, PANEL_H);
+            char ct[9];
+            clock_text(ct);
+            if (strcmp(ct, last_clock) != 0) {
+                strcpy(last_clock, ct);
+                dirty_add((int)sw - 74, 0, 74, PANEL_H);
+            }
         }
 
         /* windows the client refused to close */
