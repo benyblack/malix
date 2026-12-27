@@ -20,6 +20,16 @@ sha256.  Started on such a disk with --kernel as well, it falls back on that
 at a reboot and says why; with no --kernel it refuses to start.  In the end
 the disk alone, with no --kernel, boots the machine.
 
+Then a disk with the system on it, as make system makes it: the tree of the
+image as files of the disk, and the kernel in /boot.  The window boots it by
+itself, tells the kernel that the disk is the root (root=vblk0), and a file
+made under /root is still there when the machine comes back from a reboot.
+On it make -C /src install puts the image Malix built in /boot and keeps the
+one before as malix.old.img, and the machine comes back in what Malix built.
+And where the kernel in /boot is not whole, under the sum of another or under
+no sum, the window boots the one before and says why; with none before, it
+refuses to start.
+
 Requires macOS on Apple Silicon, and Docker for mke2fs.
 
 Runs on the host:  make test-vm-install
@@ -39,7 +49,11 @@ import tempfile
 import time
 import tty
 
-DOCKER_IMAGE = "malix-dev"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import install as installer  # noqa: E402
+
+# the image of the build container, for mke2fs; MALIX_DOCKER_IMAGE names another
+DOCKER_IMAGE = os.environ.get("MALIX_DOCKER_IMAGE", "malix-dev")
 NAMES = ["malix.img", "malix.elf", "initrd.tar", "malix.map"]
 # the Apple Silicon board, as selfhost/Makefile takes it on its command line
 BOARD = ["BOARD_FLAGS=-DBOARD_APPLEVZ=1", "KERNEL_BASE=0x70000000"]
@@ -102,11 +116,15 @@ class VmSession:
             raise AssertionError(f"Kernel panic during {cmd!r}:\n{out[-3000:]}")
         return out
 
-    def start(self) -> dict:
+    def start(self, root_on_disk: bool = False) -> dict:
         """the machine coming up: what the window says it booted"""
         out = self.read_until("malix:/# ", timeout=20.0)
         assert "[KERNEL PANIC]" not in out, f"Kernel panic during boot:\n{out[-3000:]}"
-        assert "[ext2] mounted /disk" in out, f"The disk was not mounted:\n{out[-3000:]}"
+        if root_on_disk:
+            assert "[ext2] mounted / from vblk0" in out and "[vfs]  the root is on the disk" in out, \
+                f"The disk was not taken as the root:\n{out[-3000:]}"
+        else:
+            assert "[ext2] mounted /disk" in out, f"The disk was not mounted:\n{out[-3000:]}"
         return boot_said(out)
 
     def build(self) -> str:
@@ -121,13 +139,22 @@ class VmSession:
         compiled = len(re.findall(r"^\[mcc\] compiled ", out, re.M))
         return "%d compiles and links in %.1f s" % (compiled, took)
 
-    def install(self) -> None:
-        """make install: the image on the disk, its sha256 beside it"""
+    def install(self, where: str = "/disk", keeps: bool = False) -> None:
+        """make install: the image under WHERE, written under another name first
+        and given its own when its sum is written, the one there before moved to
+        malix.old.img where there is one (KEEPS)"""
         out = self.run(INSTALL, timeout=BUILD_TIMEOUT)
-        for needle in ("make: Entering directory '/src'", "cp out/malix.img /disk/malix.img",
-                       "sha256sum -o /disk/malix.img.sha256 out/malix.img",
+        for needle in ("make: Entering directory '/src'",
+                       f"cp out/malix.img {where}/malix.new.img",
+                       f"sha256sum -o {where}/malix.new.img.sha256 {where}/malix.new.img",
+                       f"mv {where}/malix.new.img {where}/malix.img",
+                       f"mv {where}/malix.new.img.sha256 {where}/malix.img.sha256",
                        "make: Leaving directory '/src'"):
             assert needle in out, f"{needle!r} is missing from what make said:\n{out[-4000:]}"
+        if keeps:
+            for needle in (f"mv {where}/malix.img {where}/malix.old.img",
+                           f"mv {where}/malix.img.sha256 {where}/malix.old.img.sha256"):
+                assert needle in out, f"{needle!r} is missing from what make said:\n{out[-4000:]}"
         assert "make: ***" not in out, f"make install failed:\n{out[-4000:]}"
 
     def hashes(self) -> list[str]:
@@ -206,10 +233,10 @@ def digest(path: str) -> str:
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
-def new_disk(path: str, stage: str = None) -> None:
-    """an empty ext2 disk at PATH, made from the directory STAGE when given"""
+def new_disk(path: str, stage: str = None, size_mib: int = 64) -> None:
+    """an empty ext2 disk at PATH, of SIZE_MIB, made from the directory STAGE when given"""
     with open(path, "wb") as f:
-        f.truncate(64 * 1024 * 1024)
+        f.truncate(size_mib * 1024 * 1024)
     args = ["mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q"]
     if stage:
         args += ["-d", "/work/" + os.path.relpath(stage, os.path.dirname(path))]
@@ -288,7 +315,8 @@ def main() -> int:
         sess.install()
         print("[pass] make -C /src install: the image Malix built is copied to /disk/malix.img, "
               "and its sha256 written beside it")
-        assert ("%s  out/malix.img" % want_image) in sess.run("cat /disk/malix.img.sha256")
+        # the line names the copy make install summed, under the name it was written first
+        assert ("%s  /disk/malix.new.img" % want_image) in sess.run("cat /disk/malix.img.sha256")
         got = [line for line in sess.run("sha256sum /disk/malix.img").splitlines()
                if HASH_LINE.match(line)]
         assert got == ["%s  /disk/malix.img" % want_image], got
@@ -317,7 +345,11 @@ def main() -> int:
                                + "\n--- built the first time ---\n" + "\n".join(want))
         print("[pass] the fixed point: the bytes are the same again, malix.img, malix.elf, "
               "initrd.tar and malix.map")
-        sess.install()
+        sess.install(keeps=True)
+        kept = sess.run("cat /disk/malix.old.img.sha256")
+        assert ("%s  /disk/malix.new.img" % want_image) in kept, \
+            "the image installed before is not kept as malix.old.img under its own sum:\n" + kept
+        print("[pass] installed again: the image of before is kept as malix.old.img with its sum")
         said = sess.reboot(3)
         assert said == {"boot": 3, "kernel": "/malix.img from the disk %s" % disk,
                         "sha256": want_image, "bytes": want_bytes}, said
@@ -411,6 +443,101 @@ def main() -> int:
         sess = None
         print("[pass] with a window, a reboot puts the machine that came back in the same view: "
               "make vm-disk-gui's window survives an install")
+
+        # --- a disk with the system on it: the disk is the root, and what is
+        # made in the machine is kept
+        print("[test-vm-install] A disk with the system on it, as make system makes it...")
+        elf = os.path.join(repo_root, "build-applevz", "malix.elf")
+        system_dir = os.path.join(workdir, "system")
+        files = installer.stage_tree(os.path.join(system_dir, "stage"), elf, image)
+        system = os.path.join(system_dir, "system.img")
+        new_disk(system, os.path.join(system_dir, "stage"), 128)
+        sess = VmSession(launcher, None, system)
+        said = sess.start(root_on_disk=True)
+        assert said == {"boot": 1, "kernel": f"/boot/malix.img from the disk {system}",
+                        "sha256": digest(image), "bytes": os.path.getsize(image)}, said
+        print(f"[pass] the window boots a system disk by itself: the kernel in its /boot, "
+              f"with {files} files of the tree around it")
+        out = sess.run("cat /proc/cmdline")
+        assert "root=vblk0" in out, f"The window did not tell the kernel that the disk is the root:\n{out}"
+        out = sess.run("ls /")
+        for name in ("boot/", "root/", "bin/", "src/"):
+            assert name in out, f"{name} is not in the root of the system disk:\n{out}"
+        print("[pass] the disk is the root: the window gives the kernel root=vblk0, and / is the tree of the disk")
+        sess.run("echo kept in the window > /root/note")
+        said = sess.reboot(2)
+        assert said["boot"] == 2 and said["kernel"] == f"/boot/malix.img from the disk {system}", said
+        out = sess.run("cat /root/note")
+        assert "kept in the window" in out, f"What was made under /root is not there after the reboot:\n{out}"
+        print("[pass] a file made under /root is still there when the machine comes back from the disk")
+        print(f"[pass] {sess.build()}: on the system disk, make -C /src built all of Malix", flush=True)
+        sess.install("/boot", keeps=True)
+        out = sess.run("ls /boot")
+        for name in ("malix.img", "malix.img.sha256", "malix.old.img", "malix.old.img.sha256"):
+            assert name in out, f"{name} is not in /boot after make install:\n{out}"
+        out = sess.run("cat /boot/malix.old.img.sha256")
+        assert ("%s  malix.img" % digest(image)) in out, \
+            "the image the disk was made with is not kept as malix.old.img under its own sum:\n" + out
+        print("[pass] make -C /src install on the system puts the image in /boot and keeps the one "
+              "before as malix.old.img, under the sum it was made with")
+        said = sess.reboot(3)
+        assert said == {"boot": 3, "kernel": f"/boot/malix.img from the disk {system}",
+                        "sha256": want_image, "bytes": want_bytes}, said
+        out = sess.run("cat /root/note")
+        assert "kept in the window" in out, f"What was kept is not there in the kernel Malix built:\n{out}"
+        print("[pass] the machine comes back from the disk in the kernel Malix built, and what was "
+              "kept is there")
+        sess.poweroff()
+        sess.close()
+        sess = None
+
+        # --- a system disk whose kernel in /boot is not whole: the one before
+        # is taken, and it is said; with none before, the disk is refused
+        def system_disk_torn(name: str, tear, keep_old: bool = True) -> str:
+            """a system disk whose /boot/malix.img TEAR left not whole: under the
+            sum of another, or under no sum.  The kernel of the disk as made is
+            kept as malix.old.img where KEEP_OLD"""
+            d = os.path.join(workdir, name)
+            stage = os.path.join(d, "stage")
+            installer.stage_tree(stage, elf, image)
+            boot = os.path.join(stage, "boot")
+            if keep_old:
+                os.rename(os.path.join(boot, "malix.img"), os.path.join(boot, "malix.old.img"))
+                os.rename(os.path.join(boot, "malix.img.sha256"),
+                          os.path.join(boot, "malix.old.img.sha256"))
+            shutil.copyfile(image, os.path.join(boot, "malix.img"))  # the new one, whole
+            tear(boot)
+            img = os.path.join(d, "system.img")
+            new_disk(img, stage, 128)
+            return img
+
+        def under_another_sum(boot):
+            with open(os.path.join(boot, "malix.img.sha256"), "w") as f:
+                f.write("%s  malix.img\n" % ("0" * 64))
+
+        def under_no_sum(boot):
+            pass  # no sum was left beside the name
+
+        for tear, why in ((under_another_sum, "does not agree with /boot/malix.img.sha256"),
+                          (under_no_sum, "/boot/malix.img on it has no sha256")):
+            img = system_disk_torn("torn-" + why.split()[0], tear)
+            print(f"[test-vm-install] A system disk whose kernel is not whole: {why}...")
+            sess = VmSession(launcher, None, img)
+            said = sess.start(root_on_disk=True)
+            assert said["kernel"] == f"/boot/malix.old.img from the disk {img}" \
+                and said["sha256"] == digest(image), said
+            out = "".join(sess.transcript)
+            assert "malix-vm: /boot/malix.old.img is taken" in out and why in out, out[-3000:]
+            sess.poweroff()
+            sess.close()
+            sess = None
+            print(f"[pass] a system disk whose kernel is not whole ({why}): the window boots the one "
+                  "before, and says why")
+        img = system_disk_torn("torn-none", under_another_sum, keep_old=False)
+        said = refused(launcher, img)
+        assert "does not agree with /boot/malix.img.sha256" in said, said
+        print("[pass] a system disk whose only kernel is not whole is refused before any machine "
+              "starts, and the reason is said")
 
         print("\nMalix installs itself and boots from its disk: all tests passed!")
         return 0

@@ -165,6 +165,10 @@ struct inode *fs_resolve(struct inode *cwd, const char *path);
 struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path);
 ssize_t       fs_readlink(struct inode *in, char *buf, size_t bufsz);
 struct vfs_mount *vfs_get_mount(const char *mountpoint);
+int vfs_register_ram(const char *mountpoint);
+int vfs_unregister_mount(const char *mountpoint);
+bool fs_boot_root(void);
+struct inode *fs_start_root(void);
 int           fs_get_path(struct inode *dir, char *buf, size_t size);
 
 /* MODE is what a new file gets, the permission bits: MODE_FILE or MODE_DIR

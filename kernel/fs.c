@@ -26,6 +26,7 @@ static struct file      files[MAX_FILES];
 static struct pipe      pipes[MAX_PIPES];
 static struct vfs_mount mounts[MAX_MOUNTS];
 static struct inode    *root_inode;
+static struct inode    *start_root; /* where a process starts: the root of the disk, where the root is on it */
 static uint32_t         next_ino = 1;
 
 static char *kstrdup(const char *s) {
@@ -657,6 +658,15 @@ static struct vfs_mount *vfs_find_mount(const char *canon, const char **rel_out)
     return best;
 }
 
+/* The filesystem a path is on, where one answers: the mount found above, where
+ * it has one.  A place of the tree in RAM is a mount with none, and is NULL
+ * here: what is under it is the tree's own directory of that name, over a root
+ * on the disk, and goes as every path of the tree in RAM does. */
+static struct vfs_mount *fs_mount_of(const char *canon, const char **rel_out) {
+    struct vfs_mount *mnt = vfs_find_mount(canon, rel_out);
+    return (mnt && mnt->ops) ? mnt : NULL;
+}
+
 static struct inode *attach_mount_inode_locked(struct vfs_mount *mnt, const char *rel, struct inode *in) {
     if (!in) {
         return NULL;
@@ -843,7 +853,7 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path, int dep
     }
 
     const char *rel = "";
-    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
         if (!mnt->ops || !mnt->ops->lookup) {
             return NULL;
@@ -896,7 +906,7 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
         return NULL;
     }
     const char *rel = "";
-    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
         /* a mounted file system's lookup follows nothing, and ext2 keeps a
          * link as the file the disk was made of it */
@@ -1031,20 +1041,13 @@ static struct inode *mkdir_p(const char *path) {
     return cur;
 }
 
-int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data) {
-    if (!mountpoint || !ops || mountpoint[0] != '/') {
-        return -EINVAL;
-    }
-    acquire_sleep(&fs_lock);
-    char norm[PATH_MAX];
-    if (vfs_normalize_path_locked(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
-        release_sleep(&fs_lock);
-        return -EINVAL;
-    }
-
+/* One entry of the table for NORM, which is made to exist in the tree in RAM
+ * where it is not the root, so that ls / of the tree shows it.  OPS is the
+ * filesystem that answers there, or NULL for a place of the tree in RAM.
+ * (fs_lock held.) */
+static int mount_add_locked(const char *norm, const struct vfs_ops *ops, void *fs_data) {
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (mounts[i].active && strcmp(mounts[i].mountpoint, norm) == 0) {
-            release_sleep(&fs_lock);
             return -EEXIST;
         }
     }
@@ -1057,11 +1060,9 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
         }
     }
     if (slot < 0) {
-        release_sleep(&fs_lock);
         return -ENOSPC;
     }
 
-    /* Ensure mountpoint directory exists in ramfs so ls / shows it */
     if (strcmp(norm, "/") != 0) {
         mkdir_p(norm + 1);
     }
@@ -1071,10 +1072,107 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
     mounts[slot].ops = ops;
     mounts[slot].fs_data = fs_data;
     mounts[slot].active = true;
+    return 0;
+}
+
+int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *fs_data) {
+    if (!mountpoint || !ops || mountpoint[0] != '/') {
+        return -EINVAL;
+    }
+    acquire_sleep(&fs_lock);
+    char norm[PATH_MAX];
+    if (vfs_normalize_path_locked(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
+        release_sleep(&fs_lock);
+        return -EINVAL;
+    }
+
+    int rc = mount_add_locked(norm, ops, fs_data);
     release_sleep(&fs_lock);
+    if (rc < 0) {
+        return rc;
+    }
 
     kprintf("[vfs]  mounted %s at %s\n", ops->name ? ops->name : "fs", norm);
     return 0;
+}
+
+/* A place of the tree in RAM over a root on the disk: MOUNTPOINT is what the
+ * tree in the image has under that name, and the disk has no say there.  Its
+ * mountpoint is the longer, so it is found before the root's, and it answers
+ * as no filesystem: every path under it goes as a path of the tree in RAM. */
+int vfs_register_ram(const char *mountpoint) {
+    if (!mountpoint || mountpoint[0] != '/' || strcmp(mountpoint, "/") == 0) {
+        return -EINVAL;
+    }
+    acquire_sleep(&fs_lock);
+    char norm[PATH_MAX];
+    if (vfs_normalize_path_locked(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
+        release_sleep(&fs_lock);
+        return -EINVAL;
+    }
+    int rc = mount_add_locked(norm, NULL, NULL);
+    release_sleep(&fs_lock);
+    return rc;
+}
+
+/* The mount at MOUNTPOINT is gone: no path goes to it from here on.  What it
+ * holds is let go of by what held it.  Called at the boot, where a root on the
+ * disk turns out to be none to boot from. */
+int vfs_unregister_mount(const char *mountpoint) {
+    if (!mountpoint || mountpoint[0] != '/') {
+        return -EINVAL;
+    }
+    acquire_sleep(&fs_lock);
+    char norm[PATH_MAX];
+    if (vfs_normalize_path_locked(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
+        release_sleep(&fs_lock);
+        return -EINVAL;
+    }
+    int rc = -ENOENT;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].active && strcmp(mounts[i].mountpoint, norm) == 0) {
+            mounts[i].active = false;
+            mounts[i].ops = NULL;
+            mounts[i].fs_data = NULL;
+            rc = 0;
+            break;
+        }
+    }
+    release_sleep(&fs_lock);
+    return rc;
+}
+
+/* Said once the mounts are made, and before the first process: whether the
+ * root is where it was wanted.  With no filesystem at /, the tree in the
+ * image is the root, as it always was.  With one, the disk must have
+ * /bin/init, or it is no root to boot from: the mount is taken away, and the
+ * caller boots the tree in the image, with the disk at /disk.  Where the root
+ * stays on the disk, /dev and /tmp are the tree in RAM's over it, and a
+ * process starts in the root of the disk. */
+bool fs_boot_root(void) {
+    struct vfs_mount *mnt = vfs_get_mount("/");
+    if (!mnt || !mnt->ops) {
+        return true;
+    }
+    struct inode *init = fs_resolve(NULL, "/bin/init");
+    bool to_boot = init && init->type == FT_FILE && init->size > 0;
+    if (init) {
+        fs_inode_put(init);
+    }
+    if (!to_boot) {
+        vfs_unregister_mount("/");
+        kprintf("[vfs]  the root on the disk has no /bin/init: the tree in the image is booted\n");
+        return false;
+    }
+    vfs_register_ram("/dev");
+    vfs_register_ram("/tmp");
+    start_root = fs_resolve(NULL, "/");
+    kprintf("[vfs]  the root is on the disk, and /dev and /tmp are the tree in RAM\n");
+    return true;
+}
+
+struct inode *fs_start_root(void) {
+    return start_root ? start_root : root_inode;
 }
 
 int vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor) {
@@ -1635,7 +1733,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
 
     uint32_t acc = flags & O_ACCMODE;
     const char *rel = "";
-    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     struct inode *in = NULL;
 
     if (mnt) {
@@ -2214,7 +2312,7 @@ static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_
     }
 
     const char *rel = "";
-    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
         if (rel[0] == '\0') {
             release_sleep(&fs_lock);
@@ -2356,7 +2454,7 @@ int fs_unlink(struct inode *cwd, const char *path) {
     }
 
     const char *rel = "";
-    struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
+    struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
         if (rel[0] == '\0') {
             release_sleep(&fs_lock);
@@ -2487,7 +2585,7 @@ int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
         release_sleep(&fs_lock);
         return -EINVAL;
     }
-    if (vfs_find_mount(canon, NULL)) {
+    if (fs_mount_of(canon, NULL)) {
         release_sleep(&fs_lock);
         return -EPERM; /* persistent mounts do not support symlinks yet */
     }
@@ -2581,8 +2679,8 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
 
     const char *rel_old = "";
     const char *rel_new = "";
-    struct vfs_mount *mnt_old = vfs_find_mount(canon_old, &rel_old);
-    struct vfs_mount *mnt_new = vfs_find_mount(canon_new, &rel_new);
+    struct vfs_mount *mnt_old = fs_mount_of(canon_old, &rel_old);
+    struct vfs_mount *mnt_new = fs_mount_of(canon_new, &rel_new);
     if (mnt_old != NULL || mnt_new != NULL) {
         if (mnt_old != mnt_new) {
             release_sleep(&fs_lock);

@@ -606,6 +606,17 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = fs_unlink(proc_get_cwd(p), path);
         break;
     }
+    case SYS_RENAME: {
+        char old[PATH_MAX];
+        char new[PATH_MAX];
+        if (copy_str_from_user(p, old, a0, sizeof(old)) < 0 ||
+            copy_str_from_user(p, new, a1, sizeof(new)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = fs_rename(proc_get_cwd(p), old, proc_get_cwd(p), new);
+        break;
+    }
 
     case SYS_CHDIR: {
         char path[PATH_MAX];

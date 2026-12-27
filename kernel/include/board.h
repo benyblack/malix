@@ -190,6 +190,11 @@ struct board {
 
 extern struct board g_board;
 
+/* The value the boot command line gives a word, NAME=VALUE, with NAME the word
+ * and its equals sign: copied into OUT as far as MAX holds it.  False where the
+ * command line has no such word, or where MAX does not hold its value. */
+bool cmdline_value(const char *name, char *out, size_t max);
+
 void board_init_defaults(struct board *b);
 void board_apply_fdt(struct board *b, const struct fdt_board_info *bi);
 

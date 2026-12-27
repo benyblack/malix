@@ -87,6 +87,10 @@ int unlink(const char *path) {
     return (int)__malix_syscall(SYS_UNLINK, (uint64_t)path, 0, 0, 0);
 }
 
+int rename(const char *oldpath, const char *newpath) {
+    return (int)__malix_syscall(SYS_RENAME, (uint64_t)oldpath, (uint64_t)newpath, 0, 0);
+}
+
 int chdir(const char *path) {
     return (int)__malix_syscall(SYS_CHDIR, (uint64_t)path, 0, 0, 0);
 }

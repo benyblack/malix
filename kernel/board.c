@@ -156,3 +156,27 @@ void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
         }
     }
 }
+
+bool cmdline_value(const char *name, char *out, size_t max) {
+    const char *s = g_board.cmdline;
+    size_t nlen = strlen(name);
+    while (*s != '\0') {
+        while (*s == ' ') {
+            s++;
+        }
+        const char *start = s;
+        while (*s != '\0' && *s != ' ') {
+            s++;
+        }
+        if ((size_t)(s - start) > nlen && strncmp(start, name, nlen) == 0) {
+            size_t len = (size_t)(s - start) - nlen;
+            if (len >= max) {
+                return false;
+            }
+            memcpy(out, start + nlen, len);
+            out[len] = '\0';
+            return true;
+        }
+    }
+    return false;
+}

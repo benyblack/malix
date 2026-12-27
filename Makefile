@@ -175,7 +175,7 @@ GUI_LIB_OBJS := \
 # to move what is built and to tell whether two builds are the same
 BUILD_TOOLS := make tar cp sha256sum
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime date ntpdate poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest netstress desktop gterm gfile gmon gstall \
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime date ntpdate poweroff reboot mv t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest netstress desktop gterm gfile gmon gstall \
              $(BUILD_TOOLS)
 GUI_PROGS  := desktop gterm gfile gmon gstall
 USER_BINS  := $(addprefix $(GCC_DIR)/rootfs/bin/,$(USER_PROGS))
@@ -381,6 +381,15 @@ test-fifo: build
 test-rtc: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-rtc
 
+# The system on a disk: the disk is the root (root=vblk0), and /dev and /tmp
+# the tree in RAM; a file made under /root is there when the machine is
+# started again from the disk, and what was left in /tmp is not; the system
+# builds itself on itself and installs the image to /boot, keeping the one
+# before; that image is read from the disk on the host and booted from it;
+# and the way back: a disk with no /bin/init, and a root= naming no disk
+test-system: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-system
+
 # No call keeps a page of the kernel's: each kind of call made thousands of
 # times over, and the free pages the same after as before
 test-leaks: build
@@ -493,6 +502,15 @@ sdcard: raspi4b
 applevz:
 	$(MAKE) BOARD=applevz build
 
+# A disk with the system on it: the tree the image carries, as files of an
+# ext2 disk, and the image in its /boot.  The window boots it as it is, the
+# disk being the root of what it boots, and what is made in it is kept
+vm-system: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz system
+
+vm-system-gui: vm-system vm-build
+	./build/malix-vm --disk build-applevz/malix-system.img --cpus 4 --mem 128 --net --gui
+
 vm-build: applevz
 	@if [ "$(HOST_OS)" = "Darwin" ]; then $(MAKE) -C tools/malix-vm; else echo "Note: tools/malix-vm requires macOS host"; fi
 
@@ -508,6 +526,14 @@ vm-disk: applevz
 vm-disk-gui: vm-disk
 	$(MAKE) -C tools/malix-vm
 	./build/malix-vm --disk build-applevz/malix.disk --cpus 4 --mem 128 --net --gui
+
+# The system on a disk, build/malix-system.img: the tree the image carries,
+# read out of the image itself, and the image in its /boot with its sha256.
+# Booted with root=vblk0 (make vm-system-gui does it on a Mac; under QEMU,
+# -append root=vblk0) the disk is the root, and what is made on the machine
+# is kept there
+system: build
+	python3 scripts/install.py $(KERNEL_ELF) $(KERNEL_IMG) $(BUILD_DIR)/malix-system.img
 
 test-vm:
 	python3 scripts/test_vm.py
@@ -627,6 +653,15 @@ test-leaks: $(KERNEL_ELF)
 # on the command line, which makes init ask at the boot
 test-rtc: $(KERNEL_ELF)
 	python3 scripts/test_rtc.py $(KERNEL_ELF)
+
+# A disk is made with the tree the kernel under test carries, read out of its
+# ELF between the two symbols the kernel unpacks from, so that it is the
+# system of that very image on whichever of the three builds; it is booted
+# with root=vblk0 twice, make -C /src install runs on it, the image it put in
+# /boot is read back with debugfs and booted, and two disks that are no root
+# are booted for the way back
+test-system: $(KERNEL_ELF) $(KERNEL_IMG)
+	python3 scripts/test_system.py $(KERNEL_ELF) $(KERNEL_IMG)
 
 # The desktop under a build on four CPUs: GNU make -j4 with Debian's gcc has
 # all four, and meanwhile keys, pointer moves and clicks go into the desktop,
@@ -759,7 +794,7 @@ test-sdcard: sdcard
 # (.github/workflows/ci.yml) runs jobs of similar length side by side
 TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
                     test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals test-race test-slowdisk \
-                    test-desktop-load test-fifo test-leaks test-rtc
+                    test-desktop-load test-fifo test-leaks test-rtc test-system
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
                     test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard
@@ -936,7 +971,7 @@ $(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 # not among them.
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
-                test-python test-image test-fifo test-leaks test-rtc
+                test-python test-image test-fifo test-leaks test-rtc test-system
 
 # The reference is built first and told from the default image: it is gcc
 # that makes it, and it is never the same file

@@ -197,8 +197,9 @@ private func validateFileURL(path: String, label: String) -> URL {
 // runs is on record.
 private struct KernelImage {
     enum Source {
-        case file(URL)       // a --kernel file, handed to the boot loader as it is
-        case disk(String)    // /malix.img on the disk at that path
+        case file(URL)                     // a --kernel file, handed to the boot loader as it is
+        case disk(String)                  // /malix.img on the disk at that path, which carries no system
+        case system(String, path: String)  // a kernel at that path on a disk which is the root of a system
     }
 
     let data: Data
@@ -208,7 +209,16 @@ private struct KernelImage {
         switch source {
         case .file(let url): return url.path
         case .disk(let disk): return "/malix.img from the disk \(disk)"
+        case .system(let disk, let path): return "\(path) from the disk \(disk)"
         }
+    }
+
+    // A system disk is the root of what it boots: the kernel is told to take it as /
+    var rootIsTheDisk: Bool {
+        if case .system = source {
+            return true
+        }
+        return false
     }
 
     var sha256: String {
@@ -269,11 +279,16 @@ private func kernelImage(fileAt url: URL) throws -> KernelImage {
     try kernelImage(from: Data(contentsOf: url), source: .file(url))
 }
 
-// The kernel on the first disk, where make install puts it on Malix: the
-// image at /malix.img and its sha256 at /malix.img.sha256.  Both, and in
-// agreement, or there is none.  An install cut short leaves an image under
-// the sum of the one before it, or under no sum at all, and a kernel that is
-// not whole is never booted.
+// The kernel on the first disk, where make install puts it on Malix.  Three
+// names are looked at, in this order: /boot/malix.img, the kernel of a disk
+// which is the system itself, and its own root when it boots; /boot/malix.old.img,
+// the one before it, which make install keeps for where the new one is not
+// whole; and /malix.img, the kernel of a disk which carries a kernel and
+// nothing else, for a machine whose root is the tree in the image.  Each with
+// its sha256 beside it: both, and in agreement, or it is passed over, and the
+// reasons are said where another is taken in its place.  An install cut short
+// leaves an image under the sum of the one before it, or under no sum at all,
+// and a kernel that is not whole is never booted.
 private func kernelOnDisk(_ diskPath: String) throws -> KernelImage {
     let volume: Ext2Volume
     do {
@@ -281,23 +296,58 @@ private func kernelOnDisk(_ diskPath: String) throws -> KernelImage {
     } catch {
         throw KernelError.noKernelOnDisk("\(diskPath): \(error)")
     }
-    do {
-        let sumFile = try volume.readFile("/malix.img.sha256")
+    let lookedAt: [(path: String, source: KernelImage.Source)] = [
+        ("/boot/malix.img", .system(diskPath, path: "/boot/malix.img")),
+        ("/boot/malix.old.img", .system(diskPath, path: "/boot/malix.old.img")),
+        ("/malix.img", .disk(diskPath)),
+    ]
+    var passedOver: [String] = []
+    for candidate in lookedAt {
+        let sumPath = candidate.path + ".sha256"
+        let sumFile: Data
+        do {
+            sumFile = try volume.readFile(sumPath)
+        } catch Ext2Error.notFound(_) {
+            do {
+                _ = try volume.readFile(candidate.path)
+                passedOver.append("\(candidate.path) on it has no sha256, as after an install cut short")
+            } catch Ext2Error.notFound(_) {
+                // nothing is installed under that name
+            } catch let error as Ext2Error {
+                passedOver.append("\(candidate.path) on it: \(error)")
+            }
+            continue
+        } catch let error as Ext2Error {
+            passedOver.append("\(error)")
+            continue
+        }
         let firstWord = String(decoding: sumFile.prefix(128), as: UTF8.self)
             .split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" }).first
         guard let sum = firstWord?.lowercased(), sum.count == 64,
               sum.allSatisfy({ $0.isHexDigit }) else {
-            throw KernelError.noKernelOnDisk("/malix.img.sha256 on it holds no sha256")
+            passedOver.append("\(sumPath) on it holds no sha256")
+            continue
         }
-        let image = try kernelImage(from: volume.readFile("/malix.img"), source: .disk(diskPath))
-        guard image.sha256 == sum else {
-            throw KernelError.noKernelOnDisk("/malix.img on it does not agree with "
-                                             + "/malix.img.sha256, as after an install cut short")
+        do {
+            let image = try kernelImage(from: volume.readFile(candidate.path), source: candidate.source)
+            guard image.sha256 == sum else {
+                passedOver.append("\(candidate.path) on it does not agree with \(sumPath), "
+                                  + "as after an install cut short")
+                continue
+            }
+            if !passedOver.isEmpty {
+                writeStderr("malix-vm: \(candidate.path) is taken: \(passedOver.joined(separator: "; "))\n")
+            }
+            return image
+        } catch let error as Ext2Error {
+            passedOver.append("\(error)")
+        } catch let error as KernelError {
+            passedOver.append("\(error)")
         }
-        return image
-    } catch let error as Ext2Error {
-        throw KernelError.noKernelOnDisk("\(diskPath): \(error)")
     }
+    throw KernelError.noKernelOnDisk(passedOver.isEmpty
+        ? "\(diskPath): there is no /malix.img.sha256 on it"
+        : "\(diskPath): " + passedOver.joined(separator: "; "))
 }
 
 // The kernel a boot takes.  At launch an explicit --kernel is booted and the
@@ -784,10 +834,11 @@ private final class MachineController {
             switch image.source {
             case .file(let url):
                 kernelURL = url
-            case .disk:
+            case .disk, .system:
                 kernelURL = try writeKernelFile(image)
             }
-            let configuration = try buildConfiguration(from: options, kernel: kernelURL, console: console)
+            let configuration = try buildConfiguration(from: options, kernel: kernelURL, console: console,
+                                                        rootOnDisk: image.rootIsTheDisk)
             let started = VZVirtualMachine(configuration: configuration, queue: .main)
             let watcher = VMDelegate(controller: self)
             started.delegate = watcher
@@ -881,7 +932,7 @@ private func takeKernelFilesAway() {
 // MARK: - VM Configuration
 
 private func buildConfiguration(from options: Options, kernel kernelURL: URL,
-                                console: ConsoleRelay) throws -> VZVirtualMachineConfiguration {
+                                console: ConsoleRelay, rootOnDisk: Bool) throws -> VZVirtualMachineConfiguration {
     let bootLoader = VZLinuxBootLoader(kernelURL: kernelURL)
     // An image has no time of its own in it: the kernel's clock counts from
     // epoch=<seconds> on the command line, so the machine is given the time
@@ -890,6 +941,12 @@ private func buildConfiguration(from options: Options, kernel kernelURL: URL,
     var commandLine = options.cmdline
     if !commandLine.split(separator: " ").contains(where: { $0.hasPrefix("epoch=") }) {
         commandLine += " epoch=\(Int(Date().timeIntervalSince1970))"
+    }
+    // A system disk is the root of the system it boots: the kernel is told to
+    // take the first disk as /, where the tree is.  A command line that names
+    // a root of its own keeps it.
+    if rootOnDisk && !commandLine.split(separator: " ").contains(where: { $0.hasPrefix("root=") }) {
+        commandLine += " root=vblk0"
     }
     bootLoader.commandLine = commandLine
 
