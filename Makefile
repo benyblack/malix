@@ -493,6 +493,15 @@ sdcard: raspi4b
 applevz:
 	$(MAKE) BOARD=applevz build
 
+# A disk with the system on it: the tree the image carries, as files of an
+# ext2 disk, and the image in its /boot.  The window boots it as it is, the
+# disk being the root of what it boots, and what is made in it is kept
+vm-system: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz system
+
+vm-system-gui: vm-system vm-build
+	./build/malix-vm --disk build-applevz/malix-system.img --cpus 4 --mem 128 --net --gui
+
 vm-build: applevz
 	@if [ "$(HOST_OS)" = "Darwin" ]; then $(MAKE) -C tools/malix-vm; else echo "Note: tools/malix-vm requires macOS host"; fi
 
@@ -508,6 +517,14 @@ vm-disk: applevz
 vm-disk-gui: vm-disk
 	$(MAKE) -C tools/malix-vm
 	./build/malix-vm --disk build-applevz/malix.disk --cpus 4 --mem 128 --net --gui
+
+# The system on a disk, build/malix-system.img: the tree the image carries,
+# read out of the image itself, and the image in its /boot with its sha256.
+# Booted with root=vblk0 (make vm-system-gui does it on a Mac; under QEMU,
+# -append root=vblk0) the disk is the root, and what is made on the machine
+# is kept there
+system: build
+	python3 scripts/install.py $(KERNEL_ELF) $(KERNEL_IMG) $(BUILD_DIR)/malix-system.img
 
 test-vm:
 	python3 scripts/test_vm.py
