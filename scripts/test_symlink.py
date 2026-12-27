@@ -253,7 +253,7 @@ def main() -> int:
         print("[test-symlink] Boot 3, a system disk: a link in its tree, built into the next image...", flush=True)
         system = os.path.join(work, "system.img")
         installer.make_disk(elf, img, system, SIZE_MIB)
-        sess, out = boot(elf, system, "root=vblk0", 256)
+        sess, out = boot(elf, system, "root=vblk0p1", 256)
         check("[vfs]  the root is on the disk" in out, "the system disk is the root", out[-800:])
         sess.run("ln -s ../etc/motd /src/etc/motdlink; ln -s /etc/motd /root/abs")
         out = said(sess.run("ls -l /src/etc/motdlink; cat /src/etc/motdlink; cat /root/abs"))
@@ -267,7 +267,10 @@ def main() -> int:
         sess.close()
         sess = None
         built = os.path.join(work, "built.img")
-        rc, o, _ = dt.run(["debugfs", "-R", f"dump /boot/malix.img {built}", system])
+        # the filesystem of the partition as a file of its own: debugfs reads one from its first byte
+        partition = os.path.join(work, "partition.img")
+        installer.partition_image(system, partition)
+        rc, o, _ = dt.run(["debugfs", "-R", f"dump /boot/malix.img {built}", partition])
         with open(built, "rb") as f:
             on_host = hashlib.sha256(f.read()).hexdigest()
         check(rc == 0 and on_host == built_sum, "the image built is read from the disk whole")

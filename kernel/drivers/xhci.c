@@ -197,6 +197,7 @@ struct xhci_state {
     volatile uint8_t cmd_cc;
     volatile uint8_t cmd_slot;
     xhci_report_fn report_fn;
+    bool     polling;   /* a poller is walking the event ring: under lock */
 };
 
 static struct xhci_state xhc;
@@ -327,10 +328,11 @@ static void handle_transfer(uint64_t trb_pa, uint8_t slot_id, uint8_t ep_id,
     uint8_t report[XHCI_REPORT_MAX];
     bool have = false;
 
-    /* xhci_poll runs on the timer tick and from process context on any CPU,
-     * so the state update and the endpoint re-arm happen under xhc.lock --
-     * two events popped back to back must not interleave their ring_put --
-     * and only the report delivery runs outside it. */
+    /* The state update and the endpoint re-arm happen under xhc.lock, as
+     * does all else that touches the slot and its ring, and only the
+     * report delivery runs outside it: one poller walks the ring at a
+     * time (xhci_poll), so the reports of a device reach the HID layer
+     * one after the other, in the order of the ring. */
     uint64_t daif = spin_lock_irqsave(&xhc.lock);
     if (!s->present) {
         spin_unlock_irqrestore(&xhc.lock, daif);
@@ -379,16 +381,36 @@ static void handle_transfer(uint64_t trb_pa, uint8_t slot_id, uint8_t ep_id,
     spin_unlock_irqrestore(&xhc.lock, daif);
 
     if (have) {
-        /* Runs outside every lock: poll pops one event per critical section
-         * and hands the copied-out report to the HID layer afterwards. */
+        /* Runs outside every lock: the report was copied out under the
+         * lock and the endpoint is armed again, and no other poller takes
+         * an event until this one is handed on. */
         xhc.report_fn(slot_id, report, got);
     }
 }
 
+/* One poller walks the event ring at a time.  The poll is run from the tick
+ * of CPU 0 and from every CPU that reads or polls /dev/input, and a poller
+ * takes the lock for one event and hands that event's report to the HID
+ * layer after letting go of it.  So two polls used to walk the ring at
+ * once, each with an event of its own, and the HID layer got two reports
+ * of one keyboard at once, or two in the other order than the device sent
+ * them.  The layer keeps the keys of the report before, to say only what
+ * changed, and a report that says the same again comes for every arrow
+ * key under QEMU and from a keyboard for as long as a key is held: read
+ * by two CPUs at once, each against the keys of neither, it pressed the
+ * key twice, and the Up of the desktop suite recalled two commands for
+ * one press.  A press read after its own release would leave the key
+ * held.  So the first poller to the ring claims the walk, under the lock,
+ * and any other lets go of the lock and returns at once: no poller waits
+ * for another, and a tick that falls on the CPU walking must not wait for
+ * itself.  The events on the ring when the others came are taken by the
+ * one walking, in their order; what the device sends after that one has
+ * looked is there for the next poll, as it was. */
 void xhci_poll(void) {
     if (!xhc.ready) {
         return;
     }
+    bool walking = false;
     for (uint32_t n = 0; n < 64U; n++) {
         uint8_t slot_id = 0, ep_id = 0, cc = 0, trb_type = 0;
         uint32_t remaining = 0;
@@ -396,6 +418,14 @@ void xhci_poll(void) {
         bool is_transfer = false;
 
         uint64_t daif = spin_lock_irqsave(&xhc.lock);
+        if (!walking) {
+            if (xhc.polling) {
+                spin_unlock_irqrestore(&xhc.lock, daif);
+                return;
+            }
+            xhc.polling = true;
+            walking = true;
+        }
         struct xhci_trb *e = &xhc.ev[xhc.ev_idx];
         if ((e->ctl & XHCI_TRB_CYCLE) != xhc.ev_cycle) {
             spin_unlock_irqrestore(&xhc.lock, daif);
@@ -430,6 +460,9 @@ void xhci_poll(void) {
             handle_transfer(trb_pa, slot_id, ep_id, cc, remaining);
         }
     }
+    uint64_t daif = spin_lock_irqsave(&xhc.lock);
+    xhc.polling = false;
+    spin_unlock_irqrestore(&xhc.lock, daif);
 }
 
 /* --- Commands (serialized: one in flight at boot) --- */

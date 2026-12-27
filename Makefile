@@ -399,6 +399,15 @@ test-system: build
 test-symlink: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-symlink
 
+# The disk starts the machine by itself: Debian's U-Boot (the package
+# u-boot-qemu) as the firmware of QEMU's machine, the disk, and no kernel on
+# the command line.  Its own boot flow finds the script in /boot of the system
+# disk and starts the kernel; make -C /src install and reboot bring the
+# machine back from the disk; and where the new image has no sum beside it,
+# the script takes the one before
+test-boot-disk: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-boot-disk
+
 # No call keeps a page of the kernel's: each kind of call made thousands of
 # times over, and the free pages the same after as before
 test-leaks: build
@@ -511,9 +520,11 @@ sdcard: raspi4b
 applevz:
 	$(MAKE) BOARD=applevz build
 
-# A disk with the system on it: the tree the image carries, as files of an
-# ext2 disk, and the image in its /boot.  The window boots it as it is, the
-# disk being the root of what it boots, and what is made in it is kept
+# A disk with the system on it: a partition table, the tree the image carries
+# as files of the ext2 filesystem of its first partition, the image in the
+# /boot of it and a boot script beside it.  The window boots it as it is, the
+# partition being the root of what it boots; under QEMU, Debian's U-Boot as
+# the firmware starts it by the script; and what is made in it is kept
 vm-system: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz system
 
@@ -685,6 +696,18 @@ test-system: $(KERNEL_ELF) $(KERNEL_IMG)
 test-symlink: $(KERNEL_ELF) $(KERNEL_IMG)
 	python3 scripts/test_symlink.py $(KERNEL_ELF) $(KERNEL_IMG)
 
+# A system disk as make system makes it, started with U-Boot as the firmware
+# and nothing else on the command line, and no key pressed: U-Boot's own boot
+# flow finds /boot/boot.scr, and the kernel comes up with the partition as
+# the root.  make -C /src install and a reboot bring the machine back from the
+# disk in the image the system built, and e2fsck is clean after the stop.
+# Where the new image has no sum beside it, the script takes the one before,
+# though the new one be no image; where a sum stands beside the new one, it
+# is taken, and nothing comes up where it is no image: the sum is not
+# computed there
+test-boot-disk: $(KERNEL_ELF) $(KERNEL_IMG)
+	python3 scripts/test_boot_disk.py $(KERNEL_ELF) $(KERNEL_IMG)
+
 # The desktop under a build on four CPUs: GNU make -j4 with Debian's gcc has
 # all four, and meanwhile keys, pointer moves and clicks go into the desktop,
 # the shell is pinged without a pause, and a program says how late each of its
@@ -816,7 +839,8 @@ test-sdcard: sdcard
 # (.github/workflows/ci.yml) runs jobs of similar length side by side
 TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp \
                     test-gpu test-desktop test-desktop-smp test-apps test-usb test-poll-sock test-signals test-race test-slowdisk \
-                    test-desktop-load test-fifo test-leaks test-rtc test-system test-symlink
+                    test-desktop-load test-fifo test-leaks test-rtc test-system test-symlink \
+                    test-boot-disk
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
                     test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard
@@ -993,7 +1017,8 @@ $(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 # not among them.
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
-                test-python test-image test-fifo test-leaks test-rtc test-system test-symlink
+                test-python test-image test-fifo test-leaks test-rtc test-system test-symlink \
+                test-boot-disk
 
 # The reference is built first and told from the default image: it is gcc
 # that makes it, and it is never the same file

@@ -3,6 +3,9 @@ import Foundation
 // A reader of the ext2 filesystem Malix keeps on its disk, as much of one as
 // a boot loader is: a regular file, read by its path.  It reads what mke2fs
 // makes for Malix, revision 1 at any block size, and asks for nothing more.
+// The filesystem is the whole disk, or the first partition of the kind Linux
+// where the disk has a partition table, as the system disk has (make system)
+// and the card of a Raspberry Pi.
 // No checksum is checked, no symlink is followed, and a directory that
 // mke2fs indexed by hash is walked as the linear list of entries it still
 // is: a block of hashes begins with an entry that has no inode, and such an
@@ -36,6 +39,7 @@ enum Ext2Error: Error, CustomStringConvertible {
 
 struct Ext2Volume {
     private let fd: Int32
+    private let base: UInt64          // the byte of the disk the filesystem begins at
     private let blockSize: UInt32
     private let firstDataBlock: UInt32
     private let inodesPerGroup: UInt32
@@ -64,8 +68,27 @@ struct Ext2Volume {
             }
         }
 
-        // The superblock is 1024 bytes into the image, whatever the block size
-        let superblock = try Ext2Volume.read(opened, 1024, 1024)
+        // Where the filesystem begins: at the first byte of the disk, or at the
+        // first partition of the kind Linux where the first sector is a
+        // partition table.  The entry is the kind at 4 of its 16 bytes, and the
+        // first sector at 8.
+        var base: UInt64 = 0
+        let sector = try Ext2Volume.read(opened, 0, 512)
+        if Ext2Volume.u16(sector, 510) == 0xAA55 {
+            for entry in 0..<4 {
+                let at = 446 + 16 * entry
+                if sector[at + 4] == 0x83 {
+                    base = UInt64(Ext2Volume.u32(sector, at + 8)) * 512
+                    break
+                }
+            }
+            guard base != 0 else {
+                throw Ext2Error.unsupported("a partition table with no partition of the kind Linux")
+            }
+        }
+
+        // The superblock is 1024 bytes into the filesystem, whatever the block size
+        let superblock = try Ext2Volume.read(opened, Int64(base) + 1024, 1024)
         guard Ext2Volume.u16(superblock, Ext2Volume.magic) == 0xEF53 else {
             throw Ext2Error.notExt2
         }
@@ -86,6 +109,7 @@ struct Ext2Volume {
             throw Ext2Error.damaged("the superblock says what cannot be")
         }
         fd = opened
+        self.base = base
         blockSize = size
         firstDataBlock = Ext2Volume.u32(superblock, 0x14)
         inodesPerGroup = group
@@ -142,7 +166,7 @@ struct Ext2Volume {
     }
 
     private func read(_ offset: UInt64, _ length: Int) throws -> [UInt8] {
-        try Ext2Volume.read(fd, Int64(offset), length)
+        try Ext2Volume.read(fd, Int64(base + offset), length)
     }
 
     private func block(_ number: UInt32) throws -> [UInt8] {

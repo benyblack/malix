@@ -517,7 +517,8 @@ static struct hid_dev *hid_dev_by_slot(uint8_t slot) {
     return NULL;
 }
 
-/* --- Report decoding (runs outside every lock) --- */
+/* --- Report decoding (runs outside every lock, and one report at a time:
+ * the poll of the controller hands them on in their order, see xhci_poll) --- */
 
 /* Emits what changed between the previous report and this one: `mod` holds
  * the eight modifier bits in boot-report order, `keys` the HID key usages

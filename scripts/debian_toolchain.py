@@ -223,6 +223,15 @@ class QemuDiskSession:
         self.gdb_port = qemu_hang.pick_gdb_port()
         self.master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
+        cmd = self.qemu_command(disk_img, mem_mb, ncpus, cmdline)
+        self.proc = subprocess.Popen(
+            cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True
+        )
+        os.close(slave_fd)
+        self.transcript: list[str] = []
+
+    def qemu_command(self, disk_img: str, mem_mb: int, ncpus: int, cmdline: str) -> list:
+        """QEMU's command line: the machine with the kernel KERNEL_ELF and the disk"""
         cmd = [
             "qemu-system-aarch64",
             "-M", "virt,gic-version=2",
@@ -233,17 +242,13 @@ class QemuDiskSession:
             "-nographic",
             "-monitor", "none",
             *qemu_hang.gdb_args(self.gdb_port),
-            "-kernel", kernel_elf,
+            "-kernel", self.kernel_elf,
             "-drive", f"file={disk_img},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
         ]
         if cmdline:
             cmd += ["-append", cmdline]
-        self.proc = subprocess.Popen(
-            cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True
-        )
-        os.close(slave_fd)
-        self.transcript: list[str] = []
+        return cmd
 
     def read_until(self, marker: str, timeout: float = 15.0) -> str:
         buf = ""
@@ -319,3 +324,25 @@ class QemuDiskSession:
         assert "unhandled syscall" not in full, (
             "the kernel was asked for a syscall it does not answer, by %s:\n%s" % (
                 step, "\n".join(l for l in full.splitlines() if "unhandled syscall" in l)[-2000:]))
+
+
+# Debian's U-Boot for QEMU's virt machine, as the package u-boot-qemu keeps it:
+# the firmware that starts a system disk by itself (scripts/test_boot_disk.py)
+UBOOT = "/usr/lib/u-boot/qemu_arm64/u-boot.bin"
+
+
+class QemuFirmwareSession(QemuDiskSession):
+    """The machine as a firmware starts it: no kernel on the command line, and
+    Debian's U-Boot in the place of the BIOS, which looks at the disk for
+    something to start.  What comes up is what the disk says."""
+
+    def __init__(self, disk_img: str, mem_mb: int = 256, ncpus: int = 0) -> None:
+        if not os.path.exists(UBOOT):
+            raise FileNotFoundError(f"{UBOOT} is not there: the package u-boot-qemu gives it")
+        super().__init__(UBOOT, disk_img, mem_mb=mem_mb, ncpus=ncpus)
+
+    def qemu_command(self, disk_img: str, mem_mb: int, ncpus: int, cmdline: str) -> list:
+        cmd = super().qemu_command(disk_img, mem_mb, ncpus, "")
+        at = cmd.index("-kernel")
+        del cmd[at:at + 2]
+        return cmd + ["-bios", self.kernel_elf]
