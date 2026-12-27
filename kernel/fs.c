@@ -9,11 +9,16 @@
 #include "poll.h"
 #include "tty.h"
 #include "proc.h"
+#include "sleeplock.h"
 #include "spinlock.h"
 #include "timer.h"
 #include "uart.h"
 
-static struct spinlock  fs_lock   = SPINLOCK_INIT;
+/* The lock of the files sleeps.  It is held across each operation a file of
+ * the disk asks of the disk, for as long as the disk takes to answer, and
+ * every other thread that comes to a file waits for it meanwhile: a spinlock
+ * would keep the interrupts off of all of them for that long, and did. */
+static struct sleeplock fs_lock;
 static struct spinlock  pipe_lock = SPINLOCK_INIT;
 _Static_assert(PIPE_PAGES * PAGE_SIZE == PIPE_BUF_SIZE, "a pipe's pages are what it holds");
 
@@ -79,9 +84,60 @@ static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *
     return in;
 }
 
+/* One more, or one less, on a count that another CPU may change at the same
+ * time: the count as it is after. */
+static uint32_t ref_add(volatile uint32_t *p, int32_t d) {
+    uint32_t cur, nxt, status;
+    __asm__ volatile(
+        "1:\n\t"
+        "ldxr %w0, [%3]\n\t"
+        "add %w1, %w0, %w4\n\t"
+        "stxr %w2, %w1, [%3]\n\t"
+        "cbnz %w2, 1b"
+        : "=&r"(cur), "=&r"(nxt), "=&r"(status)
+        : "r"(p), "r"(d)
+        : "memory"
+    );
+    return nxt;
+}
+
+/* A pointer given in exchange for what a place held, with nothing between the
+ * reading of it and the giving. */
+static inline void *ptr_exchange(void *volatile *p, void *nw) {
+    void *old;
+    uint32_t status;
+    __asm__ volatile(
+        "1:\n\t"
+        "ldxr %0, [%2]\n\t"
+        "stxr %w1, %3, [%2]\n\t"
+        "cbnz %w1, 1b"
+        : "=&r"(old), "=&r"(status)
+        : "r"(p), "r"(nw)
+        : "memory"
+    );
+    return old;
+}
+
+/* The inodes whose last reference went where the lock of the files could not
+ * be taken, for it sleeps now and is not taken under a spinlock: under the
+ * lock of a space, which the end of a mapping holds.  Each is put on one list
+ * with a single step, and the next call of a system lets go of them all under
+ * the lock (fs_release_retired). */
+static void *volatile        fs_retired; /* the list, of retire_next */
+static volatile uint32_t    fs_retired_some;
+
+static void inode_retire(struct inode *in) {
+    in->retire_next = ptr_exchange(&fs_retired, in);
+    fs_retired_some = 1;
+}
+
+/* The count of references of an inode and of a file is changed in that way
+ * wherever it is, under the lock of the files or without it (fs_inode_hold,
+ * fs_file_hold): a change made the plain way under the lock could lose one
+ * made without it at the same time. */
 static struct inode *inode_get_locked(struct inode *in) {
     if (in) {
-        in->refcnt++;
+        (void)ref_add(&in->refcnt, 1);
     }
     return in;
 }
@@ -89,14 +145,21 @@ static struct inode *inode_get_locked(struct inode *in) {
 /* The inodes held of mounted filesystems, the last made first */
 static struct inode *mnt_inodes;
 
+static void inode_release_locked(struct inode *in);
+
 static void inode_put_locked(struct inode *in) {
     if (!in || in->refcnt == 0) {
         return;
     }
-    in->refcnt--;
-    if (in->refcnt > 0) {
+    if (ref_add(&in->refcnt, -1) > 0) {
         return;
     }
+    inode_release_locked(in);
+}
+
+/* fs_lock held: an inode whose last reference is gone, now or where the lock
+ * could not be taken.  A filesystem's release may let go of the inode itself. */
+static void inode_release_locked(struct inode *in) {
     if (in->mnt_prev || mnt_inodes == in) {
         if (in->mnt_prev) {
             in->mnt_prev->mnt_next = in->mnt_next;
@@ -126,26 +189,47 @@ static void inode_put_locked(struct inode *in) {
 }
 
 struct inode *fs_inode_get(struct inode *in) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *res = inode_get_locked(in);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return res;
 }
 
-/* The same on N inodes at once, the lock of the files taken once for them
- * all: a fork's copy of its mappings takes it for the files they map */
-void fs_inodes_get(struct inode **ins, uint32_t n) {
-    spin_lock(&fs_lock);
-    for (uint32_t i = 0; i < n; i++) {
-        (void)inode_get_locked(ins[i]);
+/* One more reference on an inode the caller has a reference of, or whose
+ * reference is held by a table whose lock the caller holds: with no lock,
+ * for a copy made under the lock of a space or of a table of descriptors,
+ * which the lock of the files may not be taken under now that it sleeps.
+ * The inode is not let go of meanwhile, for that reference is. */
+struct inode *fs_inode_hold(struct inode *in) {
+    if (in) {
+        (void)ref_add(&in->refcnt, 1);
     }
-    spin_unlock(&fs_lock);
+    return in;
 }
 
 void fs_inode_put(struct inode *in) {
-    spin_lock(&fs_lock);
-    inode_put_locked(in);
-    spin_unlock(&fs_lock);
+    /* At the last reference the inode is not let go of here: that is done
+     * under the lock of the files, which may not be taken with a spinlock
+     * held, as the lock of a space is where a mapping ends. */
+    if (in && in->refcnt != 0 && ref_add(&in->refcnt, -1) == 0) {
+        inode_retire(in);
+    }
+}
+
+void fs_release_retired(void) {
+    if (!fs_retired_some) {
+        return;
+    }
+    fs_retired_some = 0;
+    acquire_sleep(&fs_lock);
+    struct inode *in = ptr_exchange(&fs_retired, NULL);
+    while (in) {
+        struct inode *next = in->retire_next;
+        in->retire_next = NULL;
+        inode_release_locked(in);
+        in = next;
+    }
+    release_sleep(&fs_lock);
 }
 
 static struct inode *find_child(struct inode *dir, const char *name) {
@@ -289,7 +373,7 @@ static struct file *fifo_open(struct inode *in, uint32_t flags, int *err_out) {
     struct file *f = alloc_file();
     if (!f) {
         inode_put_locked(in);
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         if (err_out) *err_out = -EMFILE;
         return NULL;
     }
@@ -300,7 +384,7 @@ static struct file *fifo_open(struct inode *in, uint32_t flags, int *err_out) {
     f->flags      = flags;
     f->inode      = in;
     f->pipe_write = writer;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 
     int err = 0;
     bool gone = false;
@@ -350,10 +434,10 @@ static struct file *fifo_open(struct inode *in, uint32_t flags, int *err_out) {
         poll_wake();
     }
     if (!p || err) {
-        spin_lock(&fs_lock);
+        acquire_sleep(&fs_lock);
         inode_put_locked(in);
         memset(f, 0, sizeof(*f));
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         if (err_out) *err_out = err;
         return NULL;
     }
@@ -388,7 +472,7 @@ struct inode *fs_root(void) {
 }
 
 struct vfs_mount *vfs_get_mount(const char *mountpoint) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct vfs_mount *res = NULL;
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (mounts[i].active && strcmp(mounts[i].mountpoint, mountpoint) == 0) {
@@ -396,7 +480,7 @@ struct vfs_mount *vfs_get_mount(const char *mountpoint) {
             break;
         }
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return res;
 }
 
@@ -463,9 +547,9 @@ static int get_path_locked(struct inode *dir, char *buf, size_t size) {
 }
 
 int fs_get_path(struct inode *dir, char *buf, size_t size) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     int rc = get_path_locked(dir, buf, size);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return rc;
 }
 
@@ -618,14 +702,14 @@ int fs_mount_inodes_detached(struct vfs_mount *mnt, uint32_t ino) {
  * machine stops, and none will let go of it: the disk is left as when every
  * one of them was closed first.  (Called before the machine stops.) */
 void fs_let_go_of_detached(void) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     for (struct inode *in = mnt_inodes; in; in = in->mnt_next) {
         if (in->unlinked && in->mount && in->mount->ops && in->mount->ops->discard) {
             in->unlinked = false; /* let go now: release finds nothing to do */
             in->mount->ops->discard(in);
         }
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 }
 
 /* After OLDREL was renamed to NEWREL in MNT: an inode is made for each
@@ -794,9 +878,9 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path, int dep
 }
 
 struct inode *fs_resolve(struct inode *cwd, const char *path) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return in;
 }
 
@@ -804,11 +888,11 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
     /* The path to the last name is taken as any path is, links followed;
      * the last name is taken for what it is, a link included, and is what
      * lstat, readlink and stat with AT_SYMLINK_NOFOLLOW ask for */
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *in = NULL;
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return NULL;
     }
     const char *rel = "";
@@ -831,16 +915,16 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
             }
         }
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return in;
 }
 
 /* What a symlink holds, its target: what readlink tells of it.  Returns the
  * length of it, or a negative errno */
 ssize_t fs_readlink(struct inode *in, char *buf, size_t bufsz) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     ssize_t n = symlink_target_locked(in, buf, bufsz);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return n;
 }
 
@@ -918,9 +1002,9 @@ static ssize_t read_inode_locked(struct inode *in, uint32_t off, void *dst, size
 }
 
 ssize_t fs_read_inode(struct inode *in, uint32_t off, void *dst, size_t len) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     ssize_t n = read_inode_locked(in, off, dst, len);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return n;
 }
 
@@ -951,16 +1035,16 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
     if (!mountpoint || !ops || mountpoint[0] != '/') {
         return -EINVAL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     char norm[PATH_MAX];
     if (vfs_normalize_path_locked(root_inode, mountpoint, norm, sizeof(norm)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
 
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (mounts[i].active && strcmp(mounts[i].mountpoint, norm) == 0) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EEXIST;
         }
     }
@@ -973,7 +1057,7 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
         }
     }
     if (slot < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOSPC;
     }
 
@@ -987,7 +1071,7 @@ int vfs_register_mount(const char *mountpoint, const struct vfs_ops *ops, void *
     mounts[slot].ops = ops;
     mounts[slot].fs_data = fs_data;
     mounts[slot].active = true;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 
     kprintf("[vfs]  mounted %s at %s\n", ops->name ? ops->name : "fs", norm);
     return 0;
@@ -997,7 +1081,7 @@ int vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor) {
     if (!path || !*path) {
         return -EINVAL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *dev_dir = mkdir_p("dev");
     /* split "pts/0" -> dir "pts", leaf "0" */
     char dirpart[NAME_MAX];
@@ -1007,7 +1091,7 @@ int vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor) {
     if (slash) {
         size_t dl = (size_t)(slash - path);
         if (dl >= sizeof(dirpart)) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EINVAL;
         }
         memcpy(dirpart, path, dl);
@@ -1016,7 +1100,7 @@ int vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor) {
         if (!sub) {
             sub = alloc_inode(FT_DIR, dirpart, dev_dir);
             if (!sub) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 return -ENOMEM;
             }
         }
@@ -1027,26 +1111,26 @@ int vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t minor) {
     if (in && in->type == FT_DEV) {
         in->rdev_major = major;
         in->rdev_minor = minor;
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return 0;
     }
     if (!in) {
         in = alloc_inode(FT_DEV, leaf, parent);
         if (!in) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOMEM;
         }
     }
     if (!in->dev) {
         in->dev = (struct vfs_dev *)kzalloc(sizeof(*in->dev));
         if (!in->dev) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOMEM;
         }
     }
     in->rdev_major = major;
     in->rdev_minor = minor;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0;
 }
 
@@ -1055,18 +1139,18 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     if (!name || !*name || strchr(name, '/') != NULL) {
         return -EINVAL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *dev_dir = mkdir_p("dev");
     struct inode *in = find_child(dev_dir, name);
     if (in) {
         if (in->type != FT_DEV) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EEXIST;
         }
     } else {
         in = alloc_inode(FT_DEV, name, dev_dir);
         if (!in) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOMEM;
         }
     }
@@ -1075,7 +1159,7 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     if (!dev) {
         dev = (struct vfs_dev *)kzalloc(sizeof(*dev));
         if (!dev) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOMEM;
         }
         in->dev = dev;
@@ -1084,7 +1168,7 @@ int vfs_register_dev(const char *name, dev_read_fn read_fn, dev_write_fn write_f
     dev->write = write_fn;
     dev->ioctl = ioctl_fn;
     dev->priv  = priv;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0;
 }
 
@@ -1094,26 +1178,26 @@ void vfs_dev_set_poll(const char *name, dev_poll_fn poll_fn) {
     if (!name || !*name) {
         return;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *dev_dir = find_child(fs_root(), "dev");
     struct inode *in = dev_dir ? find_child(dev_dir, name) : NULL;
     if (in && in->type == FT_DEV && in->dev) {
         in->dev->poll = poll_fn;
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 }
 
 void vfs_dev_set_read_nb(const char *name, dev_read_fn read_fn) {
     if (!name || !*name) {
         return;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *dev_dir = find_child(fs_root(), "dev");
     struct inode *in = dev_dir ? find_child(dev_dir, name) : NULL;
     if (in && in->type == FT_DEV && in->dev) {
         in->dev->read_nb = read_fn;
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 }
 
 /* Built-in character devices: /dev/console, /dev/null, /dev/zero */
@@ -1294,7 +1378,7 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
 }
 
 void fs_init(const void *initrd_start, size_t initrd_size) {
-    spin_init(&fs_lock);
+    sleeplock_init(&fs_lock, "fs_lock");
     spin_init(&pipe_lock);
 
     memset(files, 0, sizeof(files));
@@ -1326,17 +1410,17 @@ void fs_init(const void *initrd_start, size_t initrd_size) {
 struct file *fs_open_console(uint32_t flags) {
     /* The console is tty 0 (raw Malix behaviour preserved) */
     struct tty *t = tty_console();
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *in = resolve_locked(root_inode, "/dev/console", SYMLINK_MAX_DEPTH);
     struct file *f = NULL;
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return NULL;
     }
     f = alloc_file();
     if (!f) {
         inode_put_locked(in);
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return NULL;
     }
     f->type = FT_TTY;
@@ -1344,7 +1428,7 @@ struct file *fs_open_console(uint32_t flags) {
     f->inode = in;
     f->tty = t;
     f->tty_master = false;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return f;
 }
 
@@ -1535,17 +1619,17 @@ static int vfs_readonly_err(const struct vfs_mount *mnt) {
 
 struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32_t mode,
                      int *err_out) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         if (err_out) *err_out = -EINVAL;
         return NULL;
     }
 
     struct file *tty_f = tty_open_locked(canon, flags, err_out);
     if (tty_f) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return tty_f;
     }
 
@@ -1561,25 +1645,25 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
         }
         if (rc < 0 || !in) {
             if (!(flags & O_CREAT)) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
             if (!mnt->ops || !mnt->ops->create) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = vfs_readonly_err(mnt);
                 return NULL;
             }
             rc = mnt->ops->create(mnt, rel, FT_FILE, mode, &in);
             if (rc < 0 || !in) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = rc < 0 ? rc : -EIO;
                 return NULL;
             }
         }
         in = attach_mount_inode_locked(mnt, rel, in);
         if (!in) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             if (err_out) *err_out = -ENOMEM;
             return NULL;
         }
@@ -1588,27 +1672,27 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
         if (in->type == FT_LNK) {
             in = open_follow_locked(in, canon, flags, err_out);
             if (!in) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 return NULL;
             }
         }
         if (in->type == FT_DIR && acc != O_RDONLY) {
             inode_put_locked(in);
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             if (err_out) *err_out = -EISDIR;
             return NULL;
         }
         if (in->type == FT_FILE && (flags & O_TRUNC) && (acc == O_WRONLY || acc == O_RDWR)) {
             if (!mnt->ops || !mnt->ops->truncate) {
                 inode_put_locked(in);
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = vfs_readonly_err(mnt);
                 return NULL;
             }
             int trc = mnt->ops->truncate(in, 0);
             if (trc < 0) {
                 inode_put_locked(in);
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = trc;
                 return NULL;
             }
@@ -1617,25 +1701,25 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
         in = ramfs_resolve_canon(canon);
         if (!in) {
             if (!(flags & O_CREAT)) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
             char leaf[NAME_MAX];
             struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
             if (!parent || parent->type != FT_DIR) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
             if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = -EINVAL;
                 return NULL;
             }
             struct inode *made = alloc_inode(FT_FILE, leaf, parent);
             if (!made) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 if (err_out) *err_out = -ENOMEM;
                 return NULL;
             }
@@ -1647,13 +1731,13 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
         if (in->type == FT_LNK) {
             in = open_follow_locked(in, canon, flags, err_out);
             if (!in) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 return NULL;
             }
         }
         if (in->type == FT_DIR && acc != O_RDONLY) {
             inode_put_locked(in);
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             if (err_out) *err_out = -EISDIR;
             return NULL;
         }
@@ -1669,7 +1753,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
     struct file *f = alloc_file();
     if (!f) {
         inode_put_locked(in);
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         if (err_out) *err_out = -EMFILE;
         return NULL;
     }
@@ -1677,7 +1761,7 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
     f->flags = flags;
     f->inode = in;
     f->offset = (in->type == FT_FILE && (flags & O_APPEND)) ? in->size : 0;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return f;
 }
 
@@ -1685,9 +1769,19 @@ struct file *fs_file_dup(struct file *f) {
     if (!f) {
         return NULL;
     }
-    spin_lock(&fs_lock);
-    f->refcnt++;
-    spin_unlock(&fs_lock);
+    acquire_sleep(&fs_lock);
+    (void)ref_add(&f->refcnt, 1);
+    release_sleep(&fs_lock);
+    return f;
+}
+
+/* The same on a file whose reference is held by a table of descriptors whose
+ * lock the caller holds: the table's reference is not let go of under that
+ * lock, and so the file is not either. */
+struct file *fs_file_hold(struct file *f) {
+    if (f) {
+        (void)ref_add(&f->refcnt, 1);
+    }
     return f;
 }
 
@@ -1695,14 +1789,13 @@ void fs_close(struct file *f) {
     if (!f) {
         return;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     if (f->refcnt == 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return;
     }
-    f->refcnt--;
-    if (f->refcnt > 0) {
-        spin_unlock(&fs_lock);
+    if (ref_add(&f->refcnt, -1) > 0) {
+        release_sleep(&fs_lock);
         return;
     }
 
@@ -1716,7 +1809,7 @@ void fs_close(struct file *f) {
     struct inode  *inode      = f->inode;
     uint32_t       acc        = f->flags & O_ACCMODE;
     memset(f, 0, sizeof(*f));
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 
     if (type == FT_EPOLL && epoll_obj) {
         kfree(epoll_obj);
@@ -1775,16 +1868,16 @@ void fs_close(struct file *f) {
 }
 
 struct file *fs_file_alloc_epoll(void *epoll_obj) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct file *f = alloc_file();
     if (!f) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return NULL;
     }
     f->type  = FT_EPOLL;
     f->flags = O_RDWR;
     f->epoll = epoll_obj;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return f;
 }
 
@@ -1792,16 +1885,16 @@ struct file *fs_file_from_socket(struct socket *sock) {
     if (!sock) {
         return NULL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct file *f = alloc_file();
     if (!f) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return NULL;
     }
     f->type  = FT_SOCK;
     f->flags = O_RDWR;
     f->sock  = sock;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return f;
 }
 
@@ -1911,12 +2004,12 @@ ssize_t fs_read(struct file *f, void *buf, size_t count) {
         return sock_recv(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
-        spin_lock(&fs_lock);
+        acquire_sleep(&fs_lock);
         ssize_t n = read_inode_locked(f->inode, f->offset, buf, count);
         if (n > 0) {
             f->offset += (uint32_t)n;
         }
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return n;
     }
     return -EISDIR;
@@ -1983,15 +2076,15 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         return sock_send(f->sock, buf, count);
     }
     if (f->type == FT_FILE) {
-        spin_lock(&fs_lock);
+        acquire_sleep(&fs_lock);
         if (!f->inode) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EBADF;
         }
         if (f->inode->mount) {
             if (!f->inode->mount->ops || !f->inode->mount->ops->write) {
                 int rc = vfs_readonly_err(f->inode->mount);
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 return rc;
             }
             if (f->flags & O_APPEND) {
@@ -2012,7 +2105,7 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
             if (n > 0) {
                 f->offset += (uint32_t)n;
             }
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return n;
         }
         if (f->flags & O_APPEND) {
@@ -2022,7 +2115,7 @@ ssize_t fs_write(struct file *f, const void *buf, size_t count) {
         if (n > 0) {
             f->offset += (uint32_t)n;
         }
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return n;
     }
     return -EISDIR;
@@ -2044,10 +2137,10 @@ int fs_ioctl(struct file *f, uint32_t req, uint64_t arg) {
 }
 
 int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     int rc = 0;
@@ -2067,7 +2160,7 @@ int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
         st->mtime_ns = in->mtime_ns;
     }
     inode_put_locked(in);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return rc;
 }
 
@@ -2075,14 +2168,14 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
     if (!f || f->type != FT_DIR || !f->inode) {
         return -ENOTDIR;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     if (f->inode->mount) {
         if (!f->inode->mount->ops || !f->inode->mount->ops->readdir) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOSYS;
         }
         int rc = f->inode->mount->ops->readdir(f->inode, index, de);
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return rc;
     }
     uint32_t cur = 0;
@@ -2093,12 +2186,12 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
             de->size = c->size;
             strncpy(de->name, c->name, NAME_MAX - 1);
             de->name[NAME_MAX - 1] = '\0';
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return 1;
         }
         cur++;
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0; /* End of directory */
 }
 
@@ -2106,17 +2199,17 @@ int fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de) {
  * in RAM or on a mounted filesystem, with the permission bits MODE; where the
  * path already has one is -EEXIST.  What mkdir and mknod come to. */
 static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_t mode) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
     /* the root is there, and is a directory: making it again is what making
      * one that is is.  busybox's mkdir -p makes the root on its way down an
      * absolute path, and goes on from EEXIST as Linux gives it */
     if (strcmp(canon, "/") == 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EEXIST;
     }
 
@@ -2124,11 +2217,11 @@ static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_
     struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
     if (mnt) {
         if (rel[0] == '\0') {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EEXIST;
         }
         if (!mnt->ops || !mnt->ops->create) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return vfs_readonly_err(mnt);
         }
         struct inode *in = NULL;
@@ -2138,31 +2231,31 @@ static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_
             if (in->refcnt == 0) in->refcnt = 1;
             inode_put_locked(in);
         }
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return rc;
     }
 
     char leaf[NAME_MAX];
     struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EEXIST;
     }
     if (find_child(parent, leaf) != NULL) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EEXIST;
     }
     struct inode *in = alloc_inode(type, leaf, parent);
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOMEM;
     }
     in->mode = mode & 07777;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0;
 }
 
@@ -2207,28 +2300,28 @@ static int inode_utime_locked(struct inode *in, uint64_t mtime_ns) {
 }
 
 int fs_chmod(struct inode *cwd, const char *path, uint32_t mode) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     int rc = inode_chmod_locked(in, mode);
     inode_put_locked(in);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return rc;
 }
 
 int fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     int rc = inode_utime_locked(in, mtime_ns);
     inode_put_locked(in);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return rc;
 }
 
@@ -2238,9 +2331,9 @@ int fs_fchmod(struct file *f, uint32_t mode) {
     if (!f || !f->inode) {
         return -EINVAL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     int rc = inode_chmod_locked(f->inode, mode);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return rc;
 }
 
@@ -2248,17 +2341,17 @@ int fs_futime(struct file *f, uint64_t mtime_ns) {
     if (!f || !f->inode) {
         return -EINVAL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     int rc = inode_utime_locked(f->inode, mtime_ns);
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return rc;
 }
 
 int fs_unlink(struct inode *cwd, const char *path) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
 
@@ -2266,26 +2359,26 @@ int fs_unlink(struct inode *cwd, const char *path) {
     struct vfs_mount *mnt = vfs_find_mount(canon, &rel);
     if (mnt) {
         if (rel[0] == '\0') {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EPERM;
         }
         if (!mnt->ops || !mnt->ops->unlink) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return vfs_readonly_err(mnt);
         }
         int rc = mnt->ops->unlink(mnt, rel);
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return rc;
     }
 
     char leaf[NAME_MAX];
     struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
 
@@ -2294,11 +2387,11 @@ int fs_unlink(struct inode *cwd, const char *path) {
         struct inode *in = *pp;
         if (strcmp(in->name, leaf) == 0) {
             if (in->type == FT_DEV) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 return -EPERM;
             }
             if (in->type == FT_DIR && in->first_child != NULL) {
-                spin_unlock(&fs_lock);
+                release_sleep(&fs_lock);
                 return -ENOTEMPTY;
             }
             *pp = in->next_sibling;
@@ -2306,29 +2399,29 @@ int fs_unlink(struct inode *cwd, const char *path) {
             in->parent = NULL;
             in->next_sibling = NULL;
             inode_put_locked(in);
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return 0;
         }
         pp = &in->next_sibling;
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return -ENOENT;
 }
 
 int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     struct file *rf = alloc_file();
     if (!rf) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EMFILE;
     }
     struct file *wf = alloc_file();
     if (!wf) {
         rf->refcnt = 0;
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EMFILE;
     }
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
 
     spin_lock(&pipe_lock);
     struct pipe *p = NULL;
@@ -2345,10 +2438,10 @@ int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
     spin_unlock(&pipe_lock);
 
     if (!p) {
-        spin_lock(&fs_lock);
+        acquire_sleep(&fs_lock);
         rf->refcnt = 0;
         wf->refcnt = 0;
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOSPC;
     }
 
@@ -2362,10 +2455,10 @@ int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
             spin_lock(&pipe_lock);
             p->used = false;
             spin_unlock(&pipe_lock);
-            spin_lock(&fs_lock);
+            acquire_sleep(&fs_lock);
             rf->refcnt = 0;
             wf->refcnt = 0;
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOMEM;
         }
     }
@@ -2388,35 +2481,35 @@ int fs_pipe_create(struct file **rf_out, struct file **wf_out) {
 /* Create a ramfs symlink storing `target` as its content.  ext2 symlinks are
  * not provided (optional per the track scope). */
 int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, linkpath, canon, sizeof(canon)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
     if (vfs_find_mount(canon, NULL)) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EPERM; /* persistent mounts do not support symlinks yet */
     }
     size_t tlen = strlen(target);
     if (tlen == 0 || tlen >= PATH_MAX) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
 
     char leaf[NAME_MAX];
     struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     if (find_child(parent, leaf) != NULL) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EEXIST;
     }
     struct inode *in = alloc_inode(FT_LNK, leaf, parent);
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOMEM;
     }
     ssize_t w = inode_write_bytes(in, 0, target, tlen);
@@ -2433,11 +2526,11 @@ int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
         in->parent = NULL;
         in->next_sibling = NULL;
         inode_put_locked(in);
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOMEM;
     }
     /* alloc ref is the tree reference (same convention as fs_mkdir) */
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0;
 }
 
@@ -2445,18 +2538,18 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
     if (!in || in->type != FT_FILE) {
         return -EINVAL;
     }
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     if (in->mount) {
         if (!in->mount->ops || !in->mount->ops->truncate) {
             int rc = vfs_readonly_err(in->mount);
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return rc;
         }
         int rc = in->mount->ops->truncate(in, size);
         if (rc == 0) {
             in->mtime_ns = timer_walltime_ns();
         }
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return rc;
     }
     if (size < in->size) {
@@ -2464,7 +2557,7 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
     }
     in->size = size;
     in->mtime_ns = timer_walltime_ns();
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0;
 }
 
@@ -2477,12 +2570,12 @@ uint64_t inode_mtime_ns(struct inode *in) {
  * filesystem that renames, the filesystem's own. */
 int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
               const char *newpath) {
-    spin_lock(&fs_lock);
+    acquire_sleep(&fs_lock);
     char canon_old[PATH_MAX];
     char canon_new[PATH_MAX];
     if (vfs_normalize_path_locked(cwd_old, oldpath, canon_old, sizeof(canon_old)) < 0 ||
         vfs_normalize_path_locked(cwd_new, newpath, canon_new, sizeof(canon_new)) < 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
 
@@ -2492,22 +2585,22 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
     struct vfs_mount *mnt_new = vfs_find_mount(canon_new, &rel_new);
     if (mnt_old != NULL || mnt_new != NULL) {
         if (mnt_old != mnt_new) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EXDEV; /* a name in each of two filesystems */
         }
         if (rel_old[0] == '\0' || rel_new[0] == '\0') {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EPERM; /* a mount point is not renamed */
         }
         if (!mnt_old->ops || !mnt_old->ops->rename) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return vfs_readonly_err(mnt_old);
         }
         int rc = mnt_old->ops->rename(mnt_old, rel_old, rel_new);
         if (rc == 0) {
             rename_follow(mnt_old, rel_old, rel_new);
         }
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return rc;
     }
 
@@ -2517,36 +2610,36 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
     struct inode *parent_new = ramfs_resolve_parent_canon(canon_new, leaf_new);
     if (!parent_old || !parent_new || parent_old->type != FT_DIR ||
         parent_new->type != FT_DIR) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     if (strcmp(leaf_old, ".") == 0 || strcmp(leaf_old, "..") == 0 ||
         strcmp(leaf_new, ".") == 0 || strcmp(leaf_new, "..") == 0) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EINVAL;
     }
 
     struct inode *in = find_child(parent_old, leaf_old);
     if (!in) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     if (in->type == FT_DEV) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -EPERM;
     }
     struct inode *existing = find_child(parent_new, leaf_new);
     if (existing) {
         if (existing->type == FT_DIR && in->type != FT_DIR) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -EISDIR;
         }
         if (existing->type != FT_DIR && in->type == FT_DIR) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOTDIR;
         }
         if (existing->type == FT_DIR && existing->first_child != NULL) {
-            spin_unlock(&fs_lock);
+            release_sleep(&fs_lock);
             return -ENOTEMPTY;
         }
         /* unlink the target (dev nodes cannot be renamed over) */
@@ -2568,7 +2661,7 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
         pp = &(*pp)->next_sibling;
     }
     if (!*pp) {
-        spin_unlock(&fs_lock);
+        release_sleep(&fs_lock);
         return -ENOENT;
     }
     *pp = in->next_sibling;
@@ -2577,7 +2670,7 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
     in->parent = parent_new;
     in->next_sibling = parent_new->first_child;
     parent_new->first_child = in;
-    spin_unlock(&fs_lock);
+    release_sleep(&fs_lock);
     return 0;
 }
 

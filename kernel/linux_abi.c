@@ -1573,6 +1573,8 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     /* Periodic page-cache flush tick (shared with the Malix ABI dispatch) */
     pagecache_maybe_flush();
+    /* the inodes whose last reference went under a spinlock are let go of here, with none held */
+    fs_release_retired();
 
 
 

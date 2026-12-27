@@ -3,6 +3,7 @@
 #include "blkdev.h"
 #include "kprintf.h"
 #include "kstring.h"
+#include "sleeplock.h"
 #include "spinlock.h"
 #include "timer.h"
 #include "virtio.h"
@@ -31,7 +32,13 @@ struct virtio_blk_req {
     uint64_t sector;
 } __attribute__((packed));
 
-static struct spinlock       blk_lock = SPINLOCK_INIT;
+/* The lock of the disk sleeps.  It is held across each request, for as long
+ * as the disk takes to answer, and every other thread that asks the disk
+ * gives up its CPU until that one is answered: with a spinlock each spun
+ * with the interrupts off, and on a host whose disk answered one read in
+ * 250 ms the machine stood still for it.  The thread that asks keeps its
+ * interrupts: a timer is taken while the disk is waited for. */
+static struct sleeplock      blk_lock;
 static struct virtio_dev    *blk_dev;
 static struct virtqueue      blk_vq;
 static uint64_t              blk_capacity;
@@ -70,7 +77,7 @@ static int vblk_blkdev_write(void *priv, uint64_t sector, uint32_t count,
 }
 
 int virtio_blk_init(void) {
-    spin_init(&blk_lock);
+    sleeplock_init(&blk_lock, "blk_lock");
     blk_dev      = NULL;
     blk_capacity = 0;
     blk_ready    = false;
@@ -128,9 +135,15 @@ uint64_t virtio_blk_capacity_sectors(void) {
 static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_write) {
     size_t bytes = (size_t)count * VIRTIO_BLK_SECTOR_SIZE;
 
-    uint64_t daif = spin_lock_irqsave(&blk_lock);
+    acquire_sleep(&blk_lock);
+    /* The interrupts, off since this thread came into the kernel, are taken
+     * while the disk is asked: nothing of the device is touched by an
+     * interrupt, and a timer is.  What they were is put back after. */
+    uint64_t daif = irq_save();
+    irq_enable();
     if (blk_failed) {
-        spin_unlock_irqrestore(&blk_lock, daif);
+        irq_restore(daif);
+        release_sleep(&blk_lock);
         return -EIO;
     }
 
@@ -141,7 +154,8 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
         if (d0 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d0);
         if (d1 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d1);
         if (d2 >= 0) virtq_free_chain(&blk_vq, (uint16_t)d2);
-        spin_unlock_irqrestore(&blk_lock, daif);
+        irq_restore(daif);
+        release_sleep(&blk_lock);
         return -EIO;
     }
 
@@ -207,7 +221,8 @@ static int blk_io_chunk(uint64_t sector, uint32_t count, void *buf, bool is_writ
         blk_failed = true;
     }
 
-    spin_unlock_irqrestore(&blk_lock, daif);
+    irq_restore(daif);
+    release_sleep(&blk_lock);
 
     if (!completed) {
         kprintf("[virtio-blk] a %s of %u sectors at %lu had no answer in %lu ms: "

@@ -420,6 +420,8 @@ void syscall_dispatch(struct trap_frame *tf) {
     /* Periodic page-cache flush tick (~2 s dirty age); runs here rather than
      * in the timer IRQ so virtio-blk I/O never happens in interrupt context. */
     pagecache_maybe_flush();
+    /* the inodes whose last reference went under a spinlock are let go of here, with none held */
+    fs_release_retired();
 
     switch (num) {
     case SYS_EXIT:

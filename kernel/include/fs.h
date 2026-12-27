@@ -99,6 +99,9 @@ struct inode {
     uint64_t          mtime_ns;   /* last modification, nanoseconds since the epoch */
     uint16_t          rdev_major; /* char devices: st_rdev */
     uint16_t          rdev_minor;
+    struct inode     *retire_next; /* of the inodes whose last reference went
+                                    * where the lock of the files could not be
+                                    * taken, waiting for a call of a system */
 };
 
 struct pipe {
@@ -138,9 +141,16 @@ int           vfs_register_dev_rdev(const char *path, uint16_t major, uint16_t m
 
 struct inode *fs_root(void);
 struct inode *fs_inode_get(struct inode *in);
-/* the same on N inodes, the lock of the files taken once for them all */
-void          fs_inodes_get(struct inode **ins, uint32_t n);
+/* One more reference on an inode the caller has a reference of: with no
+ * lock, for a copy made under a lock the lock of the files may not be taken
+ * under. */
+struct inode *fs_inode_hold(struct inode *in);
+/* The inode itself is let go of under the lock of the files by the next call
+ * of a system where that lock could not be taken at the last reference
+ * (fs_release_retired), so a reference may be let go of anywhere. */
 void          fs_inode_put(struct inode *in);
+/* The inodes waiting so are let go of: with no spinlock held. */
+void          fs_release_retired(void);
 /* The inodes held of the file INO of MNT are let go of their name, as an
  * unlink lets a file go and a rename does of what was under the new name.
  * Each is marked, and release lets go of what it holds when the last of them
@@ -164,6 +174,9 @@ struct file  *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint3
                       int *err_out);
 struct file  *fs_open_console(uint32_t flags);
 struct file  *fs_file_dup(struct file *f);
+/* The same on a file whose reference is held by a table of descriptors whose
+ * lock the caller holds: with no lock. */
+struct file  *fs_file_hold(struct file *f);
 void          fs_close(struct file *f);
 ssize_t       fs_read(struct file *f, void *buf, size_t count);
 ssize_t       fs_write(struct file *f, const void *buf, size_t count);

@@ -276,7 +276,10 @@ static int fdtab_copy_from(struct proc *child, struct proc *parent) {
     uint64_t d2 = spin_lock_irqsave(&parent->fdtab->lock);
     for (int fd = 0; fd < NOFILE; fd++) {
         if (parent->fdtab->ofile[fd]) {
-            child->fdtab->ofile[fd] = fs_file_dup(parent->fdtab->ofile[fd]);
+            /* the lock of the table is held: the reference of the table is
+             * the file's while it is, and the lock of the files, which
+             * sleeps, is not taken here */
+            child->fdtab->ofile[fd] = fs_file_hold(parent->fdtab->ofile[fd]);
         }
     }
     spin_unlock_irqrestore(&parent->fdtab->lock, d2);
@@ -337,8 +340,10 @@ static int mm_copy_rest(struct mm *child, struct mm *parent) {
     child->brk_start = parent->brk_start;
     child->brk_end   = parent->brk_end;
     child->mmap_next = parent->mmap_next;
+    /* The lock of the parent's space is held, and the lock of the files
+     * sleeps: the inode of the program is held as the mappings' files are. */
     if (parent->exec_inode) {
-        child->exec_inode = fs_inode_get(parent->exec_inode);
+        child->exec_inode = fs_inode_hold(parent->exec_inode);
     }
     return vm_copy_vmas(child, parent);
 }

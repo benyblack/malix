@@ -6,6 +6,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "pagecache.h"
+#include "sleeplock.h"
 #include "spinlock.h"
 #include "blkdev.h"
 #include "timer.h"
@@ -165,8 +166,15 @@ static struct ext2_fs ext2_state;
  * These buffers are shared by all ext2 code paths, including the page-cache
  * fill/writeback callbacks invoked from arbitrary processes.  Every public
  * entry point takes ext2_io_lock for its whole body; internal helpers (suffixed
- * _u) must only be called with the lock held. */
-static struct spinlock ext2_io_lock = SPINLOCK_INIT;
+ * _u) must only be called with the lock held.
+ *
+ * The lock sleeps.  It is held across every block the disk is asked for, and
+ * a thread that comes to the filesystem while another waits for the disk
+ * gives up its CPU: a spinlock had it spin there with the interrupts off for
+ * as long as the disk answered.  It is taken under the lock of the files,
+ * which sleeps too, or by the page cache, which holds no lock when it asks
+ * (ext2_fill_page, ext2_writeback_page). */
+static struct sleeplock ext2_io_lock;
 
 static uint8_t bmap_buf[EXT2_MAX_BLOCK_SIZE];
 static uint8_t ind_buf[EXT2_MAX_BLOCK_SIZE];
@@ -1692,11 +1700,11 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
     if (!fs || !fs->mounted) {
         return -EIO;
     }
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     struct ext2_inode di;
     int rc = ext2_read_inode_u(fs, ino, &di);
     if (rc < 0) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return rc;
     }
 
@@ -1707,7 +1715,7 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
      * whole read them.)  A write is given the page of zeros, and makes from it
      * the file's page. */
     if (di.i_size <= (uint64_t)pgidx * PAGE_SIZE) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return PC_PAGE_GONE;
     }
 
@@ -1741,7 +1749,7 @@ static int ext2_fill_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgidx,
             memset((uint8_t *)page_va + from, 0, PAGE_SIZE - from);
         }
     }
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return err;
 }
 
@@ -1765,15 +1773,15 @@ static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgi
         return -EIO;
     }
     struct pc_key key = { mnt, ino };
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     if (!pagecache_page_is_current(key, pgidx, page_va)) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return 0;
     }
     struct ext2_inode di;
     int rc = ext2_read_inode_u(fs, ino, &di);
     if (rc < 0) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return rc;
     }
 
@@ -1795,7 +1803,7 @@ static int ext2_writeback_page(struct vfs_mount *mnt, uint32_t ino, uint32_t pgi
         set_fresh(fs, pblk, false); /* the disk has the file's bytes now */
     }
 
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     if (err == 0 && !placed) {
         return -EAGAIN;
     }
@@ -1807,10 +1815,10 @@ static ssize_t ext2_read(struct inode *in, uint32_t off, void *dst, size_t len) 
         return -EINVAL;
     }
     struct ext2_fs *fs = (struct ext2_fs *)in->fs_priv;
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     struct ext2_inode di;
     int rc = ext2_read_inode_u(fs, in->ino, &di);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     if (rc < 0) {
         return rc;
     }
@@ -1861,19 +1869,19 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
     }
     struct ext2_fs *fs = (struct ext2_fs *)in->fs_priv;
 
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     struct ext2_inode di;
     int rc = ext2_read_inode_u(fs, in->ino, &di);
     if (rc < 0) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return rc;
     }
     if ((di.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return -EISDIR;
     }
     if (len == 0) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return 0;
     }
 
@@ -1903,7 +1911,7 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
 
         /* Page-cache update happens with the io lock released (the page cache
          * takes ext2_io_lock itself on a fill miss). */
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
 
         /* A hole filled with a block of the file's own: the page goes into the
          * cache as zeros, and is not handed out as the file's until the bytes
@@ -1925,12 +1933,12 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
         }
         pagecache_put_page(pg);
 
-        daif = spin_lock_irqsave(&ext2_io_lock);
+        acquire_sleep(&ext2_io_lock);
         done += chunk;
     }
 
     if (done == 0) {
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
         return -ENOSPC;
     }
 
@@ -1941,7 +1949,7 @@ static ssize_t ext2_write(struct inode *in, uint32_t off, const void *src, size_
     di.i_mtime = (uint32_t)timer_walltime_s();
     in->mtime_ns = timer_walltime_ns();
     rc = ext2_write_inode_u(fs, in->ino, &di, false);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     if (rc < 0) {
         return rc;
     }
@@ -2119,9 +2127,9 @@ static void ext2_release(struct inode *in) {
     }
     if (in->unlinked) {
         /* the last to hold a file let go of its name: what it holds goes now */
-        uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+        acquire_sleep(&ext2_io_lock);
         ext2_inode_free_u(in->mount, in->ino, NULL, in->type == FT_DIR);
-        spin_unlock_irqrestore(&ext2_io_lock, daif);
+        release_sleep(&ext2_io_lock);
     }
     /* in->fs_priv points to static ext2_state; do not free it */
     kfree(in);
@@ -2133,9 +2141,9 @@ static void ext2_discard(struct inode *in) {
     if (!in) {
         return;
     }
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     ext2_inode_free_u(in->mount, in->ino, NULL, in->type == FT_DIR);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
 }
 
 
@@ -2144,66 +2152,66 @@ static void ext2_discard(struct inode *in) {
  * page-cache fill/writeback callbacks. */
 
 static int ext2_lookup(struct vfs_mount *mnt, const char *relpath, struct inode **out) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_lookup_l(mnt, relpath, out);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_create(struct vfs_mount *mnt, const char *relpath, uint32_t type,
                        uint32_t mode, struct inode **out) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_create_l(mnt, relpath, type, mode, out);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_chmod(struct inode *in, uint32_t mode) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_chmod_l(in, mode);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_utime(struct inode *in, uint64_t mtime_ns) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_utime_l(in, mtime_ns);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_unlink(struct vfs_mount *mnt, const char *relpath) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_unlink_l(mnt, relpath);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_rename(struct vfs_mount *mnt, const char *oldrel, const char *newrel) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_rename_l(mnt, oldrel, newrel);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_truncate(struct inode *in, uint32_t size) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_truncate_l(in, size);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_readdir(struct inode *dir, uint32_t index, struct malix_dirent *de_out) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_readdir_l(dir, index, de_out);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
 static int ext2_stat(struct inode *in, struct malix_stat *st) {
-    uint64_t daif = spin_lock_irqsave(&ext2_io_lock);
+    acquire_sleep(&ext2_io_lock);
     int rc = ext2_stat_l(in, st);
-    spin_unlock_irqrestore(&ext2_io_lock, daif);
+    release_sleep(&ext2_io_lock);
     return rc;
 }
 
@@ -2262,7 +2270,7 @@ static struct blkdev *ext2_pick_device(void) {
 }
 
 void ext2_init(void) {
-    spin_init(&ext2_io_lock);
+    sleeplock_init(&ext2_io_lock, "ext2_io_lock");
     memset(&ext2_state, 0, sizeof(ext2_state));
 
     struct blkdev *dev = ext2_pick_device();
