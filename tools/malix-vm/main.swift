@@ -943,10 +943,10 @@ private func buildConfiguration(from options: Options, kernel kernelURL: URL,
         commandLine += " epoch=\(Int(Date().timeIntervalSince1970))"
     }
     // A system disk is the root of the system it boots: the kernel is told to
-    // take the first disk as /, where the tree is.  A command line that names
-    // a root of its own keeps it.
+    // take the first partition of the first disk as /, where the tree is.  A
+    // command line that names a root of its own keeps it.
     if rootOnDisk && !commandLine.split(separator: " ").contains(where: { $0.hasPrefix("root=") }) {
-        commandLine += " root=vblk0"
+        commandLine += " root=vblk0p1"
     }
     bootLoader.commandLine = commandLine
 

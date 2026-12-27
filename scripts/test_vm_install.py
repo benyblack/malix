@@ -20,9 +20,10 @@ sha256.  Started on such a disk with --kernel as well, it falls back on that
 at a reboot and says why; with no --kernel it refuses to start.  In the end
 the disk alone, with no --kernel, boots the machine.
 
-Then a disk with the system on it, as make system makes it: the tree of the
-image as files of the disk, and the kernel in /boot.  The window boots it by
-itself, tells the kernel that the disk is the root (root=vblk0), and a file
+Then a disk with the system on it, as make system makes it: a partition
+table, the tree of the image as files of its first partition, and the kernel
+in /boot of it.  The window boots it by itself, tells the kernel that the
+partition is the root (root=vblk0p1), and a file
 made under /root is still there when the machine comes back from a reboot.
 On it make -C /src install puts the image Malix built in /boot and keeps the
 one before as malix.old.img, and the machine comes back in what Malix built.
@@ -121,8 +122,8 @@ class VmSession:
         out = self.read_until("malix:/# ", timeout=20.0)
         assert "[KERNEL PANIC]" not in out, f"Kernel panic during boot:\n{out[-3000:]}"
         if root_on_disk:
-            assert "[ext2] mounted / from vblk0" in out and "[vfs]  the root is on the disk" in out, \
-                f"The disk was not taken as the root:\n{out[-3000:]}"
+            assert "[ext2] mounted / from vblk0p1" in out and "[vfs]  the root is on the disk" in out, \
+                f"The partition was not taken as the root:\n{out[-3000:]}"
         else:
             assert "[ext2] mounted /disk" in out, f"The disk was not mounted:\n{out[-3000:]}"
         return boot_said(out)
@@ -241,6 +242,24 @@ def new_disk(path: str, stage: str = None, size_mib: int = 64) -> None:
     if stage:
         args += ["-d", "/work/" + os.path.relpath(stage, os.path.dirname(path))]
     in_docker(args + ["/work/" + os.path.basename(path)], os.path.dirname(path))
+
+
+def new_system_disk(path: str, stage: str, size_mib: int = 128) -> None:
+    """a disk at PATH, of SIZE_MIB, as scripts/install.py writes one: a partition
+    table, and the directory STAGE as the ext2 filesystem of its first
+    partition.  mke2fs runs in Docker, the table is written here"""
+    size = size_mib * 1024 * 1024
+    with open(path, "wb") as f:
+        f.truncate(size)
+    sectors = size // 512
+    count = sectors - installer.FIRST_SECTOR
+    args = ["mke2fs", "-t", "ext2", "-b", "4096", "-F", "-q",
+            "-d", "/work/" + os.path.relpath(stage, os.path.dirname(path)),
+            "-E", "offset=%d" % (installer.FIRST_SECTOR * 512),
+            "/work/" + os.path.basename(path), str(count // 8)]
+    in_docker(args, os.path.dirname(path))
+    with open(path, "r+b") as f:
+        f.write(installer.partition_table(sectors))
 
 
 def refused(launcher: str, disk: str) -> str:
@@ -451,7 +470,7 @@ def main() -> int:
         system_dir = os.path.join(workdir, "system")
         files = installer.stage_tree(os.path.join(system_dir, "stage"), elf, image)
         system = os.path.join(system_dir, "system.img")
-        new_disk(system, os.path.join(system_dir, "stage"), 128)
+        new_system_disk(system, os.path.join(system_dir, "stage"), 128)
         sess = VmSession(launcher, None, system)
         said = sess.start(root_on_disk=True)
         assert said == {"boot": 1, "kernel": f"/boot/malix.img from the disk {system}",
@@ -459,11 +478,11 @@ def main() -> int:
         print(f"[pass] the window boots a system disk by itself: the kernel in its /boot, "
               f"with {files} files of the tree around it")
         out = sess.run("cat /proc/cmdline")
-        assert "root=vblk0" in out, f"The window did not tell the kernel that the disk is the root:\n{out}"
+        assert "root=vblk0p1" in out, f"The window did not tell the kernel that the partition is the root:\n{out}"
         out = sess.run("ls /")
         for name in ("boot/", "root/", "bin/", "src/"):
             assert name in out, f"{name} is not in the root of the system disk:\n{out}"
-        print("[pass] the disk is the root: the window gives the kernel root=vblk0, and / is the tree of the disk")
+        print("[pass] the partition is the root: the window gives the kernel root=vblk0p1, and / is the tree of the disk")
         sess.run("echo kept in the window > /root/note")
         said = sess.reboot(2)
         assert said["boot"] == 2 and said["kernel"] == f"/boot/malix.img from the disk {system}", said
@@ -508,7 +527,7 @@ def main() -> int:
             shutil.copyfile(image, os.path.join(boot, "malix.img"))  # the new one, whole
             tear(boot)
             img = os.path.join(d, "system.img")
-            new_disk(img, stage, 128)
+            new_system_disk(img, stage, 128)
             return img
 
         def under_another_sum(boot):
