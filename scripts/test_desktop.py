@@ -450,11 +450,19 @@ def main() -> int:
             sendkey(key)
         expect(r"\[desktop\] char 13(?=[\r\n])", timeout=45.0)
         wait_console(r"arrows-ok\r*\n")
+        since = len(buf)
         sendkey("up")   # the command that just ran
+        # once, and not twice: a keyboard says the report of a held key again
+        # (QEMU: for every arrow key), and the kernel used to read two reports
+        # at once on two CPUs, each against the keys of neither
+        released = expect(r"\[desktop\] key 103 up(?=[\r\n])", timeout=10.0, since=since)
+        presses = len(re.findall(r"\[desktop\] key 103 down", buf[since:released.end()]))
+        assert presses == 1, \
+            f"Up reached the desktop {presses} times for one press:\n{buf[since:released.end()][-1500:]}"
         sendkey("ret")
         wait_console(r"arrows-ok\r*\n")
         print("[pass] arrow keys in the terminal: Left and Delete take a stray "
-              "character out, Up recalls the command")
+              "character out, Up recalls the command, pressed once")
 
         # --- 5. close the Terminal with its close box; nothing must linger ---
         click(t1[0] + t1[2] - 11, t1[1] + 11)  # centre of Terminal's close box
