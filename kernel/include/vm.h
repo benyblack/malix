@@ -35,6 +35,11 @@ struct inode;
  * it having been cut since the mapping was made.  The thread takes SIGBUS. */
 #define VM_FAULT_SIGBUS 1
 
+/* What vm_handle_fault_locked answers where it cannot go on under the lock of
+ * the space: what it needs is the disk's to answer, and is asked for outside
+ * the lock (struct fault_ask, vm.c), and the fault is taken again. */
+#define VM_FAULT_ASK 2
+
 /* A VM area.  Areas are owned by their process and are only touched from that
  * process's own thread (syscall or its page faults), so no extra lock beyond
  * the scheduler's proc_lock handoff is required. */
@@ -49,6 +54,9 @@ struct vma {
                         * mid-page; the tail reads as zeros, like ELF BSS) */
     struct inode *file; /* held reference for VMA_BACK_FILE */
 };
+
+/* Ranges of files a space has to write back once its lock is let go */
+#define VM_SYNC_PENDING 8
 
 /* Shared address space (CLONE_VM): pagetable + VMA table + heap/mmap cursors.
  * The VMA table is mutated only under `lock` (concurrent mmap/munmap from
@@ -66,6 +74,18 @@ struct mm {
     /* Table pages emptied by zaps, freed after the TLB flush (mmu.c) */
     void              *parked_tbl[MM_PARKED_TABLES];
     uint32_t           nparked;
+    /* What a shared file mapping wrote, and the end of the mapping or msync
+     * is to send back to the file: pages FIRST to LAST of the file INO of
+     * MOUNT.  The disk is not waited for under the lock of the space, a
+     * spinlock: noted under it, and written once it is let go
+     * (vm_sync_pending, vm.c).  More at once than there is room for, and
+     * every file is written. */
+    struct vfs_mount *sync_mount[VM_SYNC_PENDING];
+    uint32_t          sync_ino[VM_SYNC_PENDING];
+    uint32_t          sync_first[VM_SYNC_PENDING];
+    uint32_t          sync_last[VM_SYNC_PENDING];
+    uint32_t          nsync;
+    bool              sync_all;
 };
 
 struct proc;

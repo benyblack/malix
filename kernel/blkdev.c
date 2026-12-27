@@ -7,7 +7,7 @@
  * Block device registry + MBR partition parser.
  *
  * Devices are static; the registry is filled during boot (single-threaded)
- * and read afterwards, so a lock only guards the partition scan buffer.
+ * and read afterwards, so a lock only guards the registry as a scan fills it.
  */
 
 static struct blkdev blkdevs[BLKDEV_MAX_DEVICES + BLKDEV_MAX_PARTITIONS];
@@ -182,7 +182,6 @@ int blkdev_write(struct blkdev *dev, uint64_t sector, uint32_t count,
 /* --- MBR partition table scan --- */
 
 static struct spinlock mbr_lock = SPINLOCK_INIT;
-static uint8_t mbr_sector[BLKDEV_SECTOR_SIZE];
 
 static uint32_t mbr_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
@@ -194,14 +193,16 @@ int blkdev_scan_partitions(struct blkdev *disk) {
         return -EINVAL;
     }
 
-    uint64_t daif = spin_lock_irqsave(&mbr_lock);
+    /* The first sector is read before the lock is taken: the disk is asked
+     * through a lock that sleeps, which no spinlock may be held for. */
+    uint8_t mbr_sector[BLKDEV_SECTOR_SIZE];
     int rc = dev_io_raw(disk, 0, 1, mbr_sector, false);
     if (rc < 0) {
-        spin_unlock_irqrestore(&mbr_lock, daif);
         kprintf("[blkdev] %s: cannot read sector 0 (%d)\n", disk->name, rc);
         return rc;
     }
 
+    uint64_t daif = spin_lock_irqsave(&mbr_lock);
     uint16_t sig = (uint16_t)(mbr_sector[MBR_SIG_OFFSET] |
                               ((uint16_t)mbr_sector[MBR_SIG_OFFSET + 1] << 8));
     if (sig != MBR_SIG) {

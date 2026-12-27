@@ -115,15 +115,59 @@ static int vma_alloc_slot(struct mm *m) {
     return vma_find_free_slot(m);
 }
 
-/* Release a mapped user page according to its kind.  Shared file pages are
- * synced back to the file first (writeback before dropping the mapping).
+/* What a shared file mapping wrote, and the end of the mapping or an msync
+ * is to send back to the file.  The disk is not waited for under the lock of
+ * a space, which is a spinlock: the pages are noted under the lock and
+ * written once it is let go (vm_sync_pending).  mm->lock held. */
+static void sync_note(struct mm *m, const struct inode *file, uint32_t first, uint32_t last) {
+    if (m->sync_all) {
+        return;
+    }
+    for (uint32_t i = 0; i < m->nsync; i++) {
+        if (m->sync_mount[i] == file->mount && m->sync_ino[i] == file->ino &&
+            first <= m->sync_last[i] + 1U && m->sync_first[i] <= last + 1U) {
+            if (first < m->sync_first[i]) {
+                m->sync_first[i] = first;
+            }
+            if (last > m->sync_last[i]) {
+                m->sync_last[i] = last;
+            }
+            return;
+        }
+    }
+    if (m->nsync == VM_SYNC_PENDING) {
+        m->sync_all = true;
+        return;
+    }
+    uint32_t i = m->nsync++;
+    m->sync_mount[i] = file->mount;
+    m->sync_ino[i]   = file->ino;
+    m->sync_first[i] = first;
+    m->sync_last[i]  = last;
+}
+
+/* The lock of the space is not held: the disk may be waited for. */
+static void vm_sync_pending(struct mm *m) {
+    if (m->sync_all) {
+        m->sync_all = false;
+        m->nsync = 0;
+        pagecache_flush_all();
+        return;
+    }
+    for (uint32_t i = 0; i < m->nsync; i++) {
+        struct pc_key key = { m->sync_mount[i], m->sync_ino[i] };
+        pagecache_sync_range(key, m->sync_first[i], m->sync_last[i]);
+    }
+    m->nsync = 0;
+}
+
+/* Release a mapped user page according to its kind.  What a shared file
+ * mapping wrote into it is written back by the one that ends the mapping,
+ * once the lock of the space is let go (sync_note, vm_sync_pending).
  * Exported for the address-space teardown in vm_mm_release. */
-static void release_mapped_page(uint64_t pa, const struct vma *vma) {
+static void release_mapped_page(uint64_t pa) {
     void *kva = (void *)PHYS_TO_VIRT(pa);
     if (pagecache_owns_pa(pa)) {
-        if (vma && (vma->flags & VMA_MAP_SHARED)) {
-            pagecache_sync_page(kva);
-        }
         pagecache_put_page(kva);
     } else if (pa == mmu_zero_page_pa()) {
         /* shared zero page: static, never freed */
@@ -136,11 +180,27 @@ static void release_mapped_page(uint64_t pa, const struct vma *vma) {
  * per-mm: the caller holds mm->lock, or owns the last reference (teardown). */
 static void zap_range(struct mm *m, uint64_t addr, uint64_t len,
                       const struct vma *vma) {
+    /* a shared mapping of a file: what it wrote goes back to the file */
+    bool shared = vma && vma->file && (vma->flags & VMA_MAP_SHARED);
+    bool any = false;
+    uint64_t first_va = 0, last_va = 0;
     for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
         uint64_t pa = mmu_zap_user_page(m, m->pagetable, va);
         if (pa) {
-            release_mapped_page(pa, vma);
+            release_mapped_page(pa);
+            if (shared) {
+                if (!any) {
+                    first_va = va;
+                }
+                last_va = va;
+                any = true;
+            }
         }
+    }
+    if (any) {
+        uint64_t off = vma->file_off - vma->start;
+        sync_note(m, vma->file, (uint32_t)((first_va + off) >> PAGE_SHIFT),
+                  (uint32_t)((last_va + off) >> PAGE_SHIFT));
     }
     /* Only now may the table pages emptied above return to the allocator */
     tlb_flush_all();
@@ -489,6 +549,7 @@ int64_t vm_mmap(struct proc *p, uint64_t addr, uint64_t length, uint32_t prot,
     uint64_t daif = spin_lock_irqsave(&m->lock);
     int64_t r = vm_mmap_locked(m, p->fdtab, addr, length, prot, flags, fd, offset);
     spin_unlock_irqrestore(&m->lock, daif);
+    vm_sync_pending(m);
     return r;
 }
 
@@ -511,6 +572,7 @@ int64_t vm_munmap(struct proc *p, uint64_t addr, uint64_t length) {
         m->mmap_next = addr;
     }
     spin_unlock_irqrestore(&m->lock, daif);
+    vm_sync_pending(m);
     return 0;
 }
 
@@ -547,6 +609,7 @@ int64_t vm_madvise_dontneed(struct proc *p, uint64_t addr, uint64_t length) {
         zap_range(m, zap_from, zap_to - zap_from, v);
     }
     spin_unlock_irqrestore(&m->lock, daif);
+    vm_sync_pending(m);
     return 0;
 }
 
@@ -578,14 +641,15 @@ int64_t vm_msync(struct proc *p, uint64_t addr, uint64_t length) {
         uint64_t ov_to   = (addr + len) < ve ? (addr + len) : ve;
         uint32_t first   = (uint32_t)((ov_from - v->start + v->file_off) >> PAGE_SHIFT);
         uint32_t last    = (uint32_t)((ov_to - 1 - v->start + v->file_off) >> PAGE_SHIFT);
-        struct pc_key key = { v->file->mount, v->file->ino };
-        pagecache_sync_range(key, first, last);
+        /* written once the lock of the space is let go */
+        sync_note(m, v->file, first, last);
     }
     if (!found && !vm_find_vma(p, addr)) {
         spin_unlock_irqrestore(&m->lock, daif);
         return -ENOMEM;
     }
     spin_unlock_irqrestore(&m->lock, daif);
+    vm_sync_pending(m);
     return 0;
 }
 
@@ -888,6 +952,7 @@ int64_t vm_mremap(struct proc *p, uint64_t old_addr, uint64_t old_len,
     uint64_t daif = spin_lock_irqsave(&m->lock);
     int64_t r = vm_mremap_locked(m, old_addr, old_len, new_len, flags, new_addr);
     spin_unlock_irqrestore(&m->lock, daif);
+    vm_sync_pending(m);
     return r;
 }
 
@@ -1015,6 +1080,31 @@ static uint64_t file_size_now(struct inode *in) {
     return in->size;
 }
 
+/* What a fault under the lock of a space cannot do there, and asks of the
+ * one taking the fault outside the lock (vm_take_fault): the page of a file,
+ * which may be the disk's to answer, and the size of the file, which the
+ * filesystem is asked for under its lock that sleeps. */
+struct fault_ask {
+    bool          page;      /* the page KEY.PGIDX of the file, to be had of the cache */
+    struct pc_key key;
+    uint32_t      pgidx;
+    struct inode *file;      /* held (a reference) since the ask, let go of outside */
+    bool          sized;     /* the size of SIZE_FILE was read, outside the lock: */
+    uint64_t      size_now;
+    struct inode *size_file; /* held (a reference) while the fault goes on */
+};
+
+/* The fault asks for the page of FILE at KEY.PGIDX, or for the size of FILE
+ * alone.  mm->lock held: the inode is held without the lock of the files. */
+static int fault_ask_for(struct fault_ask *ask, struct pc_key key, uint32_t pgidx,
+                         struct inode *file, bool page) {
+    ask->page  = page;
+    ask->key   = key;
+    ask->pgidx = pgidx;
+    ask->file  = fs_inode_hold(file);
+    return VM_FAULT_ASK;
+}
+
 /* Map a page of a file-backed VMA at va.  mm->lock held.
  *
  * A page is the file's or it is not.  The mapping covers as much of the
@@ -1023,7 +1113,8 @@ static uint64_t file_size_now(struct inode *in) {
  * SIGBUS, as on Linux.  (It was a page of zeros.)  Past file_len, a loaded
  * segment keeps zeros for its BSS (VMA_TAIL_ZERO), and a mapping a program
  * made has the file's page, or SIGBUS where the file has none. */
-static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool write) {
+static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool write,
+                              struct fault_ask *ask) {
     uint32_t pgidx_in_vma = (uint32_t)((va - v->start) >> PAGE_SHIFT);
     uint64_t page_file_start = v->file_off + ((uint64_t)pgidx_in_vma << PAGE_SHIFT);
     /* how much of the mapping's file data is on the page, as it was made */
@@ -1053,34 +1144,46 @@ static int fault_in_file_page(struct mm *m, struct vma *v, uint64_t va, bool wri
      * or an unlink took out of a file is not in the cache.  So the file is
      * not asked here, and the faults of a program's own pages cost what they
      * did. */
+    /* the size of the file as it was read outside the lock, for this file */
+    bool sized = ask->sized && ask->size_file == v->file;
     void *pg = NULL;
     int64_t have = (int64_t)PAGE_SIZE;
     if (data_avail >= (int64_t)PAGE_SIZE) {
         pg = pagecache_get_page(key, pgidx, false, NULL);
     }
     if (!pg) {
-        /* how much of the file is on the page now */
-        have = (int64_t)file_size_now(v->file) - (int64_t)page_file_start;
-        if (have <= 0) {
-            return VM_FAULT_SIGBUS;
+        if (sized) {
+            /* how much of the file is on the page now */
+            have = (int64_t)ask->size_now - (int64_t)page_file_start;
+            if (have <= 0) {
+                return VM_FAULT_SIGBUS;
+            }
+            if (data_avail > 0 && data_avail < have) {
+                have = data_avail; /* the BSS of the segment starts on this page */
+            }
+            /* in the cache since the page was had of it outside the lock */
+            pg = pagecache_get_page(key, pgidx, false, NULL);
         }
-        if (data_avail > 0 && data_avail < have) {
-            have = data_avail; /* the BSS of the segment starts on this page */
-        }
-        bool gone = false;
-        pg = pagecache_get_page(key, pgidx, true, &gone);
         if (!pg) {
-            /* the file was cut since its size was read a moment ago */
-            return gone ? VM_FAULT_SIGBUS : -ENOMEM;
+            /* The page is had of the page cache outside the lock of the
+             * space, where the disk may be asked, and the size of the file is
+             * read there too: the fault is taken again then (vm_take_fault).
+             * A page taken out of the cache meanwhile is asked for again. */
+            return fault_ask_for(ask, key, pgidx, v->file, true);
         }
     }
     /* A write is making the page and has not said the file's new size: the
      * page is not the file's yet.  What the file has now is asked, and a page
      * past that is not mapped. */
-    if (pagecache_page_filling(pg) &&
-        (int64_t)file_size_now(v->file) <= (int64_t)page_file_start) {
-        pagecache_put_page(pg);
-        return VM_FAULT_SIGBUS;
+    if (pagecache_page_filling(pg)) {
+        if (!sized) {
+            pagecache_put_page(pg);
+            return fault_ask_for(ask, key, pgidx, v->file, false);
+        }
+        if ((int64_t)ask->size_now <= (int64_t)page_file_start) {
+            pagecache_put_page(pg);
+            return VM_FAULT_SIGBUS;
+        }
     }
     if (have >= (int64_t)PAGE_SIZE) {
         /* Full page of file data: shared page-cache page */
@@ -1189,7 +1292,7 @@ static int break_cow(struct mm *m, struct vma *v, uint64_t va, uint64_t pte) {
 
 /* mm->lock held */
 static int vm_handle_fault_locked(struct mm *m, uint64_t fault_va, bool write,
-                                  bool instr) {
+                                  bool instr, struct fault_ask *ask) {
     if (!m || !m->pagetable) {
         return -1;
     }
@@ -1239,7 +1342,7 @@ static int vm_handle_fault_locked(struct mm *m, uint64_t fault_va, bool write,
     }
 
     if (v->backing == VMA_BACK_FILE) {
-        return fault_in_file_page(m, v, va, write);
+        return fault_in_file_page(m, v, va, write, ask);
     }
     if (v->backing == VMA_BACK_ZERO) {
         if (write) {
@@ -1259,15 +1362,69 @@ static int vm_handle_fault_locked(struct mm *m, uint64_t fault_va, bool write,
     return -1;
 }
 
+/* A fault of P at FAULT_VA: taken under the lock of its space, and where
+ * that asks for what is the disk's to answer, answered outside the lock and
+ * taken again.  The lock of a space is a spinlock: a page read from the disk
+ * under it kept the interrupts off of that CPU for as long as the disk
+ * answered, and of every one that came to that space or to the disk. */
+#define VM_FAULT_PASSES 32
+
+static int vm_take_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
+    struct mm *m = p->mm;
+    struct fault_ask ask;
+    memset(&ask, 0, sizeof(ask));
+    int rc = -ENOMEM;
+    for (int pass = 0; pass < VM_FAULT_PASSES; pass++) {
+        uint64_t daif = spin_lock_irqsave(&m->lock);
+        rc = vm_handle_fault_locked(m, fault_va, write, instr, &ask);
+        spin_unlock_irqrestore(&m->lock, daif);
+        if (rc != VM_FAULT_ASK) {
+            break;
+        }
+        /* Outside the lock of the space.  The size of the file is asked of
+         * the filesystem, and the page of the page cache, which may ask the
+         * disk; all through locks that sleep.  The reference on the file,
+         * taken under the lock with the ask, keeps the inode for it: the
+         * mapping that held it may have been let go of meanwhile. */
+        if (ask.sized && ask.size_file != ask.file) {
+            fs_inode_put(ask.size_file); /* it is another file that is asked of now */
+            ask.sized = false;
+        }
+        ask.size_now = file_size_now(ask.file);
+        if (ask.sized) {
+            fs_inode_put(ask.file);
+        } else {
+            ask.size_file = ask.file;
+            ask.sized = true;
+        }
+        if (ask.page) {
+            /* Only a page the file has is had of the cache, as the fault
+             * under the lock asked the file's size first: a page kept from
+             * before a cut is not the file's, though the cache still has
+             * it. */
+            if (ask.size_now > ((uint64_t)ask.pgidx << PAGE_SHIFT)) {
+                void *pg = pagecache_get_page(ask.key, ask.pgidx, true, NULL);
+                if (pg) {
+                    pagecache_put_page(pg);
+                }
+            }
+            ask.page = false;
+        }
+    }
+    if (ask.sized) {
+        fs_inode_put(ask.size_file);
+    }
+    if (rc == VM_FAULT_ASK) {
+        rc = -ENOMEM; /* asked that many times, and the page was never the file's to map */
+    }
+    return rc;
+}
+
 int vm_handle_fault(struct proc *p, uint64_t fault_va, bool write, bool instr) {
     if (!p || !p->mm) {
         return -1;
     }
-    struct mm *m = p->mm;
-    uint64_t daif = spin_lock_irqsave(&m->lock);
-    int rc = vm_handle_fault_locked(m, fault_va, write, instr);
-    spin_unlock_irqrestore(&m->lock, daif);
-    return rc;
+    return vm_take_fault(p, fault_va, write, instr);
 }
 
 int vm_ensure_mapped(struct proc *p, uint64_t va, bool write) {
@@ -1283,12 +1440,12 @@ int vm_ensure_mapped(struct proc *p, uint64_t va, bool write) {
     }
     struct mm *m = p->mm;
     uint64_t daif = spin_lock_irqsave(&m->lock);
-    if (mmu_get_user_pte(m->pagetable, page) & 1UL) {
-        spin_unlock_irqrestore(&m->lock, daif);
+    bool mapped = (mmu_get_user_pte(m->pagetable, page) & 1UL) != 0UL;
+    spin_unlock_irqrestore(&m->lock, daif);
+    if (mapped) {
         return 0;
     }
-    int rc = vm_handle_fault_locked(m, page, write, false);
-    spin_unlock_irqrestore(&m->lock, daif);
+    int rc = vm_take_fault(p, page, write, false);
     /* The kernel reached for the page itself, for a syscall or a futex: the
      * address is not one it can use, which is all the caller is told */
     return rc == VM_FAULT_SIGBUS ? -1 : rc;
@@ -1343,11 +1500,27 @@ void vm_mm_release(struct mm *m) {
         for (uint32_t i = 0; i < vcap; i++) {
             struct vma *v = &vmas[i];
             if (v->len > 0) {
+                /* a shared mapping of a file: what it wrote goes back to the file */
+                bool shared = v->file && (v->flags & VMA_MAP_SHARED);
+                uint64_t first_va = 0, last_va = 0;
+                bool any = false;
                 for (uint64_t va = v->start; va < v->start + v->len; va += PAGE_SIZE) {
                     uint64_t pa = mmu_zap_user_page(m, pt, va);
                     if (pa) {
-                        release_mapped_page(pa, v);
+                        release_mapped_page(pa);
+                        if (shared) {
+                            if (!any) {
+                                first_va = va;
+                            }
+                            last_va = va;
+                            any = true;
+                        }
                     }
+                }
+                if (any) {
+                    uint64_t off = v->file_off - v->start;
+                    sync_note(m, v->file, (uint32_t)((first_va + off) >> PAGE_SHIFT),
+                              (uint32_t)((last_va + off) >> PAGE_SHIFT));
                 }
             }
             if (v->file) {
@@ -1374,6 +1547,7 @@ void vm_mm_release(struct mm *m) {
         fs_inode_put(exec_in);
         pagecache_evict_clean(key);
     }
+    vm_sync_pending(m);
     kfree(m);
 }
 
