@@ -90,16 +90,22 @@ static bool get_octal(const uint8_t *field, int digits, uint64_t *v) {
     return true;
 }
 
-static void write_header(const char *name, uint32_t mode, uint64_t size, char type) {
+/* The header of one entry: its name, bits, size and kind; and for a link,
+ * LINK, what it names, in the hundred characters the format keeps for it */
+static void write_header(const char *name, uint32_t mode, uint64_t size, char type,
+                         const char *link) {
     uint8_t hb[BLOCK];
     memset(hb, 0, sizeof(hb));
     size_t n = strlen(name);
-    if (n > 99) {
+    if (n > 99 || (link && strlen(link) > 99)) {
         dprintf(STDERR_FILENO, "tar: %s: a name of %lu characters; the ustar format holds 100\n",
                 name, (uint64_t)n);
         exit(2);
     }
     memcpy(hb, name, n);
+    if (link) {
+        memcpy(hb + 157, link, strlen(link));
+    }
     put_octal(hb + 100, 7, mode & 07777);
     put_octal(hb + 108, 7, 0);
     put_octal(hb + 116, 7, 0);
@@ -117,8 +123,22 @@ static void write_header(const char *name, uint32_t mode, uint64_t size, char ty
     out(hb, BLOCK);
 }
 
+/* A link: a header of the kind of a link, with what it names in the place
+ * the format keeps for it, and nothing after it.  GNU tar writes the same
+ * for a link it does not go through. */
+static void archive_link(const char *path, const char *name, const struct malix_stat *st) {
+    char target[101];
+    ssize_t n = readlink(path, target, sizeof(target));
+    if (n < 0 || n > 99) {
+        dprintf(STDERR_FILENO, "tar: %s: a link naming more than 100 characters, or none\n", path);
+        exit(2);
+    }
+    target[n] = '\0';
+    write_header(name, st->mode, 0, '2', target);
+}
+
 static void archive_file(const char *path, const char *name, const struct malix_stat *st) {
-    write_header(name, st->mode, st->size, '0');
+    write_header(name, st->mode, st->size, '0', NULL);
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         dprintf(STDERR_FILENO, "tar: %s: cannot open\n", path);
@@ -175,7 +195,7 @@ static void archive_dir(const char *path, const char *name) {
         exit(2);
     }
     struct malix_stat st;
-    if (stat(path, &st) != 0) {
+    if (lstat(path, &st) != 0) {
         dprintf(STDERR_FILENO, "tar: %s: cannot stat\n", path);
         exit(2);
     }
@@ -188,7 +208,7 @@ static void archive_dir(const char *path, const char *name) {
     memcpy(dname, name, n);
     dname[n] = '/';
     dname[n + 1] = '\0';
-    write_header(dname, st.mode, 0, '5');
+    write_header(dname, st.mode, 0, '5', NULL);
 
     char **names = NULL;
     int count = 0, cap = 0;
@@ -223,10 +243,11 @@ static void archive_dir(const char *path, const char *name) {
     free(dname);
 }
 
-/* one operand: a file's contents, or a directory and everything below it */
+/* one operand: a file's contents, a directory and everything below it, or a
+ * link as the link it is: the last name is not gone through */
 static void archive_path(const char *path, const char *name) {
     struct malix_stat st;
-    if (stat(path, &st) != 0) {
+    if (lstat(path, &st) != 0) {
         dprintf(STDERR_FILENO, "tar: %s: cannot stat\n", path);
         exit(2);
     }
@@ -234,6 +255,8 @@ static void archive_path(const char *path, const char *name) {
         archive_dir(path, name);
     } else if (st.type == FT_FILE) {
         archive_file(path, name, &st);
+    } else if (st.type == FT_LNK) {
+        archive_link(path, name, &st);
     } else {
         dprintf(STDERR_FILENO, "tar: %s: not a file or a directory\n", path);
         exit(2);

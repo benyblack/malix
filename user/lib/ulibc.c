@@ -87,6 +87,18 @@ int unlink(const char *path) {
     return (int)__malix_syscall(SYS_UNLINK, (uint64_t)path, 0, 0, 0);
 }
 
+int lstat(const char *path, struct malix_stat *st) {
+    return (int)__malix_syscall(SYS_LSTAT, (uint64_t)path, (uint64_t)st, 0, 0);
+}
+
+int symlink(const char *target, const char *linkpath) {
+    return (int)__malix_syscall(SYS_SYMLINK, (uint64_t)target, (uint64_t)linkpath, 0, 0);
+}
+
+ssize_t readlink(const char *path, char *buf, size_t size) {
+    return (ssize_t)__malix_syscall(SYS_READLINK, (uint64_t)path, (uint64_t)buf, (uint64_t)size, 0);
+}
+
 int rename(const char *oldpath, const char *newpath) {
     return (int)__malix_syscall(SYS_RENAME, (uint64_t)oldpath, (uint64_t)newpath, 0, 0);
 }

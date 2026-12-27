@@ -28,7 +28,14 @@ int          close(int fd);
 /* What a file is: its kind, its size, its permission bits and the time of
  * its last change to the nanosecond (<malix/syscall.h>) */
 int          stat(const char *path, struct malix_stat *st);
+/* stat of the last name taken for what it is, a link included: lstat */
+int          lstat(const char *path, struct malix_stat *st);
 int          readdir(int fd, uint32_t index, struct malix_dirent *de);
+/* A link, a name which stands for the path it names: made at LINKPATH naming
+ * TARGET; and what the link at PATH names, in BUF as far as SIZE holds it,
+ * with no end, and how many characters that is */
+int          symlink(const char *target, const char *linkpath);
+ssize_t      readlink(const char *path, char *buf, size_t size);
 int          mkdir(const char *path);
 int          mkdir_mode(const char *path, uint32_t mode);   /* mkdir gives 0777 */
 int          chmod(const char *path, uint32_t mode);

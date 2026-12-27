@@ -74,6 +74,12 @@
 /* A file under another name, in one step: (old, new) */
 #define SYS_RENAME       67
 
+/* A link: made at (linkpath) naming (target); read into (buf, size); and a
+ * stat of the last name taken for what it is, a link included */
+#define SYS_SYMLINK      68
+#define SYS_READLINK     69
+#define SYS_LSTAT        70
+
 /* A datagram to an address, and one from wherever it came, with the address
  * of who sent it: (fd, buf, len, ip, port), the address and the port each
  * one word */

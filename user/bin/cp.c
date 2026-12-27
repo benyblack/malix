@@ -103,6 +103,23 @@ static int copy_file(const char *src, const char *dst, const struct malix_stat *
     return 0;
 }
 
+/* A link is copied as the link it is, naming what the one copied names: not
+ * as a copy of what it names. */
+static int copy_link(const char *src, const char *dst) {
+    static char target[512];
+    ssize_t n = readlink(src, target, sizeof(target) - 1);
+    if (n < 0) {
+        cannot("read the link", src);
+        return 1;
+    }
+    target[n] = '\0';
+    if (symlink(target, dst) < 0) {
+        cannot("create link", dst);
+        return 1;
+    }
+    return 0;
+}
+
 static int copy_tree(const char *src, const char *dst, const struct malix_stat *st, bool keep) {
     if (mkdir_mode(dst, st->mode) != 0) {
         cannot("create directory", dst);
@@ -125,13 +142,17 @@ static int copy_tree(const char *src, const char *dst, const struct malix_stat *
         char *s = in_dir(src, de.name);
         char *d = in_dir(dst, de.name);
         struct malix_stat cst;
-        if (stat(s, &cst) != 0) {
+        /* the last name is taken for what it is: a link of the tree is copied
+         * as the link it is, as cp -r of GNU's copies one */
+        if (lstat(s, &cst) != 0) {
             cannot("stat", s);
             rc = 1;
         } else if (cst.type == FT_DIR) {
             rc = copy_tree(s, d, &cst, keep);
         } else if (cst.type == FT_FILE) {
             rc = copy_file(s, d, &cst, keep);
+        } else if (cst.type == FT_LNK) {
+            rc = copy_link(s, d);
         } else {
             dprintf(STDERR_FILENO, "cp: %s: not a file or a directory\n", s);
             rc = 1;

@@ -20,11 +20,22 @@
 #define EXT2_S_IFREG                   0x8000U
 #define EXT2_S_IFDIR                   0x4000U
 #define EXT2_S_IFIFO                   0x1000U
+#define EXT2_S_IFLNK                   0xA000U
 
 #define EXT2_FT_UNKNOWN                0U
 #define EXT2_FT_FIFO                   5U
 #define EXT2_FT_REG_FILE               1U
 #define EXT2_FT_DIR                    2U
+#define EXT2_FT_SYMLINK                7U
+
+/* A link keeps its target in its inode where it is shorter than this, in the
+ * sixty bytes that are a file's fifteen words of blocks, and says it has no
+ * blocks; a target this long or longer has one block of its own, the first
+ * word naming it.  Malix, mke2fs and Linux all keep them so; which of the
+ * two a link is, the inode says by its blocks (ext2_link_in_inode_u) */
+#define EXT2_LINK_IN_INODE             60U
+/* links met one inside another on a walk, the most that are followed */
+#define EXT2_LINK_DEPTH                8
 
 #define EXT2_FEATURE_INCOMPAT_FILETYPE 0x0002U
 #define EXT2_INDEX_FL                  0x00001000U
@@ -856,7 +867,29 @@ static void ext2_free_blocks_from_u(struct ext2_fs *fs, struct ext2_inode *di, u
     di->i_blocks = di->i_blocks > count ? di->i_blocks - count : 0;
 }
 
+/* Whether the link DI keeps its target in its inode, and not in a block of
+ * its own.  The inode says so by the blocks it has, none beyond the one of
+ * its extended attributes where it has that, and not by the length of its
+ * target: a short link with such a block has a block, and its words are
+ * still its target.  As e2fsck tells them apart. */
+static bool ext2_link_in_inode_u(const struct ext2_fs *fs, const struct ext2_inode *di) {
+    uint32_t own = (di->i_file_acl != 0U) ? fs->sectors_per_block : 0U;
+    return di->i_blocks == own;
+}
+
 static void ext2_free_all_blocks_u(struct ext2_fs *fs, struct ext2_inode *di) {
+    if ((di->i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
+        /* the words of a link are its target where the inode keeps it, and
+         * no blocks: they were freed as block numbers before, and a target
+         * of one character freed a block of the inode table: "x" is 120 */
+        if (!ext2_link_in_inode_u(fs, di) && di->i_block[0] != 0U &&
+            di->i_block[0] < fs->sb.s_blocks_count) {
+            ext2_free_block_u(fs, di->i_block[0]);
+        }
+        memset(di->i_block, 0, sizeof(di->i_block));
+        di->i_blocks = 0;
+        return;
+    }
     ext2_free_blocks_from_u(fs, di, 0);
     di->i_blocks = 0;
 }
@@ -873,6 +906,9 @@ static uint32_t ext2_mode_to_vfs_type(uint16_t mode) {
     }
     if (fmt == EXT2_S_IFIFO) {
         return FT_FIFO;
+    }
+    if (fmt == EXT2_S_IFLNK) {
+        return FT_LNK;
     }
     return FT_FILE;
 }
@@ -1098,6 +1134,9 @@ static uint8_t ext2_dir_type_of(const struct ext2_inode *di) {
     if (fmt == EXT2_S_IFIFO) {
         return EXT2_FT_FIFO;
     }
+    if (fmt == EXT2_S_IFLNK) {
+        return EXT2_FT_SYMLINK;
+    }
     return EXT2_FT_UNKNOWN;
 }
 
@@ -1158,14 +1197,47 @@ static bool ext2_dir_is_under_u(const struct ext2_fs *fs, uint32_t dir, uint32_t
 
 /* --- Path walking --- */
 
-static int ext2_walk_path(const struct ext2_fs *fs, const char *relpath, uint32_t *ino_out) {
-    uint32_t cur_ino = EXT2_ROOT_INO;
-    if (!relpath || relpath[0] == '\0') {
-        *ino_out = cur_ino;
-        return 0;
+/* What the link DI names: in BUF, with its end, as far as BUFSZ holds it, and
+ * how many characters that is.  (ext2_io_lock held.) */
+static int ext2_link_target_u(const struct ext2_fs *fs, const struct ext2_inode *di,
+                              char *buf, size_t bufsz) {
+    if ((di->i_mode & EXT2_S_IFMT) != EXT2_S_IFLNK) {
+        return -EINVAL;
     }
+    uint32_t len = di->i_size;
+    if (len == 0U || len >= bufsz || len >= fs->block_size) {
+        return -ENAMETOOLONG;
+    }
+    if (ext2_link_in_inode_u(fs, di)) {
+        if (len >= EXT2_LINK_IN_INODE) {
+            return -EIO;
+        }
+        memcpy(buf, di->i_block, len);
+    } else {
+        if (di->i_block[0] == 0U || di->i_block[0] >= fs->sb.s_blocks_count) {
+            return -EIO;
+        }
+        int rc = ext2_read_block_u(fs, di->i_block[0], dir_buf);
+        if (rc < 0) {
+            return rc;
+        }
+        memcpy(buf, dir_buf, len);
+    }
+    buf[len] = '\0';
+    return (int)len;
+}
 
-    const char *p = relpath;
+/* PATH from the directory START to the inode it names, the last name taken
+ * for what it is, a link included: following that is for the one who asked
+ * for the path.  A link met before the last name is gone through: its target
+ * is taken from the root of the filesystem where it is absolute, as every
+ * absolute target is on a disk, and from the directory the link is in where
+ * it is not, and what followed the link's name is walked on from there.  At
+ * the most DEPTH links, one inside another; then -ELOOP. */
+static int ext2_walk_from_u(const struct ext2_fs *fs, uint32_t start, const char *path,
+                            int depth, uint32_t *ino_out) {
+    uint32_t cur_ino = start;
+    const char *p = path;
     while (*p) {
         while (*p == '/') {
             p++;
@@ -1174,13 +1246,13 @@ static int ext2_walk_path(const struct ext2_fs *fs, const char *relpath, uint32_
             break;
         }
 
-        const char *start = p;
+        const char *name = p;
         while (*p && *p != '/') {
             p++;
         }
-        size_t len = (size_t)(p - start);
-        if (len == 0) {
-            continue;
+        size_t len = (size_t)(p - name);
+        while (*p == '/') {
+            p++;
         }
 
         struct ext2_inode cur_di;
@@ -1193,15 +1265,53 @@ static int ext2_walk_path(const struct ext2_fs *fs, const char *relpath, uint32_
         }
 
         uint32_t next_ino = 0;
-        rc = ext2_dir_find_u(fs, &cur_di, start, len, &next_ino);
+        rc = ext2_dir_find_u(fs, &cur_di, name, len, &next_ino);
         if (rc < 0) {
             return rc;
+        }
+        if (*p == '\0') {
+            cur_ino = next_ino;
+            break;
+        }
+
+        struct ext2_inode next_di;
+        rc = ext2_read_inode_u(fs, next_ino, &next_di);
+        if (rc < 0) {
+            return rc;
+        }
+        if ((next_di.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
+            if (depth <= 0) {
+                return -ELOOP;
+            }
+            char target[PATH_MAX];
+            char through[PATH_MAX];
+            rc = ext2_link_target_u(fs, &next_di, target, sizeof(target));
+            if (rc < 0) {
+                return rc;
+            }
+            size_t tlen = (size_t)rc;
+            if (tlen + 1U + strlen(p) >= sizeof(through)) {
+                return -ENAMETOOLONG;
+            }
+            memcpy(through, target, tlen);
+            through[tlen] = '/';
+            strcpy(through + tlen + 1U, p);
+            uint32_t base = (target[0] == '/') ? EXT2_ROOT_INO : cur_ino;
+            return ext2_walk_from_u(fs, base, through, depth - 1, ino_out);
         }
         cur_ino = next_ino;
     }
 
     *ino_out = cur_ino;
     return 0;
+}
+
+static int ext2_walk_path(const struct ext2_fs *fs, const char *relpath, uint32_t *ino_out) {
+    if (!relpath || relpath[0] == '\0') {
+        *ino_out = EXT2_ROOT_INO;
+        return 0;
+    }
+    return ext2_walk_from_u(fs, EXT2_ROOT_INO, relpath, EXT2_LINK_DEPTH, ino_out);
 }
 
 static int ext2_resolve_parent(const struct ext2_fs *fs, const char *relpath,
@@ -1456,6 +1566,100 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
     return 0;
 }
 
+/* A link at RELPATH, naming TARGET: an inode of the kind of a link, with the
+ * target in it where it is short and in one block of its own where it is
+ * not, and a directory entry of the link's kind.  (ext2_io_lock held.) */
+static int ext2_symlink_l(struct vfs_mount *mnt, const char *relpath, const char *target,
+                          struct inode **out) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (!fs || !fs->mounted) {
+        return -EIO;
+    }
+    size_t tlen = strlen(target);
+    if (tlen == 0 || tlen >= PATH_MAX || tlen >= fs->block_size) {
+        return -ENAMETOOLONG;
+    }
+
+    uint32_t parent_ino = 0;
+    char leaf[NAME_MAX];
+    int rc = ext2_resolve_parent(fs, relpath, &parent_ino, leaf);
+    if (rc < 0) {
+        return rc;
+    }
+
+    struct ext2_inode parent_di;
+    rc = ext2_read_inode_u(fs, parent_ino, &parent_di);
+    if (rc < 0) {
+        return rc;
+    }
+
+    uint32_t existing = 0;
+    if (ext2_dir_find_u(fs, &parent_di, leaf, strlen(leaf), &existing) == 0) {
+        return -EEXIST;
+    }
+
+    uint32_t new_ino = ext2_alloc_inode_u(fs, false);
+    if (new_ino == 0) {
+        return -ENOSPC;
+    }
+
+    struct ext2_inode new_di;
+    memset(&new_di, 0, sizeof(new_di));
+    uint32_t now = (uint32_t)timer_walltime_s();
+    new_di.i_mode = (uint16_t)(EXT2_S_IFLNK | 0777U);
+    new_di.i_atime = now;
+    new_di.i_ctime = now;
+    new_di.i_mtime = now;
+    new_di.i_links_count = 1U;
+    new_di.i_size = (uint32_t)tlen;
+
+    if (tlen < EXT2_LINK_IN_INODE) {
+        memcpy(new_di.i_block, target, tlen);
+    } else {
+        uint32_t blk = ext2_alloc_block_u(fs);
+        if (blk == 0) {
+            ext2_free_inode_u(fs, new_ino, false);
+            return -ENOSPC;
+        }
+        memset(dir_buf, 0, fs->block_size);
+        memcpy(dir_buf, target, tlen);
+        rc = ext2_write_block_u(fs, blk, dir_buf);
+        if (rc < 0) {
+            ext2_free_block_u(fs, blk);
+            ext2_free_inode_u(fs, new_ino, false);
+            return rc;
+        }
+        new_di.i_block[0] = blk;
+        new_di.i_blocks = fs->sectors_per_block;
+    }
+
+    rc = ext2_write_inode_u(fs, new_ino, &new_di, true);
+    if (rc < 0) {
+        ext2_free_all_blocks_u(fs, &new_di);
+        ext2_free_inode_u(fs, new_ino, false);
+        return rc;
+    }
+
+    rc = ext2_read_inode_u(fs, parent_ino, &parent_di);
+    if (rc == 0) {
+        rc = ext2_dir_add_u(fs, parent_ino, &parent_di, leaf, new_ino, ext2_dir_type_of(&new_di));
+    }
+    if (rc < 0) {
+        ext2_free_all_blocks_u(fs, &new_di);
+        ext2_free_inode_u(fs, new_ino, false);
+        return rc;
+    }
+
+    if (out) {
+        struct inode *in = ext2_make_vfs_inode(mnt, fs, new_ino, &new_di, relpath);
+        if (!in) {
+            return -ENOMEM;
+        }
+        *out = in;
+    }
+    return 0;
+}
+
 /* The blocks, the number and the pages of the inode INO go: it is nobody's.
  * A directory when IS_DIR.  DI is the inode as the disk has it, read there
  * when NULL.  (ext2_io_lock held.) */
@@ -1471,6 +1675,11 @@ static int ext2_inode_free_u(struct vfs_mount *mnt, uint32_t ino,
         di = &read;
     }
     ext2_free_all_blocks_u(fs, di);
+    /* the block of its extended attributes goes with the inode: another
+     * system put it there, and no file names it any more */
+    if (di->i_file_acl != 0U) {
+        ext2_free_block_u(fs, di->i_file_acl);
+    }
     memset(di, 0, sizeof(*di));
     int rc = ext2_write_inode_u(fs, ino, di, false);
     if (rc < 0) {
@@ -2181,6 +2390,32 @@ static int ext2_utime(struct inode *in, uint64_t mtime_ns) {
     return rc;
 }
 
+static int ext2_symlink(struct vfs_mount *mnt, const char *relpath, const char *target,
+                        struct inode **out) {
+    acquire_sleep(&ext2_io_lock);
+    int rc = ext2_symlink_l(mnt, relpath, target, out);
+    release_sleep(&ext2_io_lock);
+    return rc;
+}
+
+/* What the link IN, of this filesystem, names, in BUF with its end as far as
+ * BUFSZ holds it: how many characters that is.  The inode is read from the
+ * disk, as every one of a mount is made for its lookup. */
+static ssize_t ext2_readlink(struct vfs_mount *mnt, struct inode *in, char *buf, size_t bufsz) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (!fs || !fs->mounted || in->type != FT_LNK) {
+        return -EINVAL;
+    }
+    acquire_sleep(&ext2_io_lock);
+    struct ext2_inode di;
+    int rc = ext2_read_inode_u(fs, in->ino, &di);
+    if (rc == 0) {
+        rc = ext2_link_target_u(fs, &di, buf, bufsz);
+    }
+    release_sleep(&ext2_io_lock);
+    return rc;
+}
+
 static int ext2_unlink(struct vfs_mount *mnt, const char *relpath) {
     acquire_sleep(&ext2_io_lock);
     int rc = ext2_unlink_l(mnt, relpath);
@@ -2220,6 +2455,8 @@ static const struct vfs_ops ext2_ops = {
     .name     = "ext2",
     .lookup   = ext2_lookup,
     .create   = ext2_create,
+    .symlink  = ext2_symlink,
+    .readlink = ext2_readlink,
     .unlink   = ext2_unlink,
     .rename   = ext2_rename,
     .read     = ext2_read,
