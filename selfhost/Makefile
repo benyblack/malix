@@ -54,7 +54,7 @@ CFLAGS := -Iinclude -Ikernel/include -DBUILD_EPOCH=0 $(BOARD_FLAGS)
 RUNTIME_SRCS := lib/crt0.S lib/syscall.S lib/ulibc.c
 LIB_SRCS     := lib/gui.c lib/font8x16.c
 
-PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot \
+PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime date ntpdate poweroff reboot \
          t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest netstress \
          desktop gterm gfile gmon gstall make tar cp sha256sum
 

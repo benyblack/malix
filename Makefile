@@ -175,7 +175,7 @@ GUI_LIB_OBJS := \
 # to move what is built and to tell whether two builds are the same
 BUILD_TOOLS := make tar cp sha256sum
 
-USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest netstress desktop gterm gfile gmon gstall \
+USER_PROGS := init sh ls cat echo mkdir rm touch ps uname free uptime date ntpdate poweroff reboot t1test t2test smptest kill sleep vi gfx ping httpd wget mcc cmp socktest netstress desktop gterm gfile gmon gstall \
              $(BUILD_TOOLS)
 GUI_PROGS  := desktop gterm gfile gmon gstall
 USER_BINS  := $(addprefix $(GCC_DIR)/rootfs/bin/,$(USER_PROGS))

@@ -246,6 +246,208 @@ int64_t uptime_ms(void) {
     return __malix_syscall(SYS_UPTIME, 0, 0, 0, 0);
 }
 
+/* --- The time of day and the calendar --- */
+
+uint64_t walltime_ns(void) {
+    return (uint64_t)__malix_syscall(SYS_WALLTIME, 0, 0, 0, 0);
+}
+
+int settime_ns(uint64_t ns) {
+    return (int)__malix_syscall(SYS_SETTIME, ns, 0, 0, 0);
+}
+
+/* The months are counted as Howard Hinnant's chrono counts them, in a year
+ * that begins in March: March is 0 and February 11, so that the day of a
+ * month in its year is one arithmetic and no table of the lengths of months.
+ * An era is four hundred years, 146097 days, and every era is the same. */
+static uint32_t month_of_march(int month) {
+    return month > 2 ? (uint32_t)month - 3U : (uint32_t)month + 9U;
+}
+
+bool civil_day_is(int year, int month, int day) {
+    static const uint8_t length[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (month < 1 || month > 12 || day < 1) {
+        return false;
+    }
+    uint32_t last = length[month - 1];
+    bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    if (month == 2 && leap) {
+        last = 29;
+    }
+    return (uint32_t)day <= last;
+}
+
+int64_t days_from_civil(int year, int month, int day) {
+    int64_t y = (int64_t)year - (month <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    uint32_t yoe = (uint32_t)(y - era * 400);
+    uint32_t doy = (153U * month_of_march(month) + 2U) / 5U + (uint32_t)day - 1U;
+    uint32_t doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+uint64_t time_of_day_ns(int hour, int minute, int second) {
+    uint64_t s = (uint64_t)hour * 3600UL + (uint64_t)minute * 60UL + (uint64_t)second;
+    return s * 1000000000UL;
+}
+
+void gmtime(uint64_t ns, struct tm *tm) {
+    uint64_t s = ns / 1000000000UL;
+    uint64_t days = s / 86400UL;
+    uint32_t secs = (uint32_t)(s % 86400UL);
+    uint64_t z = days + 719468UL;
+    uint64_t era = z / 146097UL;
+    uint32_t doe = (uint32_t)(z - era * 146097UL);
+    uint32_t yoe = (doe - doe / 1460U + doe / 36524U - doe / 146096U) / 365U;
+    uint64_t y = (uint64_t)yoe + era * 400UL;
+    uint32_t doy = doe - (365U * yoe + yoe / 4U - yoe / 100U);
+    uint32_t mp = (5U * doy + 2U) / 153U;
+    uint32_t d = doy - (153U * mp + 2U) / 5U + 1U;
+    uint32_t m = mp < 10U ? mp + 3U : mp - 9U;
+    if (m <= 2U) {
+        y += 1U;
+    }
+    tm->tm_year = (int)y - 1900;
+    tm->tm_mon = (int)m - 1;
+    tm->tm_mday = (int)d;
+    tm->tm_hour = (int)(secs / 3600U);
+    tm->tm_min = (int)((secs / 60U) % 60U);
+    tm->tm_sec = (int)(secs % 60U);
+    tm->tm_wday = (int)((days % 7U + 4U) % 7U);
+    /* the day of the year that begins in January: from March it is the day
+     * of the year that begins in March and the 59 days before March */
+    tm->tm_yday = (int)(m <= 2U ? doy - 306U : doy + 59U);
+}
+
+/* What strftime writes goes through these two: they count every character,
+ * and write the ones that fit, so that the caller is told how wide the time
+ * is even where the buffer is too narrow for it. */
+static size_t put_str(char *buf, size_t max, size_t n, const char *s) {
+    for (; *s != '\0'; s++) {
+        if (n + 1 < max) {
+            buf[n] = *s;
+        }
+        n++;
+    }
+    return n;
+}
+
+static size_t put_num(char *buf, size_t max, size_t n, uint64_t v, int width, char pad) {
+    char tmp[20];
+    int len = 0;
+    do {
+        tmp[len++] = (char)('0' + (int)(v % 10U));
+        v /= 10U;
+    } while (v != 0U && len < 20);
+    while (len < width && len < 20) {
+        tmp[len++] = pad;
+    }
+    while (len > 0) {
+        len--;
+        if (n + 1 < max) {
+            buf[n] = tmp[len];
+        }
+        n++;
+    }
+    return n;
+}
+
+size_t strftime(char *buf, size_t max, const char *fmt, const struct tm *tm) {
+    static const char *wdays[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char *months[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    size_t n = 0;
+    for (; *fmt != '\0'; fmt++) {
+        if (*fmt != '%') {
+            if (n + 1 < max) {
+                buf[n] = *fmt;
+            }
+            n++;
+            continue;
+        }
+        fmt++;
+        int wday = tm->tm_wday;
+        if (wday < 0 || wday > 6) {
+            wday = 0;
+        }
+        int mon = tm->tm_mon;
+        if (mon < 0 || mon > 11) {
+            mon = 0;
+        }
+        switch (*fmt) {
+        case 'Y': n = put_num(buf, max, n, (uint32_t)tm->tm_year + 1900U, 4, '0'); break;
+        case 'm': n = put_num(buf, max, n, (uint32_t)tm->tm_mon + 1U, 2, '0'); break;
+        case 'd': n = put_num(buf, max, n, (uint32_t)tm->tm_mday, 2, '0'); break;
+        case 'e': n = put_num(buf, max, n, (uint32_t)tm->tm_mday, 2, ' '); break;
+        case 'H': n = put_num(buf, max, n, (uint32_t)tm->tm_hour, 2, '0'); break;
+        case 'M': n = put_num(buf, max, n, (uint32_t)tm->tm_min, 2, '0'); break;
+        case 'S': n = put_num(buf, max, n, (uint32_t)tm->tm_sec, 2, '0'); break;
+        case 'j': n = put_num(buf, max, n, (uint32_t)tm->tm_yday + 1U, 3, '0'); break;
+        case 's':
+            /* the seconds since the epoch, for a time in the zone the kernel has */
+            n = put_num(buf, max, n,
+                        (uint64_t)days_from_civil(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday) * 86400UL +
+                        (uint64_t)tm->tm_hour * 3600UL + (uint64_t)tm->tm_min * 60UL + (uint64_t)tm->tm_sec,
+                        1, '0');
+            break;
+        case 'F':
+            n = put_num(buf, max, n, (uint32_t)tm->tm_year + 1900U, 4, '0');
+            n = put_str(buf, max, n, "-");
+            n = put_num(buf, max, n, (uint32_t)tm->tm_mon + 1U, 2, '0');
+            n = put_str(buf, max, n, "-");
+            n = put_num(buf, max, n, (uint32_t)tm->tm_mday, 2, '0');
+            break;
+        case 'T':
+            n = put_num(buf, max, n, (uint32_t)tm->tm_hour, 2, '0');
+            n = put_str(buf, max, n, ":");
+            n = put_num(buf, max, n, (uint32_t)tm->tm_min, 2, '0');
+            n = put_str(buf, max, n, ":");
+            n = put_num(buf, max, n, (uint32_t)tm->tm_sec, 2, '0');
+            break;
+        case 'a': n = put_str(buf, max, n, wdays[wday]); break;
+        case 'b': n = put_str(buf, max, n, months[mon]); break;
+        case 'Z': n = put_str(buf, max, n, "UTC"); break;
+        case 'z': n = put_str(buf, max, n, "+0000"); break;
+        case 'n':
+            if (n + 1 < max) {
+                buf[n] = '\n';
+            }
+            n++;
+            break;
+        case 't':
+            if (n + 1 < max) {
+                buf[n] = '\t';
+            }
+            n++;
+            break;
+        case '%':
+            if (n + 1 < max) {
+                buf[n] = '%';
+            }
+            n++;
+            break;
+        default:
+            if (n + 1 < max) {
+                buf[n] = '%';
+            }
+            n++;
+            if (*fmt == '\0') {
+                fmt--;
+            } else {
+                if (n + 1 < max) {
+                    buf[n] = *fmt;
+                }
+                n++;
+            }
+            break;
+        }
+    }
+    if (max != 0) {
+        buf[n < max ? n : max - 1] = '\0';
+    }
+    return n < max ? n : 0;
+}
+
 int reboot(uint32_t cmd) {
     return (int)__malix_syscall(SYS_REBOOT, (uint64_t)cmd, 0, 0, 0);
 }

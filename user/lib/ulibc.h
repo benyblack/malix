@@ -75,6 +75,37 @@ int          uname(struct malix_utsname *u);
 int          ps(struct malix_procinfo *buf, int max_count);
 int          meminfo(struct malix_meminfo *mi);
 int64_t      uptime_ms(void);
+
+/* The time of day, nanoseconds since the epoch, and setting it: the clock
+ * of the machine is told as well where it has one, and a time before 2000
+ * or past what such a clock can keep is refused (-EINVAL). */
+uint64_t     walltime_ns(void);
+int          settime_ns(uint64_t ns);
+
+/* A time in the calendar, in the one zone the kernel has: the month from 0,
+ * the year from 1900, the day of the week from Sunday and the day of the
+ * year from 0, as the tm of a C library has them */
+struct tm {
+    int tm_sec;
+    int tm_min;
+    int tm_hour;
+    int tm_mday;
+    int tm_mon;
+    int tm_year;
+    int tm_wday;
+    int tm_yday;
+};
+void         gmtime(uint64_t ns, struct tm *tm);
+/* The time written as FMT says, with the words of strftime it knows: %Y %m
+ * %d %e %H %M %S %s %F %T %a %b %j %Z %z %n %t and %%.  How many characters
+ * the time takes, and 0 where they do not fit in MAX */
+size_t       strftime(char *buf, size_t max, const char *fmt, const struct tm *tm);
+/* A day of the calendar: whether the year has it, and its days since the
+ * epoch; and a clock time on a day, in nanoseconds.  What date -s reads. */
+bool         civil_day_is(int year, int month, int day);
+int64_t      days_from_civil(int year, int month, int day);
+uint64_t     time_of_day_ns(int hour, int minute, int second);
+
 int          reboot(uint32_t cmd);
 
 /* Wait until any of nfds descriptors is ready for the events it asks for.
