@@ -4,6 +4,8 @@
 
 A Unix/Linux-like operating system kernel and self-hosting userland written from scratch in **C** and **AArch64 assembly**, running on **QEMU `virt`** (GICv2 & GICv3, up to 4 cores), **Raspberry Pi 4B** (QEMU `raspi4b`, 4 Cortex-A72 cores, booting from an SD card image), and **natively on Apple Silicon macOS** via Apple's `Virtualization.framework`. It runs unmodified Debian 13 binaries (`busybox`, `bash`, `dash`, `python3`) and carries a C compiler, a `make` and a `tar` of its own: that compiler builds the image the build host makes, gcc for the compiler alone, and on Malix `make -C /src` rebuilds the whole system, kernel and compiler included, to the same bytes. Debian's own gcc, binutils and GNU make build it there as well, to the same bytes, and by the same tools zlib, lua, tcc and dash build there, each by its own build system. On a disk of its own it installs what it built: `make -C /src install`, then `reboot`, and the machine comes back in the kernel Malix built. On top of that sits a small windowing desktop with a terminal, a file manager and a system monitor.
 
+Where it goes next is in [the roadmap](docs/ROADMAP.md): eight stations, each ending in a sentence that a suite can say is true.
+
 ## Capabilities
 
 ### Tier 1 — Real Unix Core
