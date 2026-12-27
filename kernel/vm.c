@@ -202,7 +202,7 @@ static struct vma *vma_split(struct mm *m, struct vma *v, uint64_t split_va) {
     tail->prot     = prot;
     tail->flags    = vflags;
     tail->backing  = backing;
-    tail->file     = file ? fs_inode_get(file) : NULL;
+    tail->file     = file ? fs_inode_hold(file) : NULL;
     tail->file_off = file_off_tail;
     tail->file_len = file_len_tail;
     v->len         = head_len;
@@ -334,7 +334,7 @@ static void vma_remove_range(struct mm *m, uint64_t start, uint64_t len) {
             m->vmas[j].prot     = prot;
             m->vmas[j].flags    = vflags;
             m->vmas[j].backing  = backing;
-            m->vmas[j].file     = file ? fs_inode_get(file) : NULL;
+            m->vmas[j].file     = file ? fs_inode_hold(file) : NULL;
             m->vmas[j].file_off = foff;
             m->vmas[j].file_len = flen;
         }
@@ -407,7 +407,9 @@ static int64_t vm_mmap_locked(struct mm *m, struct fdtable *ft, uint64_t addr,
             return -EACCES;
         }
         /* The VMA owns its own inode reference (released at munmap/exit) */
-        file = fs_inode_get(ft->ofile[fd]->inode);
+        /* held as the table of descriptors holds it: the lock of a space is
+         * held here, under which the lock of the files is not taken */
+        file = fs_inode_hold(ft->ofile[fd]->inode);
         file_off = offset;
         /* Snapshot of readable file data; the tail beyond EOF reads as zeros */
         uint64_t avail = file->size > offset ? (uint64_t)file->size - offset : 0;
@@ -1387,23 +1389,14 @@ int vm_copy_vmas(struct mm *child, struct mm *parent) {
     }
     memcpy(child->vmas, parent->vmas, parent->vma_cap * sizeof(struct vma));
     child->vma_cap = parent->vma_cap;
-    /* A reference on the inode of every file mapped.  The lock of the files
-     * is taken once for sixty-four of them: a fork holds the lock of its
-     * address space here, and each take waits for whatever read or write of
-     * the disk holds that lock. */
-    struct inode *files[64];
-    uint32_t n = 0;
+    /* A reference on the inode of every file mapped, each held as the copy
+     * is: the fork holds the lock of the parent's space here, under which
+     * the lock of the files is not taken, and the parent's mappings hold
+     * theirs while its space is locked. */
     for (uint32_t i = 0; i < child->vma_cap; i++) {
         if (child->vmas[i].len > 0 && child->vmas[i].file) {
-            files[n++] = child->vmas[i].file;
-            if (n == 64U) {
-                fs_inodes_get(files, n);
-                n = 0;
-            }
+            child->vmas[i].file = fs_inode_hold(child->vmas[i].file);
         }
-    }
-    if (n > 0U) {
-        fs_inodes_get(files, n);
     }
     return 0;
 }
