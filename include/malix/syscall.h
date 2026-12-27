@@ -66,6 +66,11 @@
 #define SYS_CHMOD        61
 #define SYS_UTIME        62
 
+/* The time of day, nanoseconds since the epoch; and setting it: (ns), which
+ * the clock of the machine is told as well where it has one */
+#define SYS_WALLTIME     65
+#define SYS_SETTIME      66
+
 /* A datagram to an address, and one from wherever it came, with the address
  * of who sent it: (fd, buf, len, ip, port), the address and the port each
  * one word */

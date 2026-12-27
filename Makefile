@@ -116,6 +116,7 @@ KERNEL_C_SRCS := \
 	kernel/arch/aarch64/mmu.c \
 	kernel/arch/aarch64/psci.c \
 		kernel/drivers/uart.c \
+		kernel/drivers/rtc.c \
 		kernel/drivers/pci.c \
 		kernel/drivers/virtio_console.c \
 	kernel/drivers/gic.c \

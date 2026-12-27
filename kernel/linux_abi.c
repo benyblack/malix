@@ -79,6 +79,7 @@
 #define LNR_FUTEX           98
 #define LNR_SET_ROBUST_LIST 99
 #define LNR_NANOSLEEP       101
+#define LNR_CLOCK_SETTIME   112
 #define LNR_CLOCK_GETTIME   113
 #define LNR_CLOCK_GETRES    114
 #define LNR_CLOCK_NANOSLEEP 115
@@ -107,6 +108,7 @@
 #define LNR_PRCTL           167
 #define LNR_GETCPU          168
 #define LNR_GETTIMEOFDAY    169
+#define LNR_SETTIMEOFDAY    170
 #define LNR_GETPID          172
 #define LNR_GETPPID         173
 #define LNR_GETUID          174
@@ -2590,6 +2592,36 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     case LNR_CLOCK_GETRES: {
         struct linux_timespec ts = { .tv_sec = 0, .tv_nsec = 1 };
         ret = a1 ? (copy_to_user(p, a1, &ts, sizeof(ts)) < 0 ? -EFAULT : 0) : 0;
+        break;
+    }
+
+    case LNR_CLOCK_SETTIME: {
+        /* the time of day set, as date -s of busybox and of coreutils sets
+         * it: the clock of the day only, and its nanoseconds within a second */
+        struct linux_timespec ts;
+        if (a0 != 0) {
+            ret = -EINVAL;
+        } else if (a1 == 0 || copy_from_user(p, &ts, a1, sizeof(ts)) < 0) {
+            ret = -EFAULT;
+        } else if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
+            ret = -EINVAL;
+        } else {
+            uint64_t ns = (uint64_t)ts.tv_sec * 1000000000UL + (uint64_t)ts.tv_nsec;
+            ret = timer_set_walltime_ns(ns) ? 0 : -EINVAL;
+        }
+        break;
+    }
+
+    case LNR_SETTIMEOFDAY: {
+        struct linux_timeval tv;
+        if (a0 == 0 || copy_from_user(p, &tv, a0, sizeof(tv)) < 0) {
+            ret = -EFAULT;
+        } else if (tv.tv_usec < 0 || tv.tv_usec >= 1000000L) {
+            ret = -EINVAL;
+        } else {
+            uint64_t ns = (uint64_t)tv.tv_sec * 1000000000UL + (uint64_t)tv.tv_usec * 1000UL;
+            ret = timer_set_walltime_ns(ns) ? 0 : -EINVAL;
+        }
         break;
     }
 

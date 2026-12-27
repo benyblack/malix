@@ -166,6 +166,7 @@ struct board {
     uint64_t               uart_pa;
     uint32_t               uart_irq;
     bool                   uart_is_pl011;
+    uint64_t               rtc_pa; /* the clock the device tree names, 0 where there is none */
     uint64_t               gicd_pa;
     uint64_t               gicc_pa; /* GICC on GICv2, GICR base on GICv3 */
     uint64_t               gicr_pa; /* GICR base on GICv3 (0 on GICv2) */

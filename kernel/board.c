@@ -85,6 +85,9 @@ void board_apply_fdt(struct board *b, const struct fdt_board_info *bi) {
         b->uart_irq      = 0;
         b->uart_is_pl011 = false;
     }
+    if (bi->rtc_base != 0) {
+        b->rtc_pa = bi->rtc_base;
+    }
     if (bi->gicd_base != 0) {
         b->gicd_pa     = bi->gicd_base;
         b->gicc_pa     = bi->gicc_base;

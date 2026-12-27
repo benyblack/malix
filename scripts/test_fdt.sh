@@ -71,6 +71,7 @@ class FdtBoardInfo(ctypes.Structure):
         ("uart_base", ctypes.c_uint64),
         ("uart_irq", ctypes.c_uint32),
         ("uart_is_pl011", ctypes.c_bool),
+        ("rtc_base", ctypes.c_uint64),
         ("gicd_base", ctypes.c_uint64),
         ("gicc_base", ctypes.c_uint64),
         ("gic_version", ctypes.c_uint32),
@@ -141,7 +142,9 @@ assert min(irqs) == 48 and max(irqs) == 79
 # QEMU virt PCIe interrupt-map swizzles bus 0 INTA across SPIs 3..6 -> INTIDs 35..38
 assert [bi.pci_irq_map[d] for d in range(8)] == [35, 36, 37, 38, 35, 36, 37, 38], [bi.pci_irq_map[d] for d in range(8)]
 assert bi.num_sdhci == 0, f"virt DTB unexpectedly lists {bi.num_sdhci} SDHCI controllers"
-print("[pass] QEMU virt DTB (hvc + PCI interrupt-map) assertions passed")
+# the clock of the machine, a PL031, where the virt machine puts it
+assert bi.rtc_base == 0x09010000, hex(bi.rtc_base)
+print("[pass] QEMU virt DTB (hvc + PCI interrupt-map + PL031 clock) assertions passed")
 
 # Test 1b: real QEMU virt DTB with virtualization=on (EL2 -> psci=smc)
 virt_el2_data = open("/tmp/virt_el2.dtb", "rb").read()
@@ -150,6 +153,7 @@ bi_el2 = FdtBoardInfo()
 assert lib.fdt_parse_board(virt_el2_buf, ctypes.byref(bi_el2)) == 0
 assert bi_el2.psci_method == FDT_PSCI_SMC
 assert bi_el2.timer_irq == 30
+assert bi_el2.rtc_base == 0x09010000, hex(bi_el2.rtc_base)
 print("[pass] QEMU virt DTB (virtualization=on, smc) assertions passed")
 
 # Test 2: synthetic RPi4 DTB with /soc ranges translation, spin-table, and /timer
@@ -260,6 +264,7 @@ assert [bi2.cpu_release_addr[i] for i in range(4)] == [0xd8, 0xe0, 0xe8, 0xf0]
 assert bi2.num_sdhci == 1, f"RPi4 DTB: expected 1 SDHCI controller, got {bi2.num_sdhci}"
 assert bi2.sdhci_base[0] == 0xfe300000, hex(bi2.sdhci_base[0])
 assert bi2.sdhci_irq[0] == 158, bi2.sdhci_irq[0]  # GIC SPI 126 + 32
+assert bi2.rtc_base == 0, hex(bi2.rtc_base)  # the Pi 4 names no clock
 print("[pass] RPi4 ranges, timer, spin-table, and EMMC SDHCI assertions passed")
 
 # Test 3: synthetic Apple Virtualization.framework DTB (GICv3, PCI ECAM + MMIO32/64, hypervisor model, no PL011)
@@ -359,6 +364,7 @@ assert bi3.model.decode() == "apple,virtualization-generic-platform"
 assert bi3.bootargs == b"console=hvc0 desktop", bi3.bootargs
 assert bi3.ram_base == 0x70000000 and bi3.ram_size == 0x08000000
 assert bi3.uart_base == 0 and bi3.uart_is_pl011 is False
+assert bi3.rtc_base == 0, hex(bi3.rtc_base)  # this tree of the machine names no clock
 assert bi3.gic_version == 3 and bi3.gicd_base == 0x10000000 and bi3.gicc_base == 0x10010000
 assert bi3.num_cpus == 2 and bi3.timer_irq == 30 and bi3.psci_method == FDT_PSCI_HVC
 assert bi3.pci_ecam_base == 0x40000000
