@@ -10,8 +10,8 @@ A hundred and eight thousand lines: thirty-five in the kernel, thirty in the pro
 
 | | Today |
 | --- | --- |
-| **It does not keep your work.** | A build lives in the RAM file system and the disk has no symlinks, so `poweroff` loses it.  An install writes over the last kernel, and only the native window of a Mac boots what Malix built. |
-| **It does not know the time.** | There is no RTC driver: the clock is the build's epoch plus the uptime, or the seconds the loader names on the command line, and nothing inside can set it. |
+| **It does not keep your work.** | A build lives in the RAM file system and the disk has no symlinks, so `poweroff` loses it.  An install writes over the last kernel, and only the native window of a Mac boots what Malix built.  *Since the second station, under QEMU and in the window of a Mac: the disk has symlinks, the first partition of a disk is the root, an install keeps the kernel before, and a disk starts the machine by itself.  On a Raspberry Pi the card still starts only the kernel the host put on it, and nothing made is kept.* |
+| **It does not know the time.** | There is no RTC driver: the clock is the build's epoch plus the uptime, or the seconds the loader names on the command line, and nothing inside can set it.  *Since the first station: the clock of the machine is read at the boot where there is one, `date` and `ntpdate` set it, and files keep real times.* |
 | **Its I/O is polled.** | One disk request at a time; the USB devices, the network and the console are polled on the tick of CPU 0, and every device's interrupt comes to CPU 0. |
 | **Its memory stops at 512 MiB.** | There is no swap and no reclaim under pressure; a program over the limit dies with `[fault]`.  This is why sqlite cannot build. |
 | **It has one user.** | The permission bits are recorded and not enforced; there is no `setuid`, no `ptrace` and no `mount`; and `/proc` is too small for busybox `ps`. |
@@ -27,11 +27,15 @@ An RTC driver where the machine has one (QEMU, the Raspberry Pi), `clock_settime
 
 *Done when* `date` is right after boot and files keep real times.
 
+*Reached* on the 27th of December 2026: `make test-rtc` says so, and runs in CI.
+
 ### 2. It keeps what you make
 
 Symlinks on `ext2`; a root file system on the disk.  An inode cache and a name cache were planned here as well, and are not wanted: the metadata of the disk is kept in memory since the disk was made to be read once, and a lookup that has happened before reads nothing from it.  An install with two slots, so that one cut short leaves the last whole kernel where it was; a boot partition on the Raspberry Pi that can be written.  A way to boot from the disk under QEMU and on the Raspberry Pi.  *Large.*
 
 *Done when* `make -C /src install && reboot` comes back in the new kernel under QEMU, and a file in `/home` is there after a `poweroff`.
+
+*Reached* under QEMU and in the window of a Mac on the 27th of December 2026: `make test-system`, `make test-symlink` and `make test-boot-disk` say so.  What the station asks beyond that is the Raspberry Pi.  Its card has the layout the system disk has now, a FAT partition to start by and an ext2 one beside it, but the ext2 one is not the root of a system there, and nothing starts a kernel out of it; the boot script has a branch for the card, written from the kernel's names for an SD card and never run.
 
 ### 3. Other people's programs run there
 
@@ -82,3 +86,4 @@ For an architecture of a second kind, a journal for the file system, the kernel 
 1. The work starts with stations 1 and 2.  The hardware of station 8 can be done at any time, since it depends on nothing else, whenever a Raspberry Pi is on the desk.
 2. The shell: dash is ported to the C library of Malix, rather than the shell of Malix being finished to POSIX, because dash is the shell that the scripts of every package already assume.
 3. The userland of Malix and the binaries of Debian are both kept.  A feature of the kernel lands when a real program asks for it, and then runs in CI, as zlib, lua, tcc and dash do.
+4. The disk that starts the machine: Debian's U-Boot, from its package, as the firmware under QEMU; a partition table on the system disk, as on the card of a Raspberry Pi; and a boot script in `/boot` of it, which U-Boot's own boot flow finds.  EDK2 with GRUB was the other way: it asks for an EFI partition in the disk and checks no more than the script does.  This was taken on the recommendation of the agent that did the work, on the user's standing word to go ahead with its suggestions, before the user's own word on it; the disk is made by one script, so another firmware would change little.
