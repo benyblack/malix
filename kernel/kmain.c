@@ -152,6 +152,13 @@ void kmain(uint64_t dtb_pa, uint64_t load_pa, uint64_t entry_el) {
     xhci_init();
     usbhid_init();
 
+    /* The root on the disk, where the command line names one, is kept only if
+     * there is something on it to boot from; else the tree in the image is the
+     * root and the disk is at /disk */
+    if (!fs_boot_root()) {
+        ext2_root_fallback();
+    }
+
     smp_init(num_cpus);
 
     proc_spawn_init("/bin/init");

@@ -1030,7 +1030,7 @@ void proc_spawn_init(const char *path) {
     if (!p->fsx || !p->sighand || !p->fdtab || !p->mm) {
         kpanic("proc_spawn_init: out of memory");
     }
-    p->fsx->cwd = fs_inode_get(fs_root());
+    p->fsx->cwd = fs_inode_get(fs_start_root());
     p->fdtab->ofile[0] = fs_open_console(O_RDONLY);
     p->fdtab->ofile[1] = fs_open_console(O_WRONLY);
     p->fdtab->ofile[2] = fs_open_console(O_WRONLY);

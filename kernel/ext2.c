@@ -9,6 +9,7 @@
 #include "sleeplock.h"
 #include "spinlock.h"
 #include "blkdev.h"
+#include "board.h" /* cmdline_value: the root the command line names */
 #include "timer.h"
 
 #define EXT2_SUPER_MAGIC               0xEF53U
@@ -2269,31 +2270,26 @@ static struct blkdev *ext2_pick_device(void) {
     return NULL;
 }
 
-void ext2_init(void) {
-    sleeplock_init(&ext2_io_lock, "ext2_io_lock");
+/* The filesystem of DEV, read and mounted at WHERE: false where the disk has
+ * none this kernel reads, and nothing kept of the trying. */
+static bool ext2_mount(struct blkdev *dev, const char *where) {
     memset(&ext2_state, 0, sizeof(ext2_state));
-
-    struct blkdev *dev = ext2_pick_device();
-    if (!dev) {
-        kprintf("[ext2] no block device with an ext2 filesystem\n");
-        return;
-    }
     ext2_state.dev = dev;
 
     if (blkdev_read(dev, 2, 2, &ext2_state.sb) < 0) {
-        kprintf("[ext2] failed to read superblock\n");
-        return;
+        kprintf("[ext2] %s: failed to read superblock\n", dev->name);
+        return false;
     }
 
     if (ext2_state.sb.s_magic != EXT2_SUPER_MAGIC) {
         kprintf("[ext2] invalid superblock magic 0x%04x (expected 0x%04x)\n",
                 ext2_state.sb.s_magic, EXT2_SUPER_MAGIC);
-        return;
+        return false;
     }
 
     if (ext2_state.sb.s_log_block_size > 2U) {
         kprintf("[ext2] unsupported block size shift %u\n", ext2_state.sb.s_log_block_size);
-        return;
+        return false;
     }
 
     ext2_state.block_size        = 1024U << ext2_state.sb.s_log_block_size;
@@ -2318,7 +2314,7 @@ void ext2_init(void) {
 
     if (ext2_state.num_groups == 0 || ext2_state.sb.s_inodes_per_group == 0) {
         kprintf("[ext2] invalid filesystem geometry\n");
-        return;
+        return false;
     }
 
     /* The bits are had now, before any file is written, and kept: a page
@@ -2356,24 +2352,66 @@ void ext2_init(void) {
 
     ext2_state.mounted = true;
 
-    int rc = vfs_register_mount("/disk", &ext2_ops, &ext2_state);
+    int rc = vfs_register_mount(where, &ext2_ops, &ext2_state);
     if (rc < 0) {
         ext2_state.mounted = false;
-        kprintf("[ext2] failed to mount /disk (%d)\n", rc);
-        return;
+        kprintf("[ext2] failed to mount %s (%d)\n", where, rc);
+        return false;
     }
 
     /* Route file reads/writes and mmap through the unified page cache */
-    struct vfs_mount *mnt = vfs_get_mount("/disk");
+    struct vfs_mount *mnt = vfs_get_mount(where);
     if (mnt) {
         pagecache_set_fill(mnt, ext2_fill_page);
         pagecache_set_flush(mnt, ext2_writeback_page);
     }
 
-    kprintf("[ext2] mounted /disk from %s (%u blocks x %u B, %u inodes, inode_size=%u)\n",
-            dev->name,
+    kprintf("[ext2] mounted %s from %s (%u blocks x %u B, %u inodes, inode_size=%u)\n",
+            where, dev->name,
             ext2_state.sb.s_blocks_count,
             ext2_state.block_size,
             ext2_state.sb.s_inodes_count,
             ext2_state.inode_size);
+    return true;
+}
+
+void ext2_init(void) {
+    sleeplock_init(&ext2_io_lock, "ext2_io_lock");
+
+    /* The root the command line names, root=<disk>, is the filesystem of that
+     * disk at /: what the disk keeps is then what is booted from, and what is
+     * made is kept.  Where that disk has none to read, it is said, and the
+     * first disk with one is /disk, as when no root is named. */
+    char rootdev[NAME_MAX];
+    if (cmdline_value("root=", rootdev, sizeof(rootdev))) {
+        struct blkdev *dev = blkdev_find(rootdev);
+        if (dev && ext2_mount(dev, "/")) {
+            return;
+        }
+        kprintf("[ext2] root=%s: %s\n", rootdev,
+                dev ? "no filesystem of the kind this kernel reads on it" : "no disk of that name");
+    }
+
+    struct blkdev *dev = ext2_pick_device();
+    if (!dev) {
+        kprintf("[ext2] no block device with an ext2 filesystem\n");
+        return;
+    }
+    ext2_mount(dev, "/disk");
+}
+
+/* The root on the disk turned out to be none to boot from, and its mount at /
+ * is gone: the disk is at /disk, as when no root was named. */
+void ext2_root_fallback(void) {
+    if (!ext2_state.mounted) {
+        return;
+    }
+    if (vfs_register_mount("/disk", &ext2_ops, &ext2_state) == 0) {
+        struct vfs_mount *mnt = vfs_get_mount("/disk");
+        if (mnt) {
+            pagecache_set_fill(mnt, ext2_fill_page);
+            pagecache_set_flush(mnt, ext2_writeback_page);
+        }
+        kprintf("[ext2] mounted /disk from %s\n", ext2_state.dev->name);
+    }
 }
