@@ -29,7 +29,7 @@ An RTC driver where the machine has one (QEMU, the Raspberry Pi), `clock_settime
 
 ### 2. It keeps what you make
 
-Symlinks on `ext2`; an inode cache and a name cache; a root file system on the disk.  An install with two slots, so that one cut short leaves the last whole kernel where it was; a boot partition on the Raspberry Pi that can be written.  A way to boot from the disk under QEMU and on the Raspberry Pi.  *Large.*
+Symlinks on `ext2`; a root file system on the disk.  An inode cache and a name cache were planned here as well, and are not wanted: the metadata of the disk is kept in memory since the disk was made to be read once, and a lookup that has happened before reads nothing from it.  An install with two slots, so that one cut short leaves the last whole kernel where it was; a boot partition on the Raspberry Pi that can be written.  A way to boot from the disk under QEMU and on the Raspberry Pi.  *Large.*
 
 *Done when* `make -C /src install && reboot` comes back in the new kernel under QEMU, and a file in `/home` is there after a `poweroff`.
 
