@@ -1809,9 +1809,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
     }
 
     case LNR_SYMLINKAT: {
-        /* symlinkat(target, newdirfd, linkpath): a symlink in the ramfs, the
-         * target being what it holds.  A mounted file system has none, as
-         * ext2 here has not; zlib's build makes two for its shared library */
+        /* symlinkat(target, newdirfd, linkpath): a link in the tree in RAM or
+         * on a disk of ext2, the target being what it holds.  zlib's build
+         * makes two for its shared library */
         char target[PATH_MAX];
         char linkpath[PATH_MAX];
         if (copy_str_from_user(p, target, a0, sizeof(target)) < 0) { ret = -EFAULT; break; }

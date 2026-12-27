@@ -526,6 +526,7 @@ void syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
+    case SYS_LSTAT:
     case SYS_STAT: {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) {
@@ -533,7 +534,8 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         struct malix_stat st;
-        int rc = fs_stat_path(proc_get_cwd(p), path, &st);
+        int rc = (num == SYS_LSTAT) ? fs_stat_path_nofollow(proc_get_cwd(p), path, &st)
+                                    : fs_stat_path(proc_get_cwd(p), path, &st);
         if (rc == 0) {
             if (copy_to_user(p, a1, &st, sizeof(st)) < 0) {
                 rc = -EFAULT;
@@ -615,6 +617,46 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         }
         ret = fs_rename(proc_get_cwd(p), old, proc_get_cwd(p), new);
+        break;
+    }
+    case SYS_SYMLINK: {
+        char target[PATH_MAX];
+        char linkpath[PATH_MAX];
+        if (copy_str_from_user(p, target, a0, sizeof(target)) < 0 ||
+            copy_str_from_user(p, linkpath, a1, sizeof(linkpath)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = fs_symlink(proc_get_cwd(p), target, linkpath);
+        break;
+    }
+    case SYS_READLINK: {
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        size_t size = (size_t)a2;
+        if (size > PATH_MAX) {
+            size = PATH_MAX;
+        }
+        if (size == 0) {
+            ret = -EINVAL;
+            break;
+        }
+        struct inode *in = fs_resolve_nofollow(proc_get_cwd(p), path);
+        if (!in) {
+            ret = -ENOENT;
+            break;
+        }
+        char target[PATH_MAX];
+        ssize_t n = fs_readlink(in, target, size);
+        fs_inode_put(in);
+        if (n < 0) {
+            ret = n;
+            break;
+        }
+        ret = copy_to_user(p, a1, target, (size_t)n) < 0 ? -EFAULT : n;
         break;
     }
 

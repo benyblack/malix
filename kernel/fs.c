@@ -813,6 +813,50 @@ static struct inode *ramfs_resolve_parent_canon(const char *canon, char *leaf_ou
 
 static struct inode *resolve_locked(struct inode *cwd, const char *path, int depth);
 
+/* The path of what the link REL, of the mount MNT, names through TARGET: from
+ * the root of the filesystem where the target is absolute, as every absolute
+ * target on a disk is, and from the link's directory where it is not.  A link
+ * met before the last name of a path is gone through by the walk of its
+ * filesystem by the same rule.  (fs_lock held.) */
+static int link_through_locked(struct vfs_mount *mnt, const char *rel, const char *target,
+                               char *out, size_t size) {
+    const char *mp = mnt->mountpoint;
+    size_t mlen = strlen(mp);
+    const char *dir = "";   /* the link's directory, in the mount */
+    size_t dlen = 0;
+    if (target[0] != '/') {
+        const char *last = NULL;
+        for (const char *q = rel; *q; q++) {
+            if (*q == '/') {
+                last = q;
+            }
+        }
+        dir = rel;
+        dlen = last ? (size_t)(last - rel) : 0;
+    }
+    size_t tlen = strlen(target);
+    /* the root's mountpoint is the slash alone, and is not put before a slash */
+    size_t need = (mlen == 1 ? 0 : mlen) + 1U + dlen + 1U + tlen;
+    if (need >= size) {
+        return -ENAMETOOLONG;
+    }
+    size_t pos = 0;
+    if (mlen != 1) {
+        memcpy(out, mp, mlen);
+        pos = mlen;
+    }
+    out[pos++] = '/';
+    if (dlen != 0) {
+        memcpy(out + pos, dir, dlen);
+        pos += dlen;
+    }
+    if (tlen != 0 && target[0] != '/') {
+        out[pos++] = '/';
+    }
+    memcpy(out + pos, target, tlen + 1U);
+    return 0;
+}
+
 /* Read the target string of a ramfs symlink (content lives in the page cache) */
 static ssize_t symlink_target_locked(struct inode *in, char *buf, size_t bufsz) {
     if (!in || in->type != FT_LNK || in->mount) {
@@ -862,7 +906,25 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path, int dep
         if (mnt->ops->lookup(mnt, rel, &in) < 0 || !in) {
             return NULL;
         }
-        return attach_mount_inode_locked(mnt, rel, in);
+        in = attach_mount_inode_locked(mnt, rel, in);
+        if (!in) {
+            return NULL;
+        }
+        /* a link which is the last name is gone through, to what it names;
+         * one met before the last name was gone through in the walk of the
+         * filesystem, by the same rule */
+        if (in->type == FT_LNK) {
+            char target[PATH_MAX];
+            char through[PATH_MAX];
+            ssize_t n = (depth > 0 && mnt->ops->readlink) ? mnt->ops->readlink(mnt, in, target, sizeof(target)) : -1;
+            int built = (n > 0) ? link_through_locked(mnt, rel, target, through, sizeof(through)) : -1;
+            inode_put_locked(in);
+            if (built < 0) {
+                return NULL;
+            }
+            return resolve_locked(root_inode, through, depth - 1);
+        }
+        return in;
     }
 
     struct inode *in = ramfs_resolve_canon(canon);
@@ -887,6 +949,14 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path, int dep
     return in;
 }
 
+static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t flags,
+                                  uint32_t mode, int *err_out, int depth);
+
+struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32_t mode,
+                     int *err_out) {
+    return fs_open_depth(cwd, path, flags, mode, err_out, SYMLINK_MAX_DEPTH);
+}
+
 struct inode *fs_resolve(struct inode *cwd, const char *path) {
     acquire_sleep(&fs_lock);
     struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
@@ -908,8 +978,8 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
     const char *rel = "";
     struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
-        /* a mounted file system's lookup follows nothing, and ext2 keeps a
-         * link as the file the disk was made of it */
+        /* a mounted file system's lookup follows the links met before the
+         * last name in its own walk, and gives that name for what it is */
         if (mnt->ops && mnt->ops->lookup && mnt->ops->lookup(mnt, rel, &in) == 0) {
             in = attach_mount_inode_locked(mnt, rel, in);
         }
@@ -932,8 +1002,17 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
 /* What a symlink holds, its target: what readlink tells of it.  Returns the
  * length of it, or a negative errno */
 ssize_t fs_readlink(struct inode *in, char *buf, size_t bufsz) {
+    if (!in || in->type != FT_LNK || !buf || bufsz == 0) {
+        return -EINVAL;
+    }
     acquire_sleep(&fs_lock);
-    ssize_t n = symlink_target_locked(in, buf, bufsz);
+    ssize_t n;
+    if (in->mount) {
+        n = (in->mount->ops && in->mount->ops->readlink)
+                ? in->mount->ops->readlink(in->mount, in, buf, bufsz) : -EINVAL;
+    } else {
+        n = symlink_target_locked(in, buf, bufsz);
+    }
     release_sleep(&fs_lock);
     return n;
 }
@@ -1427,8 +1506,9 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
                     dir->mode = fmode;
                     dir->mtime_ns = fmtime_ns;
                 }
-            } else if (typeflag == '0' || typeflag == '\0' || typeflag == 'p') {
-                /* a file, or a named pipe: made as one, with nothing in it */
+            } else if (typeflag == '0' || typeflag == '\0' || typeflag == 'p' || typeflag == '2') {
+                /* a file, a named pipe or a link: made as one, with nothing
+                 * in it yet */
                 char dirbuf[PATH_MAX];
                 const char *last_slash = NULL;
                 for (const char *q = rel; *q; q++) {
@@ -1451,12 +1531,21 @@ static void unpack_initrd(const uint8_t *data, size_t size) {
                 if (*fname) {
                     struct inode *in = find_child(parent, fname);
                     if (!in) {
-                        in = alloc_inode(typeflag == 'p' ? FT_FIFO : FT_FILE, fname, parent);
+                        in = alloc_inode(typeflag == 'p' ? FT_FIFO : typeflag == '2' ? FT_LNK : FT_FILE,
+                                         fname, parent);
                     }
                     if (!in) {
                         kpanic("fs: out of memory allocating inode");
                     }
-                    if (fsize > 0) {
+                    if (typeflag == '2') {
+                        /* a link: what it names is its content, as a link of
+                         * the tree in RAM keeps it */
+                        size_t tlen = strnlen((const char *)(hdr + 157), 100);
+                        ssize_t w = inode_write_bytes(in, 0, hdr + 157, tlen);
+                        if (w != (ssize_t)tlen) {
+                            kpanic("fs: failed to unpack the link %s", rel);
+                        }
+                    } else if (fsize > 0) {
                         ssize_t w = inode_write_bytes(in, 0, data + off, (size_t)fsize);
                         if (w != (ssize_t)fsize) {
                             kpanic("fs: failed to unpack %s (%lu bytes)", rel, fsize);
@@ -1715,8 +1804,11 @@ static int vfs_readonly_err(const struct vfs_mount *mnt) {
     return (mnt->ops && mnt->ops->readonly) ? -EROFS : -EPERM;
 }
 
-struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32_t mode,
-                     int *err_out) {
+/* An open, where a link which is the last name of the path is opened as what
+ * it names, DEPTH links one inside another at the most; O_NOFOLLOW takes the
+ * link for what it is, which is no file to open. */
+static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t flags, uint32_t mode,
+                                  int *err_out, int depth) {
     acquire_sleep(&fs_lock);
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
@@ -1765,14 +1857,22 @@ struct file *fs_open(struct inode *cwd, const char *path, uint32_t flags, uint32
             if (err_out) *err_out = -ENOMEM;
             return NULL;
         }
-        /* ext2 symlinks surface as regular files here; ramfs links may still
-         * reach into a mount, so follow through open_follow_locked as well */
         if (in->type == FT_LNK) {
-            in = open_follow_locked(in, canon, flags, err_out);
-            if (!in) {
-                release_sleep(&fs_lock);
+            char target[PATH_MAX];
+            char through[PATH_MAX];
+            ssize_t n = (depth > 0 && !(flags & O_NOFOLLOW) && mnt->ops->readlink)
+                            ? mnt->ops->readlink(mnt, in, target, sizeof(target)) : -1;
+            int built = (n > 0) ? link_through_locked(mnt, rel, target, through, sizeof(through)) : -1;
+            inode_put_locked(in);
+            release_sleep(&fs_lock);
+            if (built < 0) {
+                if (err_out) *err_out = (flags & O_NOFOLLOW) ? -ELOOP : -ENOENT;
                 return NULL;
             }
+            /* what the link names is opened as any path is: it may be on this
+             * disk, on another, or in the tree in RAM; and it is not made */
+            return fs_open_depth(root_inode, through, flags & ~(O_CREAT | O_EXCL), mode, err_out,
+                                 depth - 1);
         }
         if (in->type == FT_DIR && acc != O_RDONLY) {
             inode_put_locked(in);
@@ -2234,13 +2334,8 @@ int fs_ioctl(struct file *f, uint32_t req, uint64_t arg) {
     return -EINVAL;
 }
 
-int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
-    acquire_sleep(&fs_lock);
-    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
-    if (!in) {
-        release_sleep(&fs_lock);
-        return -ENOENT;
-    }
+/* (fs_lock held.) */
+static int stat_of_locked(struct inode *in, struct malix_stat *st) {
     int rc = 0;
     memset(st, 0, sizeof(*st));
     if (in->mount && in->mount->ops && in->mount->ops->stat) {
@@ -2257,6 +2352,28 @@ int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
         st->mode = in->mode;
         st->mtime_ns = in->mtime_ns;
     }
+    return rc;
+}
+
+int fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st) {
+    acquire_sleep(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
+    int rc = in ? stat_of_locked(in, st) : -ENOENT;
+    if (in) {
+        inode_put_locked(in);
+    }
+    release_sleep(&fs_lock);
+    return rc;
+}
+
+/* lstat: the last name is taken for what it is, a link included */
+int fs_stat_path_nofollow(struct inode *cwd, const char *path, struct malix_stat *st) {
+    struct inode *in = fs_resolve_nofollow(cwd, path);
+    if (!in) {
+        return -ENOENT;
+    }
+    acquire_sleep(&fs_lock);
+    int rc = stat_of_locked(in, st);
     inode_put_locked(in);
     release_sleep(&fs_lock);
     return rc;
@@ -2585,14 +2702,33 @@ int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
         release_sleep(&fs_lock);
         return -EINVAL;
     }
-    if (fs_mount_of(canon, NULL)) {
-        release_sleep(&fs_lock);
-        return -EPERM; /* persistent mounts do not support symlinks yet */
-    }
     size_t tlen = strlen(target);
     if (tlen == 0 || tlen >= PATH_MAX) {
         release_sleep(&fs_lock);
         return -EINVAL;
+    }
+    const char *rel = "";
+    struct vfs_mount *mnt = fs_mount_of(canon, &rel);
+    if (mnt) {
+        if (rel[0] == '\0') {
+            release_sleep(&fs_lock);
+            return -EPERM; /* the root of a mount is not a link */
+        }
+        if (!mnt->ops->symlink) {
+            int rc = vfs_readonly_err(mnt);
+            release_sleep(&fs_lock);
+            return rc;
+        }
+        struct inode *in = NULL;
+        int rc = mnt->ops->symlink(mnt, rel, target, &in);
+        if (rc == 0 && in) {
+            struct inode *attached = attach_mount_inode_locked(mnt, rel, in);
+            if (attached) {
+                inode_put_locked(attached);
+            }
+        }
+        release_sleep(&fs_lock);
+        return rc;
     }
 
     char leaf[NAME_MAX];

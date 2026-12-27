@@ -42,6 +42,12 @@ struct vfs_ops {
     int     (*create)(struct vfs_mount *mnt, const char *relpath, uint32_t type,
                       uint32_t mode, struct inode **out);
     int     (*unlink)(struct vfs_mount *mnt, const char *relpath);
+    /* A link made at RELPATH, naming TARGET; and what the link IN names, read
+     * into BUF as far as BUFSZ holds it, and how many characters that is.
+     * Without them a filesystem's link is not followed, and none is made. */
+    int     (*symlink)(struct vfs_mount *mnt, const char *relpath, const char *target,
+                       struct inode **out);
+    ssize_t (*readlink)(struct vfs_mount *mnt, struct inode *in, char *buf, size_t bufsz);
     /* rename(2) inside one mount: OLDREL is let go and NEWREL names its
      * inode, in place of what NEWREL named.  Without it, or across two
      * mounts, a rename is not done. */
@@ -189,6 +195,7 @@ ssize_t       fs_sendto(struct file *f, const void *buf, size_t count, uint32_t 
 int           fs_ioctl(struct file *f, uint32_t req, uint64_t arg);
 
 int           fs_stat_path(struct inode *cwd, const char *path, struct malix_stat *st);
+int           fs_stat_path_nofollow(struct inode *cwd, const char *path, struct malix_stat *st);
 int           fs_readdir_idx(struct file *f, uint32_t index, struct malix_dirent *de);
 int           fs_mkdir(struct inode *cwd, const char *path, uint32_t mode);
 /* mknod(2): a file of the kind the mode says where the path says, a named
