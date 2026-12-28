@@ -178,8 +178,8 @@ def main() -> int:
         print(f"[time] the build and the install: the disk has {counts[0]} reads and {counts[1]} writes in all")
         out = sess.run("make -C /src install", timeout=300)
         check("make: ***" not in out and "cp out/malix.img /boot/malix.new.img" in out and
-              "mv /boot/malix.img /boot/malix.old.img" in out,
-              "installed again, with nothing to build: the image is copied, and the one there moved to malix.old.img",
+              "cmp out/malix.img /boot/malix.new.img" in out and "cp /boot/malix.img /boot/malix.old.img" in out,
+              "installed again, with nothing to build: the image is copied and read back, and the one there copied to malix.old.img",
               out[-800:])
         kept = said(sess.run("cat /boot/malix.old.img.sha256"))
         check(kept == f"{built_sum}  /boot/malix.new.img",

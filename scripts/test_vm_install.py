@@ -4,9 +4,10 @@
 The default image of the Apple Silicon board is booted on the native VM with
 an empty disk, and
 
-    make -C /src BOARD_FLAGS=-DBOARD_APPLEVZ=1 KERNEL_BASE=0x70000000 install
+    make -C /src install
 
-puts the image it built on the disk, /disk/malix.img with its sha256 beside
+puts the image it built on the disk (the tree in /src says its board, the
+Apple Silicon one, so no flag is given), /disk/malix.img with its sha256 beside
 it.  Then `reboot`.  The kernel asks the window to start the machine again,
 the window reads the kernel from the disk, and what comes back, in the same
 window, is the image Malix built: the window says the sha256 of what it
@@ -56,9 +57,9 @@ import install as installer  # noqa: E402
 # the image of the build container, for mke2fs; MALIX_DOCKER_IMAGE names another
 DOCKER_IMAGE = os.environ.get("MALIX_DOCKER_IMAGE", "malix-dev")
 NAMES = ["malix.img", "malix.elf", "initrd.tar", "malix.map"]
-# the Apple Silicon board, as selfhost/Makefile takes it on its command line
-BOARD = ["BOARD_FLAGS=-DBOARD_APPLEVZ=1", "KERNEL_BASE=0x70000000"]
-BUILD = "make -C /src " + " ".join(BOARD)
+# No flag for the board: the tree in /src says it, in board.applevz, and what
+# is built is checked to be the host's build of that board
+BUILD = "make -C /src"
 INSTALL = BUILD + " install"
 HASH_LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 BOOT_LINE = re.compile(r"malix-vm: boot (\d+): kernel (.+), sha256 ([0-9a-f]{64}), (\d+) bytes")
@@ -141,20 +142,22 @@ class VmSession:
         return "%d compiles and links in %.1f s" % (compiled, took)
 
     def install(self, where: str = "/disk", keeps: bool = False) -> None:
-        """make install: the image under WHERE, written under another name first
-        and given its own when its sum is written, the one there before moved to
-        malix.old.img where there is one (KEEPS)"""
+        """make install: the image under WHERE, written under another name first,
+        read back and compared with what was built, and given its own when its
+        sum is written; the one there before copied to malix.old.img, so that
+        the name is never empty, where there is one (KEEPS)"""
         out = self.run(INSTALL, timeout=BUILD_TIMEOUT)
         for needle in ("make: Entering directory '/src'",
                        f"cp out/malix.img {where}/malix.new.img",
+                       f"cmp out/malix.img {where}/malix.new.img",
                        f"sha256sum -o {where}/malix.new.img.sha256 {where}/malix.new.img",
                        f"mv {where}/malix.new.img {where}/malix.img",
                        f"mv {where}/malix.new.img.sha256 {where}/malix.img.sha256",
                        "make: Leaving directory '/src'"):
             assert needle in out, f"{needle!r} is missing from what make said:\n{out[-4000:]}"
         if keeps:
-            for needle in (f"mv {where}/malix.img {where}/malix.old.img",
-                           f"mv {where}/malix.img.sha256 {where}/malix.old.img.sha256"):
+            for needle in (f"cp {where}/malix.img {where}/malix.old.img",
+                           f"cp {where}/malix.img.sha256 {where}/malix.old.img.sha256"):
                 assert needle in out, f"{needle!r} is missing from what make said:\n{out[-4000:]}"
         assert "make: ***" not in out, f"make install failed:\n{out[-4000:]}"
 
