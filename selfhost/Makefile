@@ -125,6 +125,7 @@ KERNEL_SRCS := \
 	kernel/proc.c \
 	kernel/elf.c \
 	kernel/fs.c \
+	kernel/filelock.c \
 	kernel/tty.c \
 	kernel/futex.c \
 	kernel/poll.c \

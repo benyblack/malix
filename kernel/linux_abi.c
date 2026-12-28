@@ -1,6 +1,7 @@
 #include "linux_abi.h"
 #include "arch.h"
 #include "elf.h"
+#include "filelock.h"
 #include "fs.h"
 #include "futex.h"
 #include "kmalloc.h"
@@ -211,6 +212,8 @@
 #define LINUX_F_SETPIPE_SZ    1031
 #define LINUX_F_GETPIPE_SZ    1032
 #define LINUX_F_UNLCK         2
+#define LINUX_F_RDLCK         0
+#define LINUX_F_WRLCK         1
 
 /* open(2) flags (measured from glibc 2.41 on aarch64) */
 #define LINUX_O_DIRECTORY 0x4000U
@@ -1740,17 +1743,42 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             ret = 0;
             break;
         case LINUX_F_GETLK: {
-            /* No file locking: report the region unlocked */
+            /* What would refuse the lock asked for: a lock of another
+             * process, told as it is; or that nothing would, the kind of
+             * lock alone being changed */
             struct linux_flock fl;
-            memset(&fl, 0, sizeof(fl));
-            fl.l_type = LINUX_F_UNLCK;
+            if (copy_from_user(p, &fl, a2, sizeof(fl)) < 0) {
+                ret = -EFAULT;
+                break;
+            }
+            struct filelock_found found;
+            ret = fs_fcntl_lock(p, f, LINUX_F_GETLK, fl.l_type, fl.l_whence,
+                                fl.l_start, fl.l_len, &found);
+            if (ret != 0) {
+                break;
+            }
+            fl.l_type = (int16_t)found.type;
+            if (found.type != LINUX_F_UNLCK) {
+                fl.l_whence = 0; /* SEEK_SET */
+                fl.l_start  = found.start;
+                fl.l_len    = found.len;
+                fl.l_pid    = found.pid;
+            }
             ret = copy_to_user(p, a2, &fl, sizeof(fl)) < 0 ? -EFAULT : 0;
             break;
         }
         case LINUX_F_SETLK:
-        case LINUX_F_SETLKW:
-            ret = 0; /* locks granted immediately, never blocking */
+        case LINUX_F_SETLKW: {
+            /* A record lock of the process on a range of the file, as POSIX
+             * has them: kernel/filelock.c */
+            struct linux_flock fl;
+            if (copy_from_user(p, &fl, a2, sizeof(fl)) < 0) {
+                ret = -EFAULT;
+                break;
+            }
+            ret = fs_fcntl_lock(p, f, cmd, fl.l_type, fl.l_whence, fl.l_start, fl.l_len, NULL);
             break;
+        }
         case LINUX_F_SETPIPE_SZ:
             ret = PIPE_BUF_SIZE; /* one capacity, that of every pipe */
             break;
@@ -3161,9 +3189,17 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         ret = -ENOSYS; /* optional; not used by bash/dash */
         break;
 
-    case LNR_FLOCK:
-        ret = 0; /* whole-file locks granted immediately */
+    case LNR_FLOCK: {
+        /* A lock on the whole file, the open file description's: shared or
+         * exclusive, let go by LOCK_UN or when the description is */
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) {
+            ret = -EBADF;
+            break;
+        }
+        ret = fs_flock(p, proc_get_file(p, fd), (int)a1);
         break;
+    }
 
     case LNR_SOCKET: {
         int domain = (int)a0;
