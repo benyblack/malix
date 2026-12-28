@@ -1316,6 +1316,12 @@ int proc_kill(pid_t pid, int sig) {
     if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
+    if (pid == 0) {
+        /* The group of the caller, the caller among them: vim stops itself
+         * with kill(0, SIGTSTP) and takes the signal in its own handler */
+        struct proc *me = proc_current();
+        return proc_kill_pgrp(me ? me->pgrp : 0, sig);
+    }
     if (pid == -1) {
         /* Broadcast to every group except init and ourselves */
         bool any = false;

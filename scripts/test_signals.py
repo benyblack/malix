@@ -21,6 +21,10 @@ booted Malix (once on 1 CPU, once on 4 CPUs), the program checks:
   9. a call a signal cuts short: -EINTR under a handler without SA_RESTART,
      taken again under one with it, taken again when a stopped process is
      continued; pselect still fails with EINTR under SA_RESTART
+ 10. the group of the caller: kill(0, sig) reaches every process of it, the
+     caller among them, and a process that stops itself as vim does (the
+     signal taken in a handler that unblocks it and raises it again) is
+     stopped and continued
 
 Runs inside the build container:  make test-signals
   or directly:  python3 scripts/test_signals.py <build/malix.elf>
@@ -81,6 +85,41 @@ static void on_chld(int sig) {
 static void on_usr1(int sig) {
     (void)sig;
     usr1_calls++;
+}
+
+/* The way vim stops itself: a handler for SIGTSTP that, once told to,
+ * unblocks the signal (a handler runs with its own signal blocked), makes
+ * the disposition the default and raises the signal again from inside the
+ * handler, so that the default act, the stop, is done there and then */
+static volatile sig_atomic_t in_suspend;
+static volatile sig_atomic_t cont_calls;
+static volatile sig_atomic_t tstp_blocked;
+
+static void on_cont(int sig) {
+    (void)sig;
+    if (in_suspend)
+        cont_calls++;
+}
+
+static void on_tstp_vim(int sig) {
+    struct sigaction st, old;
+    sigset_t cur, one;
+    if (in_suspend) {
+        sigemptyset(&one);
+        sigaddset(&one, SIGTSTP);
+        sigprocmask(SIG_BLOCK, NULL, &cur);
+        tstp_blocked = sigismember(&cur, SIGTSTP);
+        if (tstp_blocked == 1)
+            sigprocmask(SIG_UNBLOCK, &one, NULL);
+        memset(&st, 0, sizeof st);
+        st.sa_handler = SIG_DFL;
+        sigaction(SIGTSTP, &st, &old);
+        raise(sig);        /* stops here, in the handler, until SIGCONT */
+    }
+    memset(&st, 0, sizeof st);
+    st.sa_handler = on_tstp_vim;
+    st.sa_flags = SA_RESTART;
+    sigaction(SIGTSTP, &st, NULL);
 }
 
 static int is_blocked(int sig) {
@@ -522,8 +561,94 @@ int main(void) {
           r == -1 && errno == EINTR && chld_calls == 1 && dt_s >= 0.10 && dt_s < 1.5);
     waitpid(pid, &status, 0);
 
-    close(p[0]);
-    close(p[1]);
+    /* 9. The group of the caller.  kill(0, sig) goes to every process of the
+     * caller's group, the caller among them.  Until it did, it found no
+     * process and answered ESRCH, and vim, which stops itself with
+     * kill(0, SIGTSTP), went on as if nothing had come.  The child is a
+     * group of its own, stopped as vim stops; it says through a pipe what
+     * came of it: whether kill(0) answered 0, whether SIGTSTP was blocked
+     * in the handler, and whether the handler for SIGCONT ran */
+    errno = 0;
+    r = kill(0, 0);
+    check("kill(0, 0) finds the group of the caller", r == 0);
+    int z[2];
+    if (pipe(z) != 0)
+        return 1;
+    pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        struct sigaction st;
+        char rep[3];
+        in_suspend = 1;
+        memset(&st, 0, sizeof st);
+        st.sa_handler = on_cont;
+        sigaction(SIGCONT, &st, NULL);
+        memset(&st, 0, sizeof st);
+        st.sa_handler = on_tstp_vim;
+        st.sa_flags = SA_RESTART;
+        sigaction(SIGTSTP, &st, NULL);
+        rep[0] = kill(0, SIGTSTP) == 0 ? 'k' : 'K';
+        rep[1] = (char)('0' + tstp_blocked);
+        rep[2] = cont_calls == 1 ? 'c' : 'n';
+        if (write(z[1], rep, 3) != 3)
+            _exit(2);
+        _exit(0);
+    }
+    setpgid(pid, pid);    /* the parent's side of the race, as a shell does */
+    int stop_sig = 0, rz = 0, wp2 = 0;
+    wp = waitpid(pid, &status, WUNTRACED);
+    if (wp == pid && WIFSTOPPED(status))
+        stop_sig = WSTOPSIG(status);
+    kill(pid, SIGCONT);
+    char zrep[3] = {0, 0, 0};
+    rz = (int)read(z[0], zrep, 3);
+    wp2 = waitpid(pid, &status, 0);
+    check("a process stops itself as vim does: kill(0, SIGTSTP), taken in a handler that unblocks it, "
+          "sets the default and raises it again, and is told by its SIGCONT handler",
+          wp == pid && stop_sig == SIGTSTP && rz == 3 &&
+          zrep[0] == 'k' && zrep[1] == '1' && zrep[2] == 'c' &&
+          wp2 == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Every process of the group hears it: a child in a group of its own and
+     * a child of that child, and the kill(0, SIGUSR1) of the first comes to
+     * the second too */
+    int g[2];
+    if (pipe(g) != 0)
+        return 1;
+    pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        pid_t second = fork();
+        if (second == 0) {
+            usr1_calls = 0;
+            pause();
+            char c = usr1_calls == 1 ? 'u' : 'U';
+            if (write(g[1], &c, 1) != 1)
+                _exit(2);
+            _exit(0);
+        }
+        usr1_calls = 0;
+        usleep(150000);
+        kill(0, SIGUSR1);
+        char c = usr1_calls == 1 ? 'a' : 'A';
+        if (write(g[1], &c, 1) != 1)
+            _exit(2);
+        waitpid(second, &status, 0);
+        _exit(0);
+    }
+    setpgid(pid, pid);
+    char heard[2] = {0, 0};
+    int got = 0;
+    while (got < 2 && (r = (int)read(g[0], heard + got, 2 - got)) > 0)
+        got += r;
+    wp = waitpid(pid, &status, 0);
+    check("kill(0, SIGUSR1) comes to every process of the group, the sender among them",
+          got == 2 && ((heard[0] == 'u' && heard[1] == 'a') || (heard[0] == 'a' && heard[1] == 'u')) &&
+          wp == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(z[0]);
+    close(z[1]);
+    close(g[0]);
+    close(g[1]);
     printf("== %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }
