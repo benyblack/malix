@@ -152,6 +152,27 @@ GIT_CORE = "/usr/lib/git-core"
 GIT_TEMPLATES = "/usr/share/git-core/templates"
 
 
+def ldd_closure(paths):
+    """(path here, path on the disk) for every shared library the ELF files at
+    PATHS need, as ldd tells it: the closure, each once"""
+    seen, files = set(), []
+    queue = []
+    for path in paths:
+        real = os.path.realpath(path)
+        if os.path.isfile(real):
+            with open(real, "rb") as f:
+                if f.read(4) == b"\x7fELF":
+                    queue.append(real)
+    while queue:
+        out = subprocess.run(["ldd", queue.pop()], capture_output=True, text=True).stdout
+        for lib in re.findall(r"=>\s+(/\S+)", out):
+            if lib not in seen:
+                seen.add(lib)
+                files.append((lib, lib.lstrip("/")))
+                queue.append(lib)
+    return files
+
+
 def git_files():
     """(path here, path on the disk) for Debian's git and every shared library
     it needs: the program, the files of /usr/lib/git-core, its templates, and
@@ -165,21 +186,19 @@ def git_files():
         path = os.path.join(GIT_CORE, name)
         if os.path.isfile(path):
             files.append((path, GIT_CORE.lstrip("/") + "/" + name))
-    seen, queue = set(), []
-    for src, _ in files:
-        real = os.path.realpath(src)
-        if os.path.isfile(real):
-            with open(real, "rb") as f:
-                if f.read(4) == b"\x7fELF":
-                    queue.append(real)
-    while queue:
-        out = subprocess.run(["ldd", queue.pop()], capture_output=True, text=True).stdout
-        for lib in re.findall(r"=>\s+(/\S+)", out):
-            if lib not in seen:
-                seen.add(lib)
-                files.append((lib, lib.lstrip("/")))
-                queue.append(lib)
-    return files
+    return files + ldd_closure(src for src, _ in files)
+
+
+# Debian's sqlite3: the program, with the libraries it needs
+SQLITE = "/usr/bin/sqlite3"
+
+
+def sqlite_files():
+    """(path here, path on the disk) for Debian's sqlite3, the loader and every
+    shared library it needs, for scripts/test_sqlite.py"""
+    files = [(SQLITE, "usr/bin/sqlite3"),
+             ("/lib/ld-linux-aarch64.so.1", "lib/ld-linux-aarch64.so.1")]
+    return files + ldd_closure([SQLITE])
 
 
 def make_disk(disk_img: str, parts, tree=None, texts=None, size_mib: int = 512):
