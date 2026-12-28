@@ -80,6 +80,10 @@
 #define SYS_READLINK     69
 #define SYS_LSTAT        70
 
+/* A hard link: the file at (oldpath) is named (newpath) as well, one inode
+ * under two names, where its filesystem keeps one */
+#define SYS_LINK         71
+
 /* A datagram to an address, and one from wherever it came, with the address
  * of who sent it: (fd, buf, len, ip, port), the address and the port each
  * one word */

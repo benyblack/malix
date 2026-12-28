@@ -45,6 +45,7 @@
 #define LNR_MKDIRAT         34
 #define LNR_UNLINKAT        35
 #define LNR_SYMLINKAT       36
+#define LNR_LINKAT          37
 #define LNR_FACCESSAT       48
 #define LNR_CHDIR           49
 #define LNR_FCHDIR          50
@@ -79,6 +80,8 @@
 #define LNR_FUTEX           98
 #define LNR_SET_ROBUST_LIST 99
 #define LNR_NANOSLEEP       101
+#define LNR_GETITIMER       102
+#define LNR_SETITIMER       103
 #define LNR_CLOCK_SETTIME   112
 #define LNR_CLOCK_GETTIME   113
 #define LNR_CLOCK_GETRES    114
@@ -223,6 +226,7 @@
 #define LINUX_AT_FDCWD      (-100)
 #define LINUX_AT_EMPTY_PATH 0x1000U
 #define LINUX_AT_SYMLINK_NOFOLLOW 0x100U
+#define LINUX_AT_SYMLINK_FOLLOW   0x400U
 #define LINUX_AT_REMOVEDIR  0x200U
 #define LINUX_UTIME_NOW     0x3FFFFFFFUL
 #define LINUX_UTIME_OMIT    0x3FFFFFFEUL
@@ -492,14 +496,16 @@ static uint32_t linux_file_kind(uint32_t type) {
 
 /* A file's mode and its time of last change, as Linux tells them of it: the
  * kind of the file, the bits it was given, and the one time Malix keeps put
- * to the three (and the fourth, statx's) */
+ * to the three (and the fourth, statx's).  NLINK is how many names the file
+ * has, where its filesystem tells of them; where it does not, a file has one
+ * and a directory two, as the tree in RAM has them. */
 static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
-                                uint32_t size, uint32_t mode, uint64_t mtime_ns,
+                                uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
                                 uint16_t dev_major, uint16_t dev_minor) {
     memset(lst, 0, sizeof(*lst));
     lst->st_dev     = 1;
     lst->st_ino     = ino ? ino : 1;
-    lst->st_nlink   = 1;
+    lst->st_nlink   = nlink ? nlink : ((type == FT_DIR) ? 2U : 1U);
     lst->st_size    = (int64_t)size;
     lst->st_blksize = PAGE_SIZE;
     lst->st_blocks  = (int64_t)((size + 511U) / 512U);
@@ -514,9 +520,6 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
     lst->st_ctime_nsec = nsec;
     lst->st_mode = linux_file_kind(type) | (mode & 07777U);
     switch (type) {
-    case FT_DIR:
-        lst->st_nlink = 2;
-        break;
     case FT_DEV:
     case FT_TTY:
         if (dev_major != 0 || dev_minor != 0) {
@@ -531,14 +534,14 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
 }
 
 static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
-                                 uint32_t size, uint32_t mode, uint64_t mtime_ns,
+                                 uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
                                  uint16_t dev_major, uint16_t dev_minor) {
     memset(sx, 0, sizeof(*sx));
     uint32_t kind = linux_file_kind(type);
     sx->stx_mask            = STATX_BASIC_STATS | STATX_BTIME;
     sx->stx_blksize         = PAGE_SIZE;
     sx->stx_attributes_mask = 0;
-    sx->stx_nlink           = (type == FT_DIR) ? 2 : 1;
+    sx->stx_nlink           = nlink ? nlink : ((type == FT_DIR) ? 2U : 1U);
     sx->stx_mode            = (uint16_t)(kind | (mode & 07777U));
     sx->stx_ino             = ino ? ino : 1;
     sx->stx_size            = size;
@@ -579,6 +582,7 @@ static void ts_realtime(struct linux_timespec *ts) {
 static void stat_of_file(struct linux_stat *lst, const struct file *f) {
     const struct inode *in = f->inode;
     fill_linux_stat_dev(lst, f->type, in ? in->ino : 1, in ? in->size : 0,
+                        in ? in->nlink : 0,
                         in ? in->mode : linux_anon_bits(f->type),
                         in ? in->mtime_ns : timer_walltime_ns(),
                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
@@ -587,6 +591,7 @@ static void stat_of_file(struct linux_stat *lst, const struct file *f) {
 static void statx_of_file(struct linux_statx *sx, const struct file *f) {
     const struct inode *in = f->inode;
     fill_linux_statx_dev(sx, f->type, in ? in->ino : 1, in ? in->size : 0,
+                         in ? in->nlink : 0,
                          in ? in->mode : linux_anon_bits(f->type),
                          in ? in->mtime_ns : timer_walltime_ns(),
                          in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
@@ -634,6 +639,74 @@ static uint64_t ns_to_ticks(uint64_t ns) {
         return 0;
     }
     return (ns + tick_ns - 1UL) / tick_ns;
+}
+
+/* --- The interval timers of a process (setitimer, getitimer) ---
+ *
+ * struct itimerval: how often again, and how long till the first; a time of
+ * zero is no timer, whichever of the two it is in.  Counted here in ticks of
+ * the timer, 10 ms, and rounded up to one: a time told back is whole ticks.
+ * git sets the real one to go off every second, for the line of its progress
+ * to move while it works, and the call was not answered. */
+struct linux_itimerval {
+    struct linux_timeval it_interval;
+    struct linux_timeval it_value;
+};
+
+static void timeval_of_ticks(struct linux_timeval *tv, uint64_t ticks) {
+    uint64_t ns = ticks * (1000000000UL / TIMER_HZ);
+    tv->tv_sec = (int64_t)(ns / 1000000000UL);
+    tv->tv_usec = (int64_t)((ns % 1000000000UL) / 1000UL);
+}
+
+/* A time as Linux takes one; -1 where it is no time, which it refuses */
+static int64_t ticks_of_timeval(const struct linux_timeval *tv) {
+    if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000) {
+        return -1;
+    }
+    return (int64_t)ns_to_ticks((uint64_t)tv->tv_sec * 1000000000UL +
+                                (uint64_t)tv->tv_usec * 1000UL);
+}
+
+static int64_t do_getitimer(struct proc *p, int which, uint64_t cur_va) {
+    uint64_t value, interval;
+    int rc = proc_getitimer(p, which, &value, &interval);
+    if (rc < 0) {
+        return rc;
+    }
+    struct linux_itimerval it;
+    timeval_of_ticks(&it.it_interval, interval);
+    timeval_of_ticks(&it.it_value, value);
+    return copy_to_user(p, cur_va, &it, sizeof(it)) < 0 ? -EFAULT : 0;
+}
+
+static int64_t do_setitimer(struct proc *p, int which, uint64_t new_va, uint64_t old_va) {
+    struct linux_itimerval nv;
+    if (copy_from_user(p, &nv, new_va, sizeof(nv)) < 0) {
+        return -EFAULT;
+    }
+    int64_t value = ticks_of_timeval(&nv.it_value);
+    if (value < 0) {
+        return -EINVAL;
+    }
+    int64_t interval = ticks_of_timeval(&nv.it_interval);
+    if (interval < 0) {
+        return -EINVAL;
+    }
+    uint64_t old_value, old_interval;
+    int rc = proc_setitimer(p, which, (uint64_t)value, (uint64_t)interval, &old_value, &old_interval);
+    if (rc < 0) {
+        return rc;
+    }
+    if (old_va) {
+        struct linux_itimerval ov;
+        timeval_of_ticks(&ov.it_interval, old_interval);
+        timeval_of_ticks(&ov.it_value, old_value);
+        if (copy_to_user(p, old_va, &ov, sizeof(ov)) < 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
 }
 
 static int64_t do_nanosleep(struct proc *p, uint64_t req_va, uint64_t rem_va) {
@@ -715,10 +788,16 @@ static int64_t do_clock_nanosleep(struct proc *p, uint64_t clk, uint64_t flags,
     uint64_t deadline_tick = ticks > 0 ? timer_ticks() + ticks : 0;
     for (;;) {
         if (sig_actionable_mask(p) != 0) {
-            /* ABSTIME sleeps report time left; relative report remaining (0 for
-             * simplicity since the coarse tick already elapsed) */
+            /* Cut short by a signal: a sleep relative to now tells what is
+             * left of it, to the tick, for a caller that goes back to sleep
+             * for the rest; an absolute one tells nothing, as in Linux.  Zero
+             * was told before, and such a caller was awake at once. */
             if (rem_va && !(flags & TIMER_ABSTIME)) {
-                struct linux_timespec rem = { 0, 0 };
+                int64_t left_ticks = (deadline_tick != 0) ? (int64_t)(deadline_tick - timer_ticks()) : 0;
+                uint64_t left_ns = (left_ticks > 0) ? (uint64_t)left_ticks * (1000000000UL / TIMER_HZ) : 0;
+                struct linux_timespec rem;
+                rem.tv_sec  = (int64_t)(left_ns / 1000000000UL);
+                rem.tv_nsec = (int64_t)(left_ns % 1000000000UL);
                 copy_to_user(p, rem_va, &rem, sizeof(rem));
             }
             return -EINTR;
@@ -1822,6 +1901,29 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
+    case LNR_LINKAT: {
+        /* linkat(olddirfd, oldpath, newdirfd, newpath, flags): a second name
+         * for a file of a disk of ext2, one inode under two names.  git makes
+         * one for every object it writes: the file written first under a name
+         * of its own and then under a name of its content, so that two
+         * writing the same object at once come to one.  The tree in RAM keeps
+         * no hard link and answers EPERM.  The flag says whether a symlink
+         * the old path names is gone through to what it names; without it
+         * the link itself has a second name */
+        if (a4 & ~LINUX_AT_SYMLINK_FOLLOW) { ret = -EINVAL; break; }
+        char oldpath[PATH_MAX];
+        char newpath[PATH_MAX];
+        struct inode *old_base = dirfd_base(p, (int)a0);
+        if (!old_base) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, oldpath, a1, sizeof(oldpath)) < 0) { ret = -EFAULT; break; }
+        struct inode *new_base = dirfd_base(p, (int)a2);
+        if (!new_base) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, newpath, a3, sizeof(newpath)) < 0) { ret = -EFAULT; break; }
+        ret = fs_link(old_base, oldpath, new_base, newpath,
+                      (a4 & LINUX_AT_SYMLINK_FOLLOW) != 0U);
+        break;
+    }
+
     case LNR_FACCESSAT:
     case LNR_FACCESSAT2: {
         struct inode *base = dirfd_base(p, (int)a0);
@@ -2075,7 +2177,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->mode, in->mtime_ns,
+            fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
                                 in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
@@ -2110,7 +2212,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->mode, in->mtime_ns,
+            fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
                                  in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
@@ -2583,6 +2685,18 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_NANOSLEEP:
         ret = do_nanosleep(p, a0, a1);
+        break;
+
+    case LNR_GETITIMER:
+        /* getitimer(which, curr_value) */
+        ret = do_getitimer(p, (int)a0, a1);
+        break;
+
+    case LNR_SETITIMER:
+        /* setitimer(which, new_value, old_value): the first timer of the
+         * process in 10 ms ticks; SIGALRM, SIGVTALRM or SIGPROF when it goes
+         * off, and again where an interval is given */
+        ret = do_setitimer(p, (int)a0, a1, a2);
         break;
 
     case LNR_CLOCK_GETTIME:

@@ -172,6 +172,17 @@ struct proc {
     void              *sleep_chan;
     uint64_t           wake_tick;
     uint64_t           ticks;
+    /* The interval timers of the process, on its leader (setitimer), in ticks
+     * of the timer: the real one is due at IT_REAL_AT and again every
+     * IT_REAL_IV; the virtual and the profiling ones count the ticks a thread
+     * of the process runs, IT_VIRT_LEFT and IT_PROF_LEFT of them, and then
+     * again every IT_VIRT_IV and IT_PROF_IV.  0 is no timer and no again. */
+    uint64_t           it_real_at;
+    uint32_t           it_real_iv;
+    uint32_t           it_virt_left;
+    uint32_t           it_virt_iv;
+    uint32_t           it_prof_left;
+    uint32_t           it_prof_iv;
     char               name[PROC_NAME_MAX];
     char               exec_path[PATH_MAX];
 
@@ -282,6 +293,18 @@ bool         proc_session_leader_alive(pid_t sid);
 /* Controlling terminal hung up: SIGHUP+SIGCONT to the session leader */
 void         proc_hangup_session(pid_t sid);
 int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
+/* The interval timers of the process P, WHICH of ITIMER_REAL, ITIMER_VIRTUAL
+ * and ITIMER_PROF, in ticks of the timer: set to go off after VALUE and again
+ * every INTERVAL where that is not 0, with what was there told back.  The
+ * real one raises SIGALRM when it is due; the other two count the ticks a
+ * thread of the process runs, and raise SIGVTALRM and SIGPROF.  A child
+ * starts with none. */
+#define ITIMER_REAL    0
+#define ITIMER_VIRTUAL 1
+#define ITIMER_PROF    2
+int          proc_setitimer(struct proc *p, int which, uint64_t value, uint64_t interval,
+                            uint64_t *old_value, uint64_t *old_interval);
+int          proc_getitimer(struct proc *p, int which, uint64_t *value, uint64_t *interval);
 void         proc_check_signals(struct trap_frame *tf);
 /* A fault of the thread's own doing, as a page of a file that the file no
  * longer has: the signal is the thread's, and a thread that has it blocked

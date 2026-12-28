@@ -95,6 +95,7 @@ typedef uint32_t mode_t;
 #define SIGKILL       9
 #define SIGSEGV       11
 #define SIGPIPE       13
+#define SIGALRM       14
 #define SIGTERM       15
 #define SIGCONT       18
 #define SIGSTOP       19
@@ -102,6 +103,8 @@ typedef uint32_t mode_t;
 #define SIGTTIN       21
 #define SIGTTOU       22
 #define SIGCHLD       17
+#define SIGVTALRM     26
+#define SIGPROF       27
 #define NSIG          64  /* room for Linux SIGRTMIN..SIGRTMAX (34..64) */
 
 typedef void (*sighandler_t)(int);
@@ -129,6 +132,7 @@ typedef void (*sighandler_t)(int);
 #define EMFILE     24
 #define ENOSPC     28
 #define EROFS      30
+#define EMLINK     31
 #define EPIPE      32
 #define ENOTEMPTY  39
 #define ENOSYS     38

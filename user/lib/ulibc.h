@@ -36,6 +36,9 @@ int          readdir(int fd, uint32_t index, struct malix_dirent *de);
  * with no end, and how many characters that is */
 int          symlink(const char *target, const char *linkpath);
 ssize_t      readlink(const char *path, char *buf, size_t size);
+/* A hard link: the file at OLDPATH is named NEWPATH as well, one inode under
+ * two names, where its filesystem keeps one */
+int          link(const char *oldpath, const char *newpath);
 int          mkdir(const char *path);
 int          mkdir_mode(const char *path, uint32_t mode);   /* mkdir gives 0777 */
 int          chmod(const char *path, uint32_t mode);

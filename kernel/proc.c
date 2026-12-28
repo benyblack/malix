@@ -1377,24 +1377,110 @@ void proc_wake_one_locked(struct proc *w) {
 
 static bool scan_timeouts_locked(uint64_t now);
 
+/* The interval timers of the process, on the leader's slot.  The value told
+ * back for the real one is the time to it still; for the other two the count
+ * as it stands. */
+int proc_setitimer(struct proc *p, int which, uint64_t value, uint64_t interval,
+                   uint64_t *old_value, uint64_t *old_interval) {
+    if (which < ITIMER_REAL || which > ITIMER_PROF) {
+        return -EINVAL;
+    }
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t now = timer_ticks();
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    switch (which) {
+    case ITIMER_REAL:
+        *old_value = (led->it_real_at > now) ? led->it_real_at - now : 0U;
+        *old_interval = led->it_real_iv;
+        led->it_real_at = (value != 0U) ? now + value : 0U;
+        led->it_real_iv = (uint32_t)interval;
+        break;
+    case ITIMER_VIRTUAL:
+        *old_value = led->it_virt_left;
+        *old_interval = led->it_virt_iv;
+        led->it_virt_left = (uint32_t)value;
+        led->it_virt_iv = (uint32_t)interval;
+        break;
+    default:
+        *old_value = led->it_prof_left;
+        *old_interval = led->it_prof_iv;
+        led->it_prof_left = (uint32_t)value;
+        led->it_prof_iv = (uint32_t)interval;
+        break;
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return 0;
+}
+
+int proc_getitimer(struct proc *p, int which, uint64_t *value, uint64_t *interval) {
+    if (which < ITIMER_REAL || which > ITIMER_PROF) {
+        return -EINVAL;
+    }
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t now = timer_ticks();
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    switch (which) {
+    case ITIMER_REAL:
+        *value = (led->it_real_at > now) ? led->it_real_at - now : 0U;
+        *interval = led->it_real_iv;
+        break;
+    case ITIMER_VIRTUAL:
+        *value = led->it_virt_left;
+        *interval = led->it_virt_iv;
+        break;
+    default:
+        *value = led->it_prof_left;
+        *interval = led->it_prof_iv;
+        break;
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return 0;
+}
+
 /* The tick the timeouts were last scanned in.  One scan to a tick, by
  * whichever CPU takes its timer interrupt first: it was CPU 0's alone, and a
  * sleep ended late by as long as CPU 0 had its interrupts off for a disk
  * operation under a lock (a tenth of a second and more under a build). */
 static uint64_t scan_tick;
 
+/* proc_lock held: a tick run by a thread of the group LED, for its virtual and
+ * its profiling timer, each of which goes off when its count comes to zero
+ * and starts again where it has an interval.  Whether a thread came back
+ * from a wait for the signal. */
+static bool itimer_tick_locked(struct proc *led) {
+    bool woke = false;
+    if (led->it_prof_left != 0U && --led->it_prof_left == 0U) {
+        group_signal_locked(led, SIGPROF, &woke);
+        led->it_prof_left = led->it_prof_iv;
+    }
+    if (led->it_virt_left != 0U && --led->it_virt_left == 0U) {
+        group_signal_locked(led, SIGVTALRM, &woke);
+        led->it_virt_left = led->it_virt_iv;
+    }
+    return woke;
+}
+
 void proc_tick(void) {
     struct proc *cur = proc_current();
     if (cur) {
         cur->ticks++;
     }
+    /* The process whose thread was interrupted counts the tick for its
+     * virtual and its profiling timer, where it has one: looked at without
+     * the lock, for no process has one most of the time, and counted under it */
+    struct proc *counting = (cur && cur->leader &&
+                             (cur->leader->it_virt_left != 0U || cur->leader->it_prof_left != 0U))
+                            ? cur->leader : NULL;
 
     uint64_t now = timer_ticks();
     bool woke = false;
     uint64_t daif = spin_lock_irqsave(&proc_lock);
+    if (counting) {
+        woke = itimer_tick_locked(counting);
+    }
     if (now != scan_tick) {
         scan_tick = now;
-        woke = scan_timeouts_locked(now);
+        woke |= scan_timeouts_locked(now);
     }
     spin_unlock_irqrestore(&proc_lock, daif);
     if (woke) {
@@ -1402,10 +1488,18 @@ void proc_tick(void) {
     }
 }
 
-/* proc_lock held: wake every sleeper whose tick has come */
+/* proc_lock held: wake every sleeper whose tick has come, and raise SIGALRM
+ * in every process whose real timer is due, which starts again where it has
+ * an interval */
 static bool scan_timeouts_locked(uint64_t now) {
     bool woke = false;
     for (int i = 0; i < NPROC; i++) {
+        if (procs[i].it_real_at != 0U && now >= procs[i].it_real_at) {
+            procs[i].it_real_at = (procs[i].it_real_iv != 0U) ? now + procs[i].it_real_iv : 0U;
+            if (slot_live(&procs[i])) {
+                group_signal_locked(&procs[i], SIGALRM, &woke);
+            }
+        }
         if (procs[i].state == PSTATE_SLEEPING &&
             procs[i].wake_tick != 0 &&
             now >= procs[i].wake_tick) {

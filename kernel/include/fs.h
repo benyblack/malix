@@ -52,6 +52,12 @@ struct vfs_ops {
      * inode, in place of what NEWREL named.  Without it, or across two
      * mounts, a rename is not done. */
     int     (*rename)(struct vfs_mount *mnt, const char *oldrel, const char *newrel);
+    /* A hard link: the file of this mount, whose kernel inode is SRC, is named
+     * NEWREL from now on as well, one inode under two names.  The old name
+     * was resolved before, gone through where it was a symlink when asked.
+     * Without the operation no link is made, and -EPERM is the answer, as it
+     * is in Linux for a filesystem that keeps none. */
+    int     (*link)(struct vfs_mount *mnt, struct inode *src, const char *newrel);
     ssize_t (*read)(struct inode *in, uint32_t off, void *dst, size_t len);
     ssize_t (*write)(struct inode *in, uint32_t off, const void *src, size_t len);
     int     (*truncate)(struct inode *in, uint32_t size);
@@ -89,6 +95,8 @@ struct inode {
     uint32_t          refcnt;
     bool              unlinked;
     bool              ephemeral;
+    uint32_t          nlink;       /* the names the file has, where its filesystem
+                                    * tells of them; 0 where it does not */
     char              name[NAME_MAX];
     struct inode     *parent;
     struct inode     *first_child;
@@ -214,6 +222,13 @@ int           fs_unlink(struct inode *cwd, const char *path);
 int           fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
                         const char *newpath);
 int           fs_symlink(struct inode *cwd, const char *target, const char *linkpath);
+/* link(2): each name from its own directory, both in one mounted filesystem
+ * that keeps hard links.  The last name of OLDPATH is not gone through where
+ * it is a symlink, unless FOLLOW, as linkat(2) asks by its flag.  The tree in
+ * RAM keeps none, and answers -EPERM; a name in each of two filesystems is
+ * -EXDEV, as for a rename. */
+int           fs_link(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
+                      const char *newpath, bool follow);
 int           fs_truncate_inode(struct inode *in, uint32_t size);
 uint64_t      inode_mtime_ns(struct inode *in);
 int           fs_pipe_create(struct file **rf_out, struct file **wf_out);

@@ -145,6 +145,43 @@ def toolchain_files(parts):
     return files
 
 
+# Debian's git: the program, and the directory of what it execs beside it,
+# which it finds from where the program itself is
+GIT = "/usr/bin/git"
+GIT_CORE = "/usr/lib/git-core"
+GIT_TEMPLATES = "/usr/share/git-core/templates"
+
+
+def git_files():
+    """(path here, path on the disk) for Debian's git and every shared library
+    it needs: the program, the files of /usr/lib/git-core, its templates, and
+    the loader.  The names in git-core are hard links to a few files, most of
+    them to git itself: scripts/test_git.py makes one copy of each and links
+    the rest in its staging directory, and mke2fs makes them links on the disk."""
+    files = [(GIT, "usr/bin/git"),
+             (GIT_TEMPLATES, GIT_TEMPLATES.lstrip("/")),
+             ("/lib/ld-linux-aarch64.so.1", "lib/ld-linux-aarch64.so.1")]
+    for name in sorted(os.listdir(GIT_CORE)):
+        path = os.path.join(GIT_CORE, name)
+        if os.path.isfile(path):
+            files.append((path, GIT_CORE.lstrip("/") + "/" + name))
+    seen, queue = set(), []
+    for src, _ in files:
+        real = os.path.realpath(src)
+        if os.path.isfile(real):
+            with open(real, "rb") as f:
+                if f.read(4) == b"\x7fELF":
+                    queue.append(real)
+    while queue:
+        out = subprocess.run(["ldd", queue.pop()], capture_output=True, text=True).stdout
+        for lib in re.findall(r"=>\s+(/\S+)", out):
+            if lib not in seen:
+                seen.add(lib)
+                files.append((lib, lib.lstrip("/")))
+                queue.append(lib)
+    return files
+
+
 def make_disk(disk_img: str, parts, tree=None, texts=None, size_mib: int = 512):
     """an ext2 image with the toolchain on it, and /disk/bin/gcc in front of
     it.  TREE is a list of (path here, path on the disk), the files of a
