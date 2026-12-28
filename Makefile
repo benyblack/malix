@@ -34,6 +34,11 @@ INITRD_TAR   := $(GCC_DIR)/initrd.tar
 DISK_IMG     := $(BUILD_DIR)/disk.img
 MCC_HOST     := $(BUILD_DIR)/mcc-host
 SDCARD_IMG   := build/sdcard.img
+# The card of a Raspberry Pi with the system on it, and the image of that
+# board the suites of the card take, which another build gives in their place
+SDCARD_SYSTEM_IMG := build/sdcard-system.img
+PI_ELF       ?= build-raspi4b/malix.elf
+PI_IMG       ?= build-raspi4b/malix.img
 # The runtime objects a program compiled on Malix is linked with, built by
 # mcc-host: the objects the self-hosted build links, to the byte, so that a
 # program compiled on Malix is the program a build of Malix makes.  mcc-host
@@ -182,14 +187,14 @@ USER_BINS  := $(addprefix $(GCC_DIR)/rootfs/bin/,$(USER_PROGS))
 DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) \
               $(patsubst %,$(GCC_DIR)/obj/user/bin/%.d,$(USER_PROGS)) $(BUILD_DIR)/obj/host/mcc.d
 
-.PHONY: all build build-gcc build-lockorder image raspi4b applevz vm-build vm-run vm-gui run sdcard \
+.PHONY: all build build-gcc build-lockorder image raspi4b applevz vm-build vm-run vm-gui run sdcard sdcard-system \
         selfhost selfhost-stage test-gcc-kernel test-lockorder \
         vm-disk vm-disk-gui \
         test-selfhost test-vm-selfhost test-vm-install test-toolchain test-gcc-build test-reboot-host \
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-fifo test-leaks test-apps test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
@@ -231,6 +236,9 @@ selfhost: docker-ensure
 
 sdcard: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make sdcard
+
+sdcard-system: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make sdcard-system
 
 applevz: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make BOARD=applevz build
@@ -484,6 +492,9 @@ test-raspi4: raspi4b
 test-sdcard: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-sdcard
 
+test-pi-card: docker-ensure
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-pi-card
+
 test-all: docker-ensure
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-all
 	@if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ARCH)" = "arm64" ]; then \
@@ -512,10 +523,18 @@ image: $(KERNEL_IMG)
 raspi4b:
 	$(MAKE) BOARD=raspi4b build
 
-# Boot card for the Raspberry Pi 4B: MBR with FAT32 boot partition (kernel8
-# .img + config.txt) at LBA 2048 and an ext2 partition for /disk.
+# Boot cards for the Raspberry Pi 4B: an MBR with a FAT32 boot partition
+# (kernel8.img + config.txt) at LBA 2048 and an ext2 partition after it,
+# with a few files at /disk on the one, and the tree of the system, as its
+# root, on the other.  The directory of the image is made here: on a tree
+# nothing was built in yet it does not exist.
 sdcard: raspi4b
+	@mkdir -p $(dir $(SDCARD_IMG))
 	python3 scripts/make_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
+
+sdcard-system: raspi4b
+	@mkdir -p $(dir $(SDCARD_SYSTEM_IMG))
+	python3 scripts/make_sdcard.py $(SDCARD_SYSTEM_IMG) $(PI_IMG) --system $(PI_ELF)
 
 applevz:
 	$(MAKE) BOARD=applevz build
@@ -833,6 +852,12 @@ test-raspi4:
 test-sdcard: sdcard
 	python3 scripts/test_sdcard.py $(SDCARD_IMG) build-raspi4b/malix.img
 
+# The card of a Raspberry Pi as the system of the machine: the suite makes
+# its own card of the two images, so that another build of them is asked for
+# by PI_ELF and PI_IMG.
+test-pi-card: raspi4b
+	python3 scripts/test_pi_card.py $(PI_IMG) $(PI_ELF)
+
 # The suites of test-all, by what a run of them costs.  Everything but the
 # two that are minutes of building under emulation is TEST_QUICK, split into
 # two balanced halves (TEST_QUICK_CORE and TEST_QUICK_TOOLS) so CI
@@ -843,7 +868,8 @@ TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound
                     test-boot-disk
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
-                    test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard
+                    test-selfhost test-toolchain test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
+                    test-pi-card
 TEST_QUICK       := $(TEST_QUICK_CORE) $(TEST_QUICK_TOOLS)
 
 test-quick-core: $(TEST_QUICK_CORE)

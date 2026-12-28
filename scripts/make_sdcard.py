@@ -7,6 +7,13 @@ Layout (MBR):
       long-file-name test file and a subdirectory with a multi-KB file.
   partition 2: ext2 (type 0x83) with a few files, mounted at /disk.
 
+A system card (--system KERNEL.ELF) has the tree that ELF carries in its
+second partition instead, with cmdline.txt in the first saying that the
+partition is the root (root=sd0p2): the firmware of a Raspberry Pi hands
+the line to the kernel in the device tree, and what is made on the machine
+is kept there.  The same tree is what scripts/install.py puts on a system
+disk.
+
 Deterministic: fixed timestamps (1980-01-01), fixed MBR disk signature and
 FAT volume id, so identical inputs produce identical images.
 
@@ -18,6 +25,7 @@ Usage:
   python3 scripts/make_sdcard.py <out.img> <kernel8.img>
       [--size-mib N] [--type fat32|fat16|fat12] [--boot-mib N]
       [--firmware-dir DIR] [--extra-dir DIR] [--no-ext2]
+      [--system KERNEL.ELF]
 """
 
 import argparse
@@ -27,6 +35,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import install  # noqa: E402  (stage_tree: the tree an image carries)
 
 SECTOR = 512
 PART1_LBA = 2048  # 1 MiB in: alignment real partitioning tools use
@@ -44,10 +55,14 @@ enable_uart=1
 dtoverlay=disable-bt
 """
 
+# What the firmware of a Raspberry Pi reads after config.txt and hands to the
+# kernel as its command line: the second partition of the card is the root
+CMDLINE_TXT = "root=sd0p2\n"
+
 LONG_NAME = "raspi4b-sdcard-longname-test.txt"
 LONG_NAME_CONTENT = (
     "This file has a VFAT long file name (longer than 8.3) stored in LFN\n"
-    "slots. Malix reads it through its read-only FAT12/16/32 driver at\n"
+    "slots. Malix reads and writes it through its FAT12/16/32 driver at\n"
     "/boot.\n"
 )
 
@@ -379,6 +394,10 @@ def main():
     ap.add_argument("--extra-dir", default=None,
                     help="optional directory tree copied into the ext2 "
                          "partition (modes preserved), e.g. bin/busybox")
+    ap.add_argument("--system", metavar="KERNEL.ELF", default=None,
+                    help="a system card: the tree the ELF carries in the "
+                         "ext2 partition, which cmdline.txt then names as "
+                         "the root")
     args = ap.parse_args()
 
     total_sectors = args.size_mib * 1024 * 1024 // SECTOR
@@ -397,6 +416,9 @@ def main():
         (LONG_NAME, fat.alloc_chain(LONG_NAME_CONTENT.encode()),
          len(LONG_NAME_CONTENT.encode()), False),
     ]
+    if args.system:
+        files.append(("cmdline.txt", fat.alloc_chain(CMDLINE_TXT.encode()),
+                      len(CMDLINE_TXT.encode()), False))
     if args.firmware_dir:
         for fn in sorted(os.listdir(args.firmware_dir)):
             p = os.path.join(args.firmware_dir, fn)
@@ -458,11 +480,18 @@ def main():
                 with open(ext2_path, "wb") as ef:
                     ef.truncate(ext2_sectors * SECTOR)
                 rootdir = tempfile.mkdtemp(prefix="ext2root")
-                os.makedirs(os.path.join(rootdir, "notes"))
-                with open(os.path.join(rootdir, "hello.txt"), "w") as hf:
-                    hf.write("Hello from the Malix SD card ext2 partition.\n")
-                with open(os.path.join(rootdir, "notes", "readme.md"), "w") as rf:
-                    rf.write("# /disk notes\n\nStored on partition 2 (ext2).\n")
+                if args.system:
+                    # the tree of the system, as a system disk has it, from
+                    # the one function that stages it, and the place /boot of
+                    # the card is mounted on
+                    install.stage_tree(rootdir, args.system, None)
+                    os.makedirs(os.path.join(rootdir, "boot"), exist_ok=True)
+                else:
+                    os.makedirs(os.path.join(rootdir, "notes"))
+                    with open(os.path.join(rootdir, "hello.txt"), "w") as hf:
+                        hf.write("Hello from the Malix SD card ext2 partition.\n")
+                    with open(os.path.join(rootdir, "notes", "readme.md"), "w") as rf:
+                        rf.write("# /disk notes\n\nStored on partition 2 (ext2).\n")
                 if args.extra_dir:
                     for base, _dirs, names in os.walk(args.extra_dir):
                         for name in names:
@@ -504,9 +533,10 @@ def main():
                 os.unlink(ext2_path)
                 shutil.rmtree(rootdir, ignore_errors=True)
 
-    print("sdcard: %s (%d MiB, p1 FAT%d %d MiB @ LBA %d, p2 ext2 %d MiB)"
+    print("sdcard: %s (%d MiB, p1 FAT%d %d MiB @ LBA %d, p2 ext2 %d MiB%s)"
           % (args.out, args.size_mib, fat_bits, args.boot_mib, PART1_LBA,
-             ext2_sectors * SECTOR // (1024 * 1024)))
+             ext2_sectors * SECTOR // (1024 * 1024),
+             ", the system on it" if args.system else ""))
     return 0
 
 
