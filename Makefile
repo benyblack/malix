@@ -194,7 +194,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-fifo test-leaks test-apps test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-git test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
@@ -419,6 +419,15 @@ test-hardlink: build
 # signals that come
 test-itimer: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-itimer
+
+# Debian's git, at the paths Debian gives it, on a system disk with the tree
+# the image carries: /src, the source of Malix, becomes a repository on
+# Malix (init, add, commit), status, log, fsck and ls-files say what they say
+# of it, a file changed comes back from its object, and the host's debugfs
+# reads the commit out of the disk after the stop; started again, a second
+# commit is made on it
+test-git: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-git
 
 # The disk starts the machine by itself: Debian's U-Boot (the package
 # u-boot-qemu) as the firmware of QEMU's machine, the disk, and no kernel on
@@ -742,6 +751,14 @@ test-hardlink: $(KERNEL_ELF)
 test-itimer: $(KERNEL_ELF)
 	python3 scripts/test_itimer.py $(KERNEL_ELF)
 
+# Debian's git on a system disk: the source of Malix is made a git repository
+# on Malix.  git init, add -A and commit of the 154 files of /src; status
+# clean, log, fsck, count-objects and ls-files; a file changed is seen and
+# comes back from its object; e2fsck -fn and debugfs after the stop; a second
+# boot finds the repository and commits to it
+test-git: $(KERNEL_ELF) $(KERNEL_IMG)
+	python3 scripts/test_git.py $(KERNEL_ELF) $(KERNEL_IMG)
+
 # A system disk as make system makes it, started with U-Boot as the firmware
 # and nothing else on the command line, and no key pressed: U-Boot's own boot
 # flow finds /boot/boot.scr, and the kernel comes up with the partition as
@@ -895,7 +912,7 @@ TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound
                     test-boot-disk
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
-                    test-selfhost test-toolchain test-hardlink test-itimer test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
+                    test-selfhost test-toolchain test-hardlink test-itimer test-git test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
                     test-pi-card
 TEST_QUICK       := $(TEST_QUICK_CORE) $(TEST_QUICK_TOOLS)
 
@@ -1071,7 +1088,7 @@ $(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
                 test-python test-image test-fifo test-leaks test-rtc test-system test-symlink \
-                test-boot-disk
+                test-hardlink test-itimer test-git test-boot-disk
 
 # The reference is built first and told from the default image: it is gcc
 # that makes it, and it is never the same file
