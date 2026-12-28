@@ -194,7 +194,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-fifo test-leaks test-apps test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
@@ -413,6 +413,12 @@ test-symlink: build
 # debugfs read the disk after the stop
 test-hardlink: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-hardlink
+
+# The interval timers of a process, setitimer and getitimer: a program of the
+# container's gcc, static, sets each of the three on Malix and counts the
+# signals that come
+test-itimer: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-itimer
 
 # The disk starts the machine by itself: Debian's U-Boot (the package
 # u-boot-qemu) as the firmware of QEMU's machine, the disk, and no kernel on
@@ -729,6 +735,13 @@ test-symlink: $(KERNEL_ELF) $(KERNEL_IMG)
 test-hardlink: $(KERNEL_ELF)
 	python3 scripts/test_hardlink.py $(KERNEL_ELF)
 
+# The interval timers of a process: the real one raises SIGALRM when due and
+# again every interval; the virtual and the profiling ones count the ticks the
+# process runs.  A program of the container's gcc, linked static, goes on a
+# disk with the toolchain and runs on Malix
+test-itimer: $(KERNEL_ELF)
+	python3 scripts/test_itimer.py $(KERNEL_ELF)
+
 # A system disk as make system makes it, started with U-Boot as the firmware
 # and nothing else on the command line, and no key pressed: U-Boot's own boot
 # flow finds /boot/boot.scr, and the kernel comes up with the partition as
@@ -882,7 +895,7 @@ TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound
                     test-boot-disk
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
-                    test-selfhost test-toolchain test-hardlink test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
+                    test-selfhost test-toolchain test-hardlink test-itimer test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
                     test-pi-card
 TEST_QUICK       := $(TEST_QUICK_CORE) $(TEST_QUICK_TOOLS)
 

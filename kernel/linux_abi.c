@@ -80,6 +80,8 @@
 #define LNR_FUTEX           98
 #define LNR_SET_ROBUST_LIST 99
 #define LNR_NANOSLEEP       101
+#define LNR_GETITIMER       102
+#define LNR_SETITIMER       103
 #define LNR_CLOCK_SETTIME   112
 #define LNR_CLOCK_GETTIME   113
 #define LNR_CLOCK_GETRES    114
@@ -639,6 +641,74 @@ static uint64_t ns_to_ticks(uint64_t ns) {
     return (ns + tick_ns - 1UL) / tick_ns;
 }
 
+/* --- The interval timers of a process (setitimer, getitimer) ---
+ *
+ * struct itimerval: how often again, and how long till the first; a time of
+ * zero is no timer, whichever of the two it is in.  Counted here in ticks of
+ * the timer, 10 ms, and rounded up to one: a time told back is whole ticks.
+ * git sets the real one to go off every second, for the line of its progress
+ * to move while it works, and the call was not answered. */
+struct linux_itimerval {
+    struct linux_timeval it_interval;
+    struct linux_timeval it_value;
+};
+
+static void timeval_of_ticks(struct linux_timeval *tv, uint64_t ticks) {
+    uint64_t ns = ticks * (1000000000UL / TIMER_HZ);
+    tv->tv_sec = (int64_t)(ns / 1000000000UL);
+    tv->tv_usec = (int64_t)((ns % 1000000000UL) / 1000UL);
+}
+
+/* A time as Linux takes one; -1 where it is no time, which it refuses */
+static int64_t ticks_of_timeval(const struct linux_timeval *tv) {
+    if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000) {
+        return -1;
+    }
+    return (int64_t)ns_to_ticks((uint64_t)tv->tv_sec * 1000000000UL +
+                                (uint64_t)tv->tv_usec * 1000UL);
+}
+
+static int64_t do_getitimer(struct proc *p, int which, uint64_t cur_va) {
+    uint64_t value, interval;
+    int rc = proc_getitimer(p, which, &value, &interval);
+    if (rc < 0) {
+        return rc;
+    }
+    struct linux_itimerval it;
+    timeval_of_ticks(&it.it_interval, interval);
+    timeval_of_ticks(&it.it_value, value);
+    return copy_to_user(p, cur_va, &it, sizeof(it)) < 0 ? -EFAULT : 0;
+}
+
+static int64_t do_setitimer(struct proc *p, int which, uint64_t new_va, uint64_t old_va) {
+    struct linux_itimerval nv;
+    if (copy_from_user(p, &nv, new_va, sizeof(nv)) < 0) {
+        return -EFAULT;
+    }
+    int64_t value = ticks_of_timeval(&nv.it_value);
+    if (value < 0) {
+        return -EINVAL;
+    }
+    int64_t interval = ticks_of_timeval(&nv.it_interval);
+    if (interval < 0) {
+        return -EINVAL;
+    }
+    uint64_t old_value, old_interval;
+    int rc = proc_setitimer(p, which, (uint64_t)value, (uint64_t)interval, &old_value, &old_interval);
+    if (rc < 0) {
+        return rc;
+    }
+    if (old_va) {
+        struct linux_itimerval ov;
+        timeval_of_ticks(&ov.it_interval, old_interval);
+        timeval_of_ticks(&ov.it_value, old_value);
+        if (copy_to_user(p, old_va, &ov, sizeof(ov)) < 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
+}
+
 static int64_t do_nanosleep(struct proc *p, uint64_t req_va, uint64_t rem_va) {
     struct linux_timespec ts;
     if (copy_from_user(p, &ts, req_va, sizeof(ts)) < 0) {
@@ -718,10 +788,16 @@ static int64_t do_clock_nanosleep(struct proc *p, uint64_t clk, uint64_t flags,
     uint64_t deadline_tick = ticks > 0 ? timer_ticks() + ticks : 0;
     for (;;) {
         if (sig_actionable_mask(p) != 0) {
-            /* ABSTIME sleeps report time left; relative report remaining (0 for
-             * simplicity since the coarse tick already elapsed) */
+            /* Cut short by a signal: a sleep relative to now tells what is
+             * left of it, to the tick, for a caller that goes back to sleep
+             * for the rest; an absolute one tells nothing, as in Linux.  Zero
+             * was told before, and such a caller was awake at once. */
             if (rem_va && !(flags & TIMER_ABSTIME)) {
-                struct linux_timespec rem = { 0, 0 };
+                int64_t left_ticks = (deadline_tick != 0) ? (int64_t)(deadline_tick - timer_ticks()) : 0;
+                uint64_t left_ns = (left_ticks > 0) ? (uint64_t)left_ticks * (1000000000UL / TIMER_HZ) : 0;
+                struct linux_timespec rem;
+                rem.tv_sec  = (int64_t)(left_ns / 1000000000UL);
+                rem.tv_nsec = (int64_t)(left_ns % 1000000000UL);
                 copy_to_user(p, rem_va, &rem, sizeof(rem));
             }
             return -EINTR;
@@ -2609,6 +2685,18 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_NANOSLEEP:
         ret = do_nanosleep(p, a0, a1);
+        break;
+
+    case LNR_GETITIMER:
+        /* getitimer(which, curr_value) */
+        ret = do_getitimer(p, (int)a0, a1);
+        break;
+
+    case LNR_SETITIMER:
+        /* setitimer(which, new_value, old_value): the first timer of the
+         * process in 10 ms ticks; SIGALRM, SIGVTALRM or SIGPROF when it goes
+         * off, and again where an interval is given */
+        ret = do_setitimer(p, (int)a0, a1, a2);
         break;
 
     case LNR_CLOCK_GETTIME:
