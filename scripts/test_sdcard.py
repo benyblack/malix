@@ -5,14 +5,17 @@ Boots `qemu-system-aarch64 -M raspi4b -kernel build-raspi4b/malix.img -sd
 build/sdcard.img` and verifies: card identification (controller, capacity,
 SDSC/SDHC), the MBR partitions, /boot mounted FAT32 with files (including a
 VFAT long file name and a subdirectory), exact file contents, the kernel
-copy on the FAT partition, /disk ext2 write+read-back, read-only /boot
-rejections, stable page counts and a clean poweroff.  Smaller FAT16/FAT12
-cards and an SDHC-sized (>2 GiB, sparse) card are exercised as well.
+copy on the FAT partition, /disk ext2 write+read-back, files made, renamed
+and removed in /boot (the FAT driver writes: scripts/fatread.py reads what
+it wrote back on the host), stable page counts and a clean poweroff.
+Smaller FAT16/FAT12 cards are written to as well, and an SDHC-sized (>2 GiB,
+sparse) card is read; the partitions are checked with the host's checkers
+and the host's reader after each.
 
 Both partitions of the card are then checked with the host's own filesystem
 checkers (e2fsck always; fsck.fat when dosfstools is installed), and a card
 with Debian's static busybox on its ext2 partition verifies that Linux-ABI
-programs can read /boot and get EROFS ("Read-only file system") on writes.
+programs read and write /boot through the FAT driver.
 """
 
 import importlib.util
@@ -28,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPT = "malix:/# "
 sys.path.insert(0, HERE)
 import qemu_hang  # noqa: E402
+import fatread  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     "make_sdcard", os.path.join(HERE, "make_sdcard.py"))
@@ -190,7 +194,7 @@ def run_main_card(kernel_img: str, sdcard_img: str) -> None:
         print("[pass] cat /boot/config.txt reproduces the file exactly")
 
         sess.run_cmd("cat /boot/raspi4b-sdcard-longname-test.txt",
-                     ["VFAT long file name", "read-only FAT12/16/32 driver"])
+                     ["VFAT long file name", "FAT12/16/32 driver"])
         print("[pass] long-name file content read back")
 
         notes_out = sess.run_cmd("cat /boot/docs/notes.md", [
@@ -214,10 +218,20 @@ def run_main_card(kernel_img: str, sdcard_img: str) -> None:
         sess.run_cmd("ls /disk/notes", ["readme.md"])
         print("[pass] /disk ext2 write + read back (incl. mke2fs-seeded files)")
 
-        sess.run_cmd("echo x > /boot/nope", ["cannot open"])
-        sess.run_cmd("mkdir /boot/d2", ["cannot create"])
-        sess.run_cmd("rm /boot/config.txt", ["cannot remove"])
-        print("[pass] writes to read-only /boot fail cleanly")
+        fat_write_checks(sess)
+        # Many files at once: each long name takes three entries, so forty of
+        # them take more than the root directory of a FAT32 has in the cluster
+        # it is made with, and the directory grows by a cluster to hold them.
+        for i in range(40):
+            sess.run_cmd("echo %d > /boot/many-files-number-%02d.txt" % (i, i), [])
+        sess.run_cmd("ls /boot", ["many-files-number-00.txt", "many-files-number-39.txt"])
+        sess.run_cmd("cat /boot/many-files-number-37.txt", ["37"])
+        for i in range(40):
+            sess.run_cmd("rm /boot/many-files-number-%02d.txt" % i, [])
+        out = sess.run_cmd("ls /boot", ["config.txt", "kernel8.img"])
+        assert "many-files" not in out, f"a file removed from /boot is still listed:\n{out}"
+        print("[pass] forty files with long names at once in /boot: the directory "
+              "grows to hold them, and they go again")
 
         free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
         assert free_before == free_after, (
@@ -237,11 +251,47 @@ def run_main_card(kernel_img: str, sdcard_img: str) -> None:
         sess.close()
 
     host_fsck_checks(sdcard_img)
+    host_read_back(sdcard_img)
     run_busybox_variant(kernel_img, sdcard_img)
 
 
+def fat_write_checks(sess: QemuSession) -> None:
+    """The FAT driver writes: a file is made, read back, renamed under a
+    long name and removed; a directory is made with a file in it"""
+    sess.run_cmd("echo written by Malix > /boot/written-by-malix.txt", [])
+    sess.run_cmd("cat /boot/written-by-malix.txt", ["written by Malix"])
+    sess.run_cmd("mv /boot/written-by-malix.txt /boot/renamed-by-malix.txt", [])
+    sess.run_cmd("rm /boot/renamed-by-malix.txt", [])
+    out = sess.run_cmd("ls /boot", ["config.txt", "kernel8.img"])
+    assert "written-by-malix" not in out and "renamed-by-malix" not in out, \
+        f"a file removed from /boot is still listed:\n{out}"
+    sess.run_cmd("mkdir /boot/made-by-malix", [])
+    sess.run_cmd("echo inside > /boot/made-by-malix/inside.txt", [])
+    sess.run_cmd("cat /boot/made-by-malix/inside.txt", ["inside"])
+    print("[pass] /boot is written: a file made, read back, renamed and "
+          "removed, and a directory made with a file in it")
+
+
+def host_read_back(sdcard_img: str) -> None:
+    """what the kernel wrote in /boot, read by the host's own reader: the
+    directory with its file, the files that were removed not there, and
+    config.txt as the card was made with"""
+    fat = fatread.Fat(partition_bytes(sdcard_img, 1))
+    names = {name: attr for name, _size, _cl, attr in fat.ls()}
+    assert "made-by-malix" in names and names["made-by-malix"] & 0x10, \
+        f"the directory made in /boot is not on the partition as the host reads it: {sorted(names)}"
+    assert "written-by-malix.txt" not in names and "renamed-by-malix.txt" not in names, \
+        f"a removed file is on the partition as the host reads it: {sorted(names)}"
+    assert not any(n.startswith("many-files") for n in names), \
+        f"a file of the forty is on the partition as the host reads it: {sorted(names)}"
+    assert fat.read("config.txt") == mk.DEFAULT_CONFIG_TXT.encode(), \
+        "config.txt as the host reads it is not what the card was made with"
+    print("[pass] the host's own reader of FAT sees the directory made and "
+          "the files removed, and config.txt as it was")
+
+
 def run_variant(kernel_img: str, sd_img: str, fat_type: str,
-                card_type: str, label: str) -> None:
+                card_type: str, label: str, write: bool = False) -> None:
     sess = QemuSession(kernel_img, sd_img)
     try:
         print(f"[test-sdcard] Boot: {label}...")
@@ -258,6 +308,23 @@ def run_variant(kernel_img: str, sd_img: str, fat_type: str,
         sess.run_cmd("ls /boot", ["config.txt", "kernel8.img"])
         sess.run_cmd("cat /boot/config.txt", ["arm_64bit=1"])
         print(f"[pass] {label}")
+        if not write:
+            return
+        # the same writes as on the main card, through the FAT of this type
+        free_before = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+        fat_write_checks(sess)
+        free_after = parse_free_pages(sess.run_cmd("free", ["Mem:", "Pages(4K):"]))
+        assert free_before == free_after, (
+            f"Page leak across the writes on the FAT{fat_type} card: "
+            f"before={free_before}, after={free_after}")
+        print(f"[pass] zero leaked pages over the writes ({free_after} free pages)")
+        sess.send("poweroff")
+        sess.read_until("[power] System halted.", timeout=15.0)
+        full = "".join(sess.transcript)
+        assert "[KERNEL PANIC]" not in full, f"Kernel panic on poweroff:\n{full}"
+        assert "error status left latched" not in full, \
+            f"SDHCI error status survived the workload:\n{full}"
+        print("[pass] clean poweroff")
     finally:
         sess.close()
 
@@ -320,20 +387,30 @@ def host_fsck_checks(sdcard_img: str) -> None:
     print(f"[pass] host filesystem checkers clean ({', '.join(checked)})")
 
 
-RO_TEST_SH = """\
-/disk/bin/busybox echo x > /boot/nope
-/disk/bin/busybox mkdir /boot/d
-if /disk/bin/busybox echo x > /boot/nope 2>/dev/null; then echo WRITE_ALLOWED; else echo write_refused; fi
-if /disk/bin/busybox mkdir /boot/d 2>/dev/null; then echo MKDIR_ALLOWED; else echo mkdir_refused; fi
-cat /boot/config.txt
-ls /boot
+WRITE_TEST_SH = """\
+/disk/bin/busybox echo written by busybox > /boot/busybox.txt
+/disk/bin/busybox cat /boot/busybox.txt
+/disk/bin/busybox mkdir /boot/busybox-dir
+/disk/bin/busybox ls /boot
 """
+
+
+def partition_bytes(sdcard_img: str, number: int) -> bytes:
+    """the bytes of partition NUMBER of the card, for the host's readers"""
+    with open(sdcard_img, "rb") as f:
+        mbr = f.read(512)
+    entry = mbr[0x1BE + 16 * (number - 1):0x1BE + 16 * number]
+    lba, count = struct.unpack_from("<II", entry, 8)
+    assert entry[4] != 0, f"the card has no partition {number}"
+    with open(sdcard_img, "rb") as f:
+        f.seek(lba * 512)
+        return f.read(count * 512)
 
 
 def run_busybox_variant(kernel_img: str, sdcard_img: str, fat_type: str = "32",
                         size_mib: int = 512, boot_mib: int = 256) -> None:
-    """Linux-ABI programs on the card: busybox reads /boot through FAT and
-    is refused with EROFS when writing there."""
+    """Linux-ABI programs on the card: busybox reads and writes /boot through
+    the FAT driver, and fsck.fat says the partition is clean after."""
     busybox = shutil.which("busybox")
     if not busybox:
         print("[note] no static busybox available; skipping Linux-ABI /boot check")
@@ -344,8 +421,8 @@ def run_busybox_variant(kernel_img: str, sdcard_img: str, fat_type: str = "32",
     try:
         os.makedirs(os.path.join(extra, "bin"))
         shutil.copy2(busybox, os.path.join(extra, "bin", "busybox"))
-        with open(os.path.join(extra, "ro_test.sh"), "w") as f:
-            f.write(RO_TEST_SH)
+        with open(os.path.join(extra, "write_test.sh"), "w") as f:
+            f.write(WRITE_TEST_SH)
         build_image(img, kernel_img, "--size-mib", str(size_mib),
                     "--boot-mib", str(boot_mib), "--extra-dir", extra)
         sess = QemuSession(kernel_img, img)
@@ -358,16 +435,18 @@ def run_busybox_variant(kernel_img: str, sdcard_img: str, fat_type: str = "32",
             sess.run_cmd("/disk/bin/busybox ls /boot",
                          ["config.txt", "docs", "kernel8.img",
                           "raspi4b-sdcard-longname-test.txt"])
-            out = sess.run_cmd("/disk/bin/busybox sh /disk/ro_test.sh",
-                               ["Read-only file system", "write_refused",
-                                "mkdir_refused", "dtoverlay=disable-bt",
+            out = sess.run_cmd("/disk/bin/busybox sh /disk/write_test.sh",
+                               ["written by busybox", "busybox-dir", "busybox.txt",
                                 "config.txt", "kernel8.img", "docs"])
-            assert "WRITE_ALLOWED" not in out and "MKDIR_ALLOWED" not in out, \
-                f"/boot accepted a mutation:\n{out}"
-            print("[pass] Linux-ABI busybox reads /boot; writes to /boot get "
-                  "EROFS (Read-only file system)")
+            print("[pass] Linux-ABI busybox reads /boot and writes to it: a "
+                  "file and a directory made")
         finally:
             sess.close()
+        host_fsck_checks(img)
+        fat = fatread.Fat(partition_bytes(img, 1))
+        assert fat.read("busybox.txt") == b"written by busybox\n", \
+            "the file busybox wrote is not on the partition as the host reads it"
+        print("[pass] the file busybox wrote is on the partition as the host reads it")
     finally:
         shutil.rmtree(extra, ignore_errors=True)
         if os.path.exists(img):
@@ -403,11 +482,15 @@ def main() -> int:
         build_image(fat16_img, kernel_img, "--size-mib", "64",
                     "--boot-mib", "32", "--type", "fat16", "--no-ext2")
         host_fsck_checks(fat16_img)
-        run_variant(kernel_img, fat16_img, "16", "SDSC", "FAT16 small card")
+        run_variant(kernel_img, fat16_img, "16", "SDSC", "FAT16 small card", write=True)
+        host_fsck_checks(fat16_img)
+        host_read_back(fat16_img)
         build_image(fat12_img, kernel_img, "--size-mib", "16",
                     "--boot-mib", "8", "--type", "fat12", "--no-ext2")
         host_fsck_checks(fat12_img)
-        run_variant(kernel_img, fat12_img, "12", "SDSC", "FAT12 small card")
+        run_variant(kernel_img, fat12_img, "12", "SDSC", "FAT12 small card", write=True)
+        host_fsck_checks(fat12_img)
+        host_read_back(fat12_img)
     finally:
         for p in (sdhc_img, fat16_img, fat12_img):
             if os.path.exists(p):
