@@ -54,6 +54,18 @@
 #define LNR_FCHOWN          55
 #define LNR_FCHMOD          52
 #define LNR_FCHMODAT        53
+#define LNR_SETREGID        143
+#define LNR_SETGID          144
+#define LNR_SETREUID        145
+#define LNR_SETUID          146
+#define LNR_SETRESUID       147
+#define LNR_GETRESUID       148
+#define LNR_SETRESGID       149
+#define LNR_GETRESGID       150
+#define LNR_SETFSUID        151
+#define LNR_SETFSGID        152
+#define LNR_GETGROUPS       158
+#define LNR_SETGROUPS       159
 #define LNR_TRUNCATE        45
 #define LNR_FTRUNCATE       46
 #define LNR_OPENAT          56
@@ -504,8 +516,10 @@ static uint32_t linux_file_kind(uint32_t type) {
  * and a directory two, as the tree in RAM has them. */
 static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
                                 uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
-                                uint16_t dev_major, uint16_t dev_minor) {
+                                uint16_t dev_major, uint16_t dev_minor, uint32_t uid, uint32_t gid) {
     memset(lst, 0, sizeof(*lst));
+    lst->st_uid     = uid;
+    lst->st_gid     = gid;
     lst->st_dev     = 1;
     lst->st_ino     = ino ? ino : 1;
     lst->st_nlink   = nlink ? nlink : ((type == FT_DIR) ? 2U : 1U);
@@ -538,8 +552,10 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
 
 static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
                                  uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
-                                 uint16_t dev_major, uint16_t dev_minor) {
+                                 uint16_t dev_major, uint16_t dev_minor, uint32_t uid, uint32_t gid) {
     memset(sx, 0, sizeof(*sx));
+    sx->stx_uid = uid;
+    sx->stx_gid = gid;
     uint32_t kind = linux_file_kind(type);
     sx->stx_mask            = STATX_BASIC_STATS | STATX_BTIME;
     sx->stx_blksize         = PAGE_SIZE;
@@ -588,7 +604,8 @@ static void stat_of_file(struct linux_stat *lst, const struct file *f) {
                         in ? in->nlink : 0,
                         in ? in->mode : linux_anon_bits(f->type),
                         in ? in->mtime_ns : timer_walltime_ns(),
-                        in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
+                        in ? in->rdev_major : 0, in ? in->rdev_minor : 0,
+                        in ? in->uid : 0, in ? in->gid : 0);
 }
 
 static void statx_of_file(struct linux_statx *sx, const struct file *f) {
@@ -597,7 +614,8 @@ static void statx_of_file(struct linux_statx *sx, const struct file *f) {
                          in ? in->nlink : 0,
                          in ? in->mode : linux_anon_bits(f->type),
                          in ? in->mtime_ns : timer_walltime_ns(),
-                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
+                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0,
+                         in ? in->uid : 0, in ? in->gid : 0);
 }
 
 static void ts_monotonic(struct linux_timespec *ts) {
@@ -1958,9 +1976,26 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         char path[PATH_MAX];
         if (!base) { ret = -EBADF; break; }
         if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
-        struct malix_stat st;
-        ret = fs_stat_path(base, path, &st);
-        /* Running as root: any existing file passes the mode check */
+        uint32_t how = (uint32_t)a2;
+        if ((how & ~7U) != 0U) { ret = -EINVAL; break; }
+        if (how == 0U) {
+            struct malix_stat st;
+            ret = fs_stat_path(base, path, &st);
+            break;
+        }
+        struct inode *in = fs_resolve(base, path);
+        if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
+        /* the bits are asked of the real identity, as access(2) does, or of
+         * the effective one where AT_EACCESS says so; and root is the one
+         * asked of: a set-user-id program is refused, by its real user, the
+         * files of root */
+        bool effective = (a3 & 0x200U) != 0U;
+        uint32_t ask_uid = effective ? p->euid : p->uid;
+        uint32_t mask = ((how & 4U) ? MAY_READ : 0U) | ((how & 2U) ? MAY_WRITE : 0U) |
+                        ((how & 1U) ? MAY_EXEC : 0U);
+        ret = fs_may_access_bits(in->mode, in->uid, in->gid, mask, ask_uid,
+                                 effective ? p->egid : p->gid, ask_uid == 0U);
+        fs_inode_put(in);
         break;
     }
 
@@ -1968,8 +2003,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) { ret = -EFAULT; break; }
         struct inode *in = fs_resolve(proc_get_cwd(p), path);
-        if (!in) { ret = -ENOENT; break; }
+        if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
         if (in->type != FT_DIR) { fs_inode_put(in); ret = -ENOTDIR; break; }
+        ret = fs_may_access(in, MAY_EXEC);
+        if (ret) { fs_inode_put(in); break; }
         proc_set_cwd(p, in);
         ret = 0;
         break;
@@ -1984,6 +2021,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         struct inode *in = proc_get_file(p, fd)->inode;
         if (in->type != FT_DIR) {
             ret = -ENOTDIR;
+            break;
+        }
+        ret = fs_may_access(in, MAY_EXEC);
+        if (ret) {
             break;
         }
         struct inode *new_cwd = fs_inode_get(in);
@@ -2204,9 +2245,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             } else {
                 in = fs_resolve(base, path);
             }
-            if (!in) { ret = -ENOENT; break; }
+            if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
             fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
-                                in->rdev_major, in->rdev_minor);
+                                in->rdev_major, in->rdev_minor, in->uid, in->gid);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a2, &lst, sizeof(lst)) < 0 ? -EFAULT : 0;
@@ -2239,9 +2280,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             } else {
                 in = fs_resolve(base, path);
             }
-            if (!in) { ret = -ENOENT; break; }
+            if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
             fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
-                                 in->rdev_major, in->rdev_minor);
+                                 in->rdev_major, in->rdev_minor, in->uid, in->gid);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a4, &sx, sizeof(sx)) < 0 ? -EFAULT : 0;
@@ -2413,12 +2454,30 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
-    case LNR_FCHOWNAT:
-    case LNR_FCHOWN:
-        /* Single-user (root) system: an ownership change is accepted as a
-         * no-op */
-        ret = 0;
+    case LNR_FCHOWNAT: {
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
+        uint32_t owner = (uint32_t)a2, group = (uint32_t)a3;
+        if (path[0] == '\0' && (a4 & LINUX_AT_EMPTY_PATH)) {
+            if ((int)a0 < 0 || (int)a0 >= NOFILE || !proc_get_file(p, (int)a0)) { ret = -EBADF; break; }
+            ret = fs_fchown(proc_get_file(p, (int)a0), owner, group);
+            break;
+        }
+        struct inode *base = dirfd_base(p, (int)a0);
+        if (!base) { ret = -EBADF; break; }
+        if (a4 & LINUX_AT_SYMLINK_NOFOLLOW) {
+            ret = -EOPNOTSUPP;   /* no file system here changes the owner of a link itself */
+            break;
+        }
+        ret = fs_chown(base, path, owner, group);
         break;
+    }
+    case LNR_FCHOWN: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        ret = fs_fchown(proc_get_file(p, fd), (uint32_t)a1, (uint32_t)a2);
+        break;
+    }
 
     case LNR_FCHMOD: {
         /* fchmod(2): the permission bits of what the descriptor has open */
@@ -3028,10 +3087,65 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case LNR_GETUID:
+        ret = (int64_t)p->uid;
+        break;
     case LNR_GETEUID:
+        ret = (int64_t)p->euid;
+        break;
     case LNR_GETGID:
+        ret = (int64_t)p->gid;
+        break;
     case LNR_GETEGID:
+        ret = (int64_t)p->egid;
+        break;
+
+    case LNR_SETUID:
+        ret = proc_setuid(p, (uint32_t)a0);
+        break;
+    case LNR_SETGID:
+        ret = proc_setgid(p, (uint32_t)a0);
+        break;
+    case LNR_SETREUID:
+        ret = proc_setreuid(p, (uint32_t)a0, (uint32_t)a1);
+        break;
+    case LNR_SETREGID:
+        ret = proc_setregid(p, (uint32_t)a0, (uint32_t)a1);
+        break;
+    case LNR_SETRESUID:
+        ret = proc_setresuid(p, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+        break;
+    case LNR_SETRESGID:
+        ret = proc_setresgid(p, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+        break;
+    case LNR_GETRESUID:
+    case LNR_GETRESGID: {
+        struct proc_ids ids;
+        proc_get_ids(p, num == LNR_GETRESUID, &ids);
+        uint32_t vec[3] = { ids.real, ids.effective, ids.saved };
+        uint64_t where[3] = { a0, a1, a2 };
         ret = 0;
+        for (int i = 0; i < 3 && ret == 0; i++) {
+            ret = copy_to_user(p, where[i], &vec[i], sizeof(vec[i])) < 0 ? -EFAULT : 0;
+        }
+        break;
+    }
+    case LNR_SETFSUID:
+        ret = (int64_t)proc_setfsuid(p, (uint32_t)a0);
+        break;
+    case LNR_SETFSGID:
+        ret = (int64_t)proc_setfsgid(p, (uint32_t)a0);
+        break;
+    case LNR_GETGROUPS: {
+        /* no thread is in any group beside its own: there is none to tell */
+        if ((int)a0 < 0) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = 0;
+        break;
+    }
+    case LNR_SETGROUPS:
+        ret = proc_is_root(p) ? ((int)a0 == 0 ? 0 : -EINVAL) : -EPERM;
         break;
 
     case LNR_UMASK: {

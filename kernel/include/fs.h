@@ -68,6 +68,7 @@ struct vfs_ops {
      * record, and the file has what it was given for as long as it is mounted */
     int     (*chmod)(struct inode *in, uint32_t mode);
     int     (*utime)(struct inode *in, uint64_t mtime_ns);
+    int     (*chown)(struct inode *in, uint32_t uid, uint32_t gid); /* -1 of either keeps it */
     void    (*release)(struct inode *in); /* optional cleanup for transient/ephemeral inodes */
     /* What an inode let go of its name still holds goes now, though it is
      * held: for when the machine stops with a descriptor, a mapping or a
@@ -80,6 +81,21 @@ struct vfs_ops {
  * open and mkdir give their own, less the umask */
 #define MODE_FILE 0644
 #define MODE_DIR  0755
+
+/* The bits of a mode that are not of who may read, write and run: a file
+ * run with its set-user-id bit makes the one who runs it the owner, for the
+ * time of the run, and the same with its group; a directory with the sticky
+ * bit keeps every name in it for its owner to take away, as /tmp does */
+#define S_ISUID 04000U
+#define S_ISGID 02000U
+#define S_ISVTX 01000U
+
+struct proc;
+
+/* What a thread asks of a file: whether it may read it, write it or run it */
+#define MAY_READ  1U
+#define MAY_WRITE 2U
+#define MAY_EXEC  4U
 
 struct vfs_mount {
     char                  mountpoint[PATH_MAX]; /* e.g. "/proc", "/disk" */
@@ -109,7 +125,10 @@ struct inode {
     struct inode     *mnt_next;
     void             *fs_priv;    /* Filesystem-private state */
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
-    uint32_t          mode;       /* permission bits, 07777; recorded and told, not enforced */
+    uint32_t          mode;       /* permission bits, 07777: who may read, write and run it */
+    uint32_t          uid;        /* who owns it, and which group, as the files are made and
+                                   * chowned; the RAM tree makes everything root's */
+    uint32_t          gid;
     uint64_t          mtime_ns;   /* last modification, nanoseconds since the epoch */
     uint16_t          rdev_major; /* char devices: st_rdev */
     uint16_t          rdev_minor;
@@ -177,6 +196,23 @@ struct inode *fs_resolve(struct inode *cwd, const char *path);
 /* Like fs_resolve but the last name of the path is not followed through a
  * symlink: the FT_LNK inode itself is returned. */
 struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path);
+/* May the thread that asks do MASK of the file IN: MAY_READ, MAY_WRITE,
+ * MAY_EXEC.  Root, an effective user of 0, reads and writes anything and runs
+ * what some bit lets run; another is answered by the bits of its class alone:
+ * the owner's where its user is the owner, else the group's where its group
+ * is the file's, else the others'.  0, or -EACCES.  fs_may_search is the same
+ * question put to a directory a filesystem's own walk goes through, by its
+ * bits and its owner; fs_caller_identity is the identity the thread that asks
+ * has for files, root's where there is no thread. */
+/* Why the last path P resolved came to nothing: -EACCES where a directory of
+ * the way refused to let itself be searched, and 0 where that was not it.  The
+ * resolvers say only whether a path came to an inode; this says the rest */
+int           fs_resolve_err(struct proc *p);
+int           fs_may_access(struct inode *in, uint32_t mask);
+int           fs_may_search(uint32_t mode, uint32_t uid, uint32_t gid);
+int           fs_may_access_bits(uint32_t mode, uint32_t uid, uint32_t gid, uint32_t mask,
+                                uint32_t fsuid, uint32_t fsgid, bool root);
+void          fs_caller_identity(uint32_t *fsuid, uint32_t *fsgid, bool *root);
 ssize_t       fs_readlink(struct inode *in, char *buf, size_t bufsz);
 struct vfs_mount *vfs_get_mount(const char *mountpoint);
 int vfs_register_ram(const char *mountpoint);
@@ -214,6 +250,8 @@ int           fs_chmod(struct inode *cwd, const char *path, uint32_t mode);
 int           fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns);
 /* The same two through an open descriptor */
 int           fs_fchmod(struct file *f, uint32_t mode);
+int           fs_chown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid);
+int           fs_fchown(struct file *f, uint32_t uid, uint32_t gid);
 int           fs_futime(struct file *f, uint64_t mtime_ns);
 int           fs_unlink(struct inode *cwd, const char *path);
 /* rename(2): each name from its own directory.  Both in the kernel's tree

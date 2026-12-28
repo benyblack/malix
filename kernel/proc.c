@@ -995,6 +995,143 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
     return -ESRCH;
 }
 
+/* --- Who a thread is --- */
+
+bool proc_is_root(struct proc *p) {
+    return p->euid == 0;
+}
+
+void proc_get_ids(struct proc *p, bool user, struct proc_ids *out) {
+    if (user) {
+        out->real = p->uid;
+        out->effective = p->euid;
+        out->saved = p->suid;
+    } else {
+        out->real = p->gid;
+        out->effective = p->egid;
+        out->saved = p->sgid;
+    }
+}
+
+/* setresuid and setresgid: each of -1 keeps what was there; root may name
+ * anyone, and the effective one, where it moves, takes the one for files
+ * with it.  proc_lock is not taken: a thread's identity is its own, and the
+ * words are written one after another in the order a reader would want */
+static int set_ids(struct proc *p, bool user, uint32_t r, uint32_t e, uint32_t s) {
+    /* a disk of ext2 keeps sixteen bits of an id, and no file is to have on
+     * it an owner other than the one it was told to have */
+    if ((r != (uint32_t)-1 && r > 65535U) || (e != (uint32_t)-1 && e > 65535U) ||
+        (s != (uint32_t)-1 && s > 65535U)) {
+        return -EINVAL;
+    }
+    struct proc_ids old;
+    proc_get_ids(p, user, &old);
+    bool root = proc_is_root(p);
+    if (!root) {
+        bool ok = (r == (uint32_t)-1 || r == old.real || r == old.effective || r == old.saved) &&
+                  (e == (uint32_t)-1 || e == old.effective || e == old.real || e == old.saved) &&
+                  (s == (uint32_t)-1 || s == old.saved || s == old.real || s == old.effective);
+        if (!ok) {
+            return -EPERM;
+        }
+    }
+    struct proc_ids now = old;
+    if (r != (uint32_t)-1) {
+        now.real = r;
+    }
+    if (e != (uint32_t)-1) {
+        now.effective = e;
+    }
+    if (s != (uint32_t)-1) {
+        now.saved = s;
+    }
+    if (user) {
+        p->uid = now.real;
+        p->euid = now.effective;
+        p->suid = now.saved;
+        p->fsuid = now.effective;
+    } else {
+        p->gid = now.real;
+        p->egid = now.effective;
+        p->sgid = now.saved;
+        p->fsgid = now.effective;
+    }
+    return 0;
+}
+
+int proc_setresuid(struct proc *p, uint32_t r, uint32_t e, uint32_t s) {
+    return set_ids(p, true, r, e, s);
+}
+
+int proc_setresgid(struct proc *p, uint32_t r, uint32_t e, uint32_t s) {
+    return set_ids(p, false, r, e, s);
+}
+
+/* setreuid: the saved one becomes the new effective one where the real one
+ * moves or where the effective one is set to what the real one is not */
+int proc_setreuid(struct proc *p, uint32_t r, uint32_t e) {
+    uint32_t s = (uint32_t)-1;
+    if (r != (uint32_t)-1 || (e != (uint32_t)-1 && e != p->uid)) {
+        s = (e != (uint32_t)-1) ? e : p->euid;
+    }
+    return set_ids(p, true, r, e, s);
+}
+
+int proc_setregid(struct proc *p, uint32_t r, uint32_t e) {
+    uint32_t s = (uint32_t)-1;
+    if (r != (uint32_t)-1 || (e != (uint32_t)-1 && e != p->gid)) {
+        s = (e != (uint32_t)-1) ? e : p->egid;
+    }
+    return set_ids(p, false, r, e, s);
+}
+
+/* setuid: root becomes UID whole, the three of it; another moves its
+ * effective one to its real or its saved one, which stay as they were */
+int proc_setuid(struct proc *p, uint32_t id) {
+    if (proc_is_root(p)) {
+        return set_ids(p, true, id, id, id);
+    }
+    return set_ids(p, true, (uint32_t)-1, id, (uint32_t)-1);
+}
+
+int proc_setgid(struct proc *p, uint32_t id) {
+    if (proc_is_root(p)) {
+        return set_ids(p, false, id, id, id);
+    }
+    return set_ids(p, false, (uint32_t)-1, id, (uint32_t)-1);
+}
+
+uint32_t proc_setfsuid(struct proc *p, uint32_t id) {
+    uint32_t old = p->fsuid;
+    if (id <= 65535U && (proc_is_root(p) || id == p->uid || id == p->euid || id == p->suid ||
+                         id == p->fsuid)) {
+        p->fsuid = id;
+    }
+    return old;
+}
+
+uint32_t proc_setfsgid(struct proc *p, uint32_t id) {
+    uint32_t old = p->fsgid;
+    if (id <= 65535U && (proc_is_root(p) || id == p->gid || id == p->egid || id == p->sgid ||
+                         id == p->fsgid)) {
+        p->fsgid = id;
+    }
+    return old;
+}
+
+void proc_exec_identity(struct proc *p, uint32_t mode, uint32_t uid, uint32_t gid) {
+    if (mode & S_ISUID) {
+        p->euid = uid;
+        p->suid = uid;
+        p->fsuid = uid;
+    }
+    if (mode & S_ISGID) {
+        p->egid = gid;
+        p->sgid = gid;
+        p->fsgid = gid;
+    }
+}
+
 /* Deliver a signal to the console's foreground group */
 void tty_signal_fg_pgrp(int sig) {
     struct tty *con = tty_console();
@@ -1644,6 +1781,14 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
     child->ppid = parent->tgid;
     child->pgrp = parent->pgrp; /* fork/clone inherits process group + session */
     child->sid  = parent->sid;
+    child->uid = parent->uid;    /* who the child is is who its parent is */
+    child->euid = parent->euid;
+    child->suid = parent->suid;
+    child->fsuid = parent->fsuid;
+    child->gid = parent->gid;
+    child->egid = parent->egid;
+    child->sgid = parent->sgid;
+    child->fsgid = parent->fsgid;
     child->abi  = parent->abi;
     strncpy(child->name, parent->name, PROC_NAME_MAX - 1);
     strncpy(child->exec_path, parent->exec_path, PATH_MAX - 1);

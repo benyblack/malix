@@ -915,8 +915,12 @@ static int exec_elf(struct proc *p, struct inode *in, struct elf64_ehdr eh,
      * eight to twelve pages of the kernel's memory, every time */
     exec_vec_free(&envvec);
     /* tmp table (refs held) + inode ref transfer into the process */
+    /* who the program runs as is what its bits say, of the file it is, taken
+     * before the inode is the process's own */
+    uint32_t run_mode = in->mode, run_uid = in->uid, run_gid = in->gid;
     elf_commit(p, path, new_pt, tmp, entry_va, init_x0, init_x1, sp,
                max_elf_vaddr, is_linux_abi);
+    proc_exec_identity(p, run_mode, run_uid, run_gid);
     p->mm->exec_inode = in; /* resolve() reference transfers to the process */
     kfree(argv_vas);
     return 0;
@@ -954,6 +958,11 @@ static int do_elf_exec(struct proc *p, const char *path, char *const argv[],
         if (in->type != FT_FILE) {
             fs_inode_put(in);
             rc = -ENOEXEC;
+            break;
+        }
+        rc = fs_may_access(in, MAY_EXEC);
+        if (rc) {
+            fs_inode_put(in);
             break;
         }
         struct elf64_ehdr eh;

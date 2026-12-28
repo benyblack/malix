@@ -157,6 +157,22 @@ struct proc {
     pid_t              ppid;      /* real parent's tgid */
     pid_t              pgrp;      /* process group id */
     pid_t              sid;       /* session id */
+    /* Who the thread is: its user and its group, real, effective and saved,
+     * and the two its files are opened as, which go with the effective ones
+     * and are moved alone by setfsuid and setfsgid.  A child has its parent's,
+     * a thread its maker's; the kernel's own threads are root's.  An
+     * effective user of 0 is root: the bits of a file refuse it nothing. */
+    uint32_t           uid;
+    uint32_t           euid;
+    uint32_t           suid;
+    uint32_t           fsuid;
+    uint32_t           gid;
+    uint32_t           egid;
+    uint32_t           sgid;
+    uint32_t           fsgid;
+    /* Why the last path the thread resolved came to nothing: -EACCES where a
+     * directory of the way refused to be searched, and 0 where it did not */
+    int                resolve_err;
     uint32_t           state;
     uint32_t           abi;
     uint32_t           cpu_id;
@@ -293,6 +309,31 @@ bool         proc_session_leader_alive(pid_t sid);
 /* Controlling terminal hung up: SIGHUP+SIGCONT to the session leader */
 void         proc_hangup_session(pid_t sid);
 int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
+/* Who the thread P is, and the calls that change it, by Linux's rules: an
+ * effective user of 0 may become anyone; another may take for its effective
+ * or its saved user or group only one of the three it already has, and for
+ * its real one the effective or the saved one.  -EPERM where it may not.
+ * setfsuid and setfsgid tell the one before, changed or not.  The three of
+ * a kind are got and put at once, for getresuid, setresuid and their like. */
+struct proc_ids {
+    uint32_t           real;
+    uint32_t           effective;
+    uint32_t           saved;
+};
+bool         proc_is_root(struct proc *p);
+void         proc_get_ids(struct proc *p, bool user, struct proc_ids *out);
+int          proc_setresuid(struct proc *p, uint32_t r, uint32_t e, uint32_t s);
+int          proc_setresgid(struct proc *p, uint32_t r, uint32_t e, uint32_t s);
+int          proc_setreuid(struct proc *p, uint32_t r, uint32_t e);
+int          proc_setregid(struct proc *p, uint32_t r, uint32_t e);
+int          proc_setuid(struct proc *p, uint32_t id);
+int          proc_setgid(struct proc *p, uint32_t id);
+uint32_t     proc_setfsuid(struct proc *p, uint32_t id);
+uint32_t     proc_setfsgid(struct proc *p, uint32_t id);
+/* The exec of a file of MODE, owned by UID and GID, makes the thread P what
+ * its bits say: the effective user and group become the owner's where the
+ * set-user-id and the set-group-id bits are set, and the saved ones follow */
+void         proc_exec_identity(struct proc *p, uint32_t mode, uint32_t uid, uint32_t gid);
 /* The interval timers of the process P, WHICH of ITIMER_REAL, ITIMER_VIRTUAL
  * and ITIMER_PROF, in ticks of the timer: set to go off after VALUE and again
  * every INTERVAL where that is not 0, with what was there told back.  The
