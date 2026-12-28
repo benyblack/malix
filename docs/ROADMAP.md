@@ -10,7 +10,7 @@ A hundred and eight thousand lines: thirty-five in the kernel, thirty in the pro
 
 | | Today |
 | --- | --- |
-| **It does not keep your work.** | A build lives in the RAM file system and the disk has no symlinks, so `poweroff` loses it.  An install writes over the last kernel, and only the native window of a Mac boots what Malix built.  *Since the second station, under QEMU and in the window of a Mac: the disk has symlinks, the first partition of a disk is the root, an install keeps the kernel before, and a disk starts the machine by itself.  On a Raspberry Pi the card still starts only the kernel the host put on it, and nothing made is kept.* |
+| **It does not keep your work.** | A build lives in the RAM file system and the disk has no symlinks, so `poweroff` loses it.  An install writes over the last kernel, and only the native window of a Mac boots what Malix built.  *Since the second station, under QEMU and in the window of a Mac: the disk has symlinks, the first partition of a disk is the root, an install keeps the kernel before, and a disk starts the machine by itself.  The card of a Raspberry Pi is the system too, under QEMU: its second partition is the root, and an install writes the kernel onto its first.  On a Raspberry Pi of its own nothing has run.* |
 | **It does not know the time.** | There is no RTC driver: the clock is the build's epoch plus the uptime, or the seconds the loader names on the command line, and nothing inside can set it.  *Since the first station: the clock of the machine is read at the boot where there is one, `date` and `ntpdate` set it, and files keep real times.* |
 | **Its I/O is polled.** | One disk request at a time; the USB devices, the network and the console are polled on the tick of CPU 0, and every device's interrupt comes to CPU 0. |
 | **Its memory stops at 512 MiB.** | There is no swap and no reclaim under pressure; a program over the limit dies with `[fault]`.  This is why sqlite cannot build. |
@@ -35,7 +35,7 @@ Symlinks on `ext2`; a root file system on the disk.  An inode cache and a name c
 
 *Done when* `make -C /src install && reboot` comes back in the new kernel under QEMU, and a file in `/home` is there after a `poweroff`.
 
-*Reached* under QEMU and in the window of a Mac on the 27th of December 2026: `make test-system`, `make test-symlink` and `make test-boot-disk` say so.  What the station asks beyond that is the Raspberry Pi.  Its card has the layout the system disk has now, a FAT partition to start by and an ext2 one beside it, but the ext2 one is not the root of a system there, and nothing starts a kernel out of it; the boot script has a branch for the card, written from the kernel's names for an SD card and never run.
+*Reached* under QEMU and in the window of a Mac on the 27th of December 2026: `make test-system`, `make test-symlink` and `make test-boot-disk` say so; and on the card of a Raspberry Pi, under QEMU, on the 28th: `make test-pi-card`.  The card has the layout the system disk has.  Its ext2 partition is the root, told so by `cmdline.txt`; its FAT partition can be written, and an install puts `kernel8.img` there, keeping the one before as `kernel8.old`.  Under QEMU nothing reads the first partition of a card, for the machine of a Raspberry Pi there has no firmware: the suite takes the kernel off the card and hands it to the machine, as the firmware would.  On a Raspberry Pi of its own that step is the firmware's, and nothing has run there.
 
 ### 3. Other people's programs run there
 
