@@ -4,7 +4,7 @@ Written on the 27th of December 2026, from what `main` had that day and from the
 
 ## Where Malix stands
 
-A hundred and eight thousand lines: thirty-five in the kernel, thirty in the programs (sixteen and a half of them the compiler), twenty-five in the suites.  The kernel answers 152 Linux system calls, and Debian's busybox, bash, dash, python3, git and the whole of its GCC toolchain run on it unmodified.  Malix builds itself with its own compiler, and builds zlib, lua, tcc and dash with Debian's.  No release is tagged yet.
+A hundred and eight thousand lines: thirty-five in the kernel, thirty in the programs (sixteen and a half of them the compiler), twenty-five in the suites.  The kernel answers 152 Linux system calls, and Debian's busybox, bash, dash, python3, git, sqlite3 and the whole of its GCC toolchain run on it unmodified.  Malix builds itself with its own compiler, and builds zlib, lua, tcc and dash with Debian's.  No release is tagged yet.
 
 ## What it is not yet
 
@@ -43,7 +43,11 @@ Each track takes one program of Debian's and lets its first system call that Mal
 
 *Done when* the source of Malix is a git repository on Malix.
 
-*The first track reached*, `git`, on the 28th of December 2026: `make test-git` says so.  Debian's git, at the paths Debian gives it on a system disk, makes `/src` a repository: `init`, `add -A` of the 154 files and the first commit, `status`, `log`, `fsck`; the host's `debugfs` reads the commit out of the disk after the stop, and a second boot commits to it again.  git asked for two calls the kernel did not answer, and both are answered: `linkat`, which it makes for every object it writes, is a hard link on `ext2` now (`make test-hardlink`), and `setitimer`, for the line of its progress, sets the interval timers of a process (`make test-itimer`).  The station goes on with `sqlite3`, then `vim`.
+*Reached* with the first track, on the 28th of December 2026: `make test-git` makes it so.  Debian's git, at the paths Debian gives it on a system disk, makes `/src` a repository: `init`, `add -A` of the files and the first commit, `status`, `log`, `fsck`; the host's `debugfs` reads the commit out of the disk after the stop, and a second boot commits to it again.  git asked for two calls the kernel did not answer, and both are answered: `linkat`, which it makes for every object it writes, is a hard link on `ext2` now (`make test-hardlink`), and `setitimer`, for the line of its progress, sets the interval timers of a process (`make test-itimer`).
+
+*The second track reached* the same day: `sqlite3`, `make test-sqlite`.  It asked for no call the kernel lacked, and named one by what it did with a yes: the record locks of `fcntl` were kept nowhere, and two of its processes writing one database were each told they had committed while the database was left corrupt.  They are kept now, with `flock` beside them (`make test-filelock`), and the suite runs the program on a system disk, two of its processes kept apart on one database.
+
+The third track, `vim` with ncurses, is not begun.
 
 ### 4. Memory to the edge
 

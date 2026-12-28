@@ -1,6 +1,7 @@
 #include "proc.h"
 #include "arch.h"
 #include "elf.h"
+#include "filelock.h"
 #include "fs.h"
 #include "futex.h"
 #include "kmalloc.h"
@@ -427,6 +428,9 @@ void proc_close_fd(struct proc *p, int fd) {
     p->fdtab->fd_cloexec &= ~(1ULL << fd);
     spin_unlock_irqrestore(&p->fdtab->lock, daif);
     if (f) {
+        /* As POSIX has the record locks: any descriptor of a file that
+         * closes takes the process's locks on it */
+        filelock_file_closed(p, f);
         fs_close(f);
     }
 }
@@ -452,10 +456,11 @@ int proc_close_cloexec_fds(struct proc *p) {
     uint64_t daif = spin_lock_irqsave(&t->lock);
     for (int fd = 0; fd < NOFILE; fd++) {
         if (t->ofile[fd] && (t->fd_cloexec & (1ULL << fd))) {
-            struct file *f = t->ofile[fd];
-            t->ofile[fd] = NULL;
-            spin_unlock_irqrestore(&t->lock, daif);
-            fs_close(f);
+                struct file *f = t->ofile[fd];
+                t->ofile[fd] = NULL;
+                spin_unlock_irqrestore(&t->lock, daif);
+                filelock_file_closed(p, f);
+                fs_close(f);
             closed++;
             daif = spin_lock_irqsave(&t->lock);
         }
@@ -2448,6 +2453,16 @@ static void thread_exit_impl(int code) {
     proc_sync_cpu_pt(p, mmu_kernel_pt());
     mm_drop(p->mm);
     p->mm = NULL;
+    /* The last of the process's threads to let go of its table of
+     * descriptors: the record locks of the process go with it */
+    if (p->fdtab) {
+        uint64_t d = spin_lock_irqsave(&p->fdtab->lock);
+        bool last = (p->fdtab->refcnt == 1);
+        spin_unlock_irqrestore(&p->fdtab->lock, d);
+        if (last) {
+            filelock_owner_gone(p->leader);
+        }
+    }
     fdtab_release(p->fdtab);
     p->fdtab = NULL;
     sighand_release(p->sighand);
@@ -2685,6 +2700,9 @@ void proc_exec_becomes_leader(void) {
         p->group_exiting = false;
     }
     spin_unlock_irqrestore(&proc_lock, daif);
+    if (leader != p) {
+        filelock_owner_moved(leader, p); /* the record locks stay its process's */
+    }
     if (woke) {
         smp_wakeup_others();
     }

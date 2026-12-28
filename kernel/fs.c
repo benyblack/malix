@@ -1,5 +1,6 @@
 #include "fs.h"
 #include "arch.h"
+#include "filelock.h"
 #include "kmalloc.h"
 #include "kprintf.h"
 #include "kstring.h"
@@ -2010,8 +2011,15 @@ void fs_close(struct file *f) {
     bool           tty_master = f->tty_master;
     struct inode  *inode      = f->inode;
     uint32_t       acc        = f->flags & O_ACCMODE;
+    /* The description is going, and its flock lock with it: before the place
+     * it has in the table of files is given to another.  Who waits for a
+     * lock is woken outside the lock of the files. */
+    bool           lock_wake  = filelock_file_gone(f);
     memset(f, 0, sizeof(*f));
     release_sleep(&fs_lock);
+    if (lock_wake) {
+        filelock_wake();
+    }
 
     if (type == FT_EPOLL && epoll_obj) {
         kfree(epoll_obj);
