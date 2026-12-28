@@ -957,7 +957,14 @@ int proc_sigtimedwait(struct proc *p, uint64_t set, uint64_t ticks, bool timed,
                        int *sig_out, struct sig_note *note_out) {
     struct proc *led = p->leader ? p->leader : p;
     uint64_t deadline = timed ? timer_ticks() + ticks : 0;
-    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    /* proc_lock as the other sleepers hold it across a sleep: by spin_lock,
+     * which counts the interrupts it holds, and lets the count go at the
+     * unlock.  The scheduler hands a thread it resumes its own take of the
+     * lock, made so; given back by a thread that took it with
+     * spin_lock_irqsave, that count was never let go, and was one more for
+     * the CPU for ever: the witness of the lock order stopped at the first
+     * sleep made this way, in this wait of the timers. */
+    spin_lock(&proc_lock);
     for (;;) {
         uint64_t pending = (p->sig_pending | led->sig_pending_grp) & set;
         if (pending != 0) {
@@ -980,7 +987,7 @@ int proc_sigtimedwait(struct proc *p, uint64_t set, uint64_t ticks, bool timed,
             }
             note_keeps_pending(p, sig);
             p->sig_wait_set = 0;
-            spin_unlock_irqrestore(&proc_lock, daif);
+            spin_unlock(&proc_lock);
             *sig_out = sig;
             *note_out = note;
             return 0;
@@ -989,13 +996,13 @@ int proc_sigtimedwait(struct proc *p, uint64_t set, uint64_t ticks, bool timed,
             /* another signal is to be taken at the return to user: it cuts
              * the wait short, and the call says so */
             p->sig_wait_set = 0;
-            spin_unlock_irqrestore(&proc_lock, daif);
+            spin_unlock(&proc_lock);
             return -EINTR;
         }
         int64_t left = timed ? (int64_t)(deadline - timer_ticks()) : 1;
         if (left <= 0) {
             p->sig_wait_set = 0;
-            spin_unlock_irqrestore(&proc_lock, daif);
+            spin_unlock(&proc_lock);
             return -EAGAIN;
         }
         p->sig_wait_set = set;
