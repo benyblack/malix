@@ -201,6 +201,43 @@ def sqlite_files():
     return files + ldd_closure([SQLITE])
 
 
+# Debian's vim, at the name Debian's alternatives give it; its runtime, which
+# it reads for the syntax, the help and all the rest; the entries of the
+# terminal it is told of by TERM; and beside them Debian's dash, which a
+# command run from vim asks for, and coreutils' env, which sets the terminal
+# and the shell for it on the shell's line, Malix's own shell having no
+# variables
+VIM = "/usr/bin/vim.basic"
+VIM_RUNTIME = "/usr/share/vim"
+DASH = "/usr/bin/dash"
+ENV = "/usr/bin/env"
+
+
+def tree_files(root, rel):
+    """(path here, path on the disk) for every file under ROOT, under REL"""
+    files = []
+    for d, dirs, names in os.walk(root):
+        dirs.sort()
+        for name in sorted(names):
+            path = os.path.join(d, name)
+            files.append((path, os.path.join(rel, os.path.relpath(path, root))))
+    return files
+
+
+def vim_files():
+    """(path here, path on the disk) for Debian's vim, its runtime, the
+    entries of the terminal, dash and env, the loader and every shared library
+    they need, for scripts/test_vim.py"""
+    files = [(VIM, "usr/bin/vim.basic"), (DASH, "usr/bin/dash"), (ENV, "usr/bin/env"),
+             ("/lib/ld-linux-aarch64.so.1", "lib/ld-linux-aarch64.so.1")]
+    files += tree_files(VIM_RUNTIME, VIM_RUNTIME.lstrip("/"))
+    for term in ("v/vt100", "x/xterm"):
+        path = "/usr/share/terminfo/" + term
+        assert os.path.isfile(path), f"{path} is not there: the package ncurses-base gives it"
+        files.append((path, path.lstrip("/")))
+    return files + ldd_closure([VIM, DASH, ENV])
+
+
 def make_disk(disk_img: str, parts, tree=None, texts=None, size_mib: int = 512):
     """an ext2 image with the toolchain on it, and /disk/bin/gcc in front of
     it.  TREE is a list of (path here, path on the disk), the files of a

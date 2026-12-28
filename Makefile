@@ -195,7 +195,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-fifo test-leaks test-apps test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-vim test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
@@ -462,6 +462,15 @@ test-posixtimer: build
 # after the stop
 test-sqlite: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-sqlite
+
+# Debian's vim on a system disk with the tree the image carries, its runtime
+# and the entries of two terminals: in ex mode, on the screen (a command of
+# the shell from the editor, the swap file, the syntax in colours, the help,
+# recovery from the swap file, diff mode, Ctrl-Z and fg, viminfo, a file of
+# 9880 lines); e2fsck -fn after the stop, and the files as the container's
+# own vim makes them
+test-vim: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-vim
 
 # The disk starts the machine by itself: Debian's U-Boot (the package
 # u-boot-qemu) as the firmware of QEMU's machine, the disk, and no kernel on
@@ -817,6 +826,15 @@ test-posixtimer: $(KERNEL_ELF)
 test-sqlite: $(KERNEL_ELF) $(KERNEL_IMG)
 	python3 scripts/test_sqlite.py $(KERNEL_ELF) $(KERNEL_IMG)
 
+# Debian's vim on a system disk: --version; edits in ex mode, one as the
+# container's own vim makes it byte for byte; the screen with a command of
+# the shell from the editor and its swap file, a line put in and :w; the
+# syntax of C in colours; the help in a split; recovery from the swap file of
+# a vim killed; diff mode; Ctrl-Z, jobs and fg; viminfo; a file of 9880
+# lines; e2fsck -fn after the stop and the files read back
+test-vim: $(KERNEL_ELF) $(KERNEL_IMG)
+	python3 scripts/test_vim.py $(KERNEL_ELF) $(KERNEL_IMG)
+
 # A system disk as make system makes it, started with U-Boot as the firmware
 # and nothing else on the command line, and no key pressed: U-Boot's own boot
 # flow finds /boot/boot.scr, and the kernel comes up with the partition as
@@ -970,7 +988,7 @@ TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound
                     test-boot-disk
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
-                    test-selfhost test-toolchain test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
+                    test-selfhost test-toolchain test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-vim test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
                     test-pi-card
 TEST_QUICK       := $(TEST_QUICK_CORE) $(TEST_QUICK_TOOLS)
 
@@ -1146,7 +1164,7 @@ $(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
                 test-python test-image test-fifo test-leaks test-rtc test-system test-symlink \
-                test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-boot-disk
+                test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-vim test-boot-disk
 
 # The reference is built first and told from the default image: it is gcc
 # that makes it, and it is never the same file

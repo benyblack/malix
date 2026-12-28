@@ -3,9 +3,10 @@
 # binary there, which qemu-user runs: the Makefile runs it through qemu-aarch64
 FROM debian:trixie-slim
 
-# git and sqlite3 are there for scripts/test_git.py and scripts/test_sqlite.py,
-# which put Debian's, with what each needs, on a disk for Malix, as the
-# toolchain is put there.
+# git, sqlite3, vim and dash are there for scripts/test_git.py,
+# scripts/test_sqlite.py and scripts/test_vim.py, which put Debian's, with
+# what each needs, on a disk for Malix, as the toolchain is put there; vim
+# brings its runtime, and asks for dash when a command is run from it.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         make \
@@ -22,7 +23,9 @@ RUN apt-get update && \
         ca-certificates \
         bzip2 \
         git \
-        sqlite3 && \
+        sqlite3 \
+        vim \
+        dash && \
     if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
         apt-get install -y --no-install-recommends gcc binutils libc6-dev; \
     else \
