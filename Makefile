@@ -195,7 +195,7 @@ DEPS       := $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(GUI_LIB_OBJS:.o=.d) 
         test-software test-software-zlib test-software-lua test-software-tcc test-software-dash \
         test-software-memory \
         test test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-fifo test-leaks test-apps test-smp test-busybox test-mcc test-dyn \
-        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
+        test-python test-fdt test-image test-raspi4 test-sdcard test-pi-card test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-vm test-vm-full test-vm-net-stress test-vmjob test-bootstrap \
         mcc-host test-mcc-native test-as test-mcc-kernel test-ld test-all test-quick test-quick-core test-quick-tools \
         test-make test-tools test-selfhost-build test-selfhost-tools \
         clean clean-all docker-image docker-shell
@@ -445,6 +445,15 @@ test-filelock: build
 # ncurses; and what the disk says of who owns what after the stop
 test-identity: build
 	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-identity
+
+# The timers of POSIX, and a signal that carries something: what timer_create
+# refuses, SIGEV_NONE, one expiry and an interval, overruns counted while the
+# signal is blocked, absolute times, SIGEV_THREAD_ID, glibc's own
+# timer_create with its helper thread as vim uses it, sigqueue in order,
+# rt_sigtimedwait's EAGAIN and EINTR, timer_delete, a timer dying with its
+# process
+test-posixtimer: build
+	docker run --rm -v "$(CURDIR):/malix" $(DOCKER_IMAGE) make test-posixtimer
 
 # Debian's sqlite3, at the paths Debian gives it, on a system disk with the
 # tree the image carries: tables, WAL, the interactive shell, blobs, FTS5,
@@ -797,6 +806,9 @@ test-filelock: $(KERNEL_ELF)
 test-identity: $(KERNEL_ELF)
 	python3 scripts/test_identity.py $(KERNEL_ELF)
 
+test-posixtimer: $(KERNEL_ELF)
+	python3 scripts/test_posixtimer.py $(KERNEL_ELF)
+
 # Debian's sqlite3 on a system disk: arithmetic and a recursive query; a
 # table on the disk, read by the next process, integrity_check; WAL and a
 # checkpoint; the locks between two processes, in the rollback journal and in
@@ -958,7 +970,7 @@ TEST_QUICK_CORE  := test test-vmjob test-smp test-ext2 test-net test-net-unbound
                     test-boot-disk
 TEST_QUICK_TOOLS := test-busybox test-mcc test-dyn test-python test-bootstrap test-mcc-native test-as \
                     test-mcc-kernel test-ld test-make test-tools test-selfhost-build test-selfhost-tools \
-                    test-selfhost test-toolchain test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-identity test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
+                    test-selfhost test-toolchain test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-reboot-host test-fdt test-image test-raspi4 test-sdcard \
                     test-pi-card
 TEST_QUICK       := $(TEST_QUICK_CORE) $(TEST_QUICK_TOOLS)
 
@@ -1134,7 +1146,7 @@ $(BUILD_DIR)/malix.img: selfhost $(SELFHOST_IMG)
 KERNEL_TESTS := test test-vmjob test-smp test-ext2 test-net test-net-unbound test-net-stress test-net-tcp test-gpu test-desktop test-desktop-smp \
                 test-apps test-usb test-poll-sock test-signals test-race test-slowdisk test-desktop-load test-busybox test-dyn \
                 test-python test-image test-fifo test-leaks test-rtc test-system test-symlink \
-                test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-boot-disk
+                test-hardlink test-itimer test-git test-filelock test-sqlite test-identity test-posixtimer test-boot-disk
 
 # The reference is built first and told from the default image: it is gcc
 # that makes it, and it is never the same file

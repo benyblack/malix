@@ -66,6 +66,14 @@
 #define LNR_SETFSGID        152
 #define LNR_GETGROUPS       158
 #define LNR_SETGROUPS       159
+#define LNR_TIMER_CREATE    107
+#define LNR_TIMER_SETTIME   110
+#define LNR_TIMER_GETTIME   108
+#define LNR_TIMER_GETOVERRUN 109
+#define LNR_TIMER_DELETE    111
+#define LNR_RT_SIGTIMEDWAIT 137
+#define LNR_RT_SIGQUEUEINFO 138
+#define LNR_RT_TGSIGQUEUEINFO 240
 #define LNR_TRUNCATE        45
 #define LNR_FTRUNCATE       46
 #define LNR_OPENAT          56
@@ -728,6 +736,195 @@ static int64_t do_setitimer(struct proc *p, int which, uint64_t new_va, uint64_t
         }
     }
     return 0;
+}
+
+/* A time in nanoseconds as Linux's timespec, or of a clock's now */
+static uint64_t ts_ns(const struct linux_timespec *ts) {
+    return (uint64_t)(ts->tv_sec > 0 ? ts->tv_sec : 0) * 1000000000UL +
+           (uint64_t)(ts->tv_nsec > 0 ? ts->tv_nsec : 0);
+}
+
+static void ts_of_ns(struct linux_timespec *ts, uint64_t ns) {
+    ts->tv_sec = (int64_t)(ns / 1000000000UL);
+    ts->tv_nsec = (int64_t)(ns % 1000000000UL);
+}
+
+/* --- The timers of POSIX, and signals with something said of them ---
+ *
+ * struct sigevent, as glibc lays it out: the value the signal carries, the
+ * signal, the way of telling, and for SIGEV_THREAD_ID the thread.  The id
+ * of a timer is an int to the kernel, as it is to Linux. */
+struct linux_sigevent {
+    uint64_t value;
+    int32_t  signo;
+    int32_t  notify;
+    int32_t  tid;
+};
+
+/* struct itimerspec: the again, then the time to the first */
+struct linux_itimerspec {
+    struct linux_timespec it_interval;
+    struct linux_timespec it_value;
+};
+
+static int64_t do_timer_create(struct proc *p, int clock, uint64_t ev_va, uint64_t id_va) {
+    struct linux_sigevent ev;
+    memset(&ev, 0, sizeof(ev));
+    if (id_va == 0) {
+        return -EINVAL;
+    }
+    if (ev_va == 0) {
+        /* no event named: SIGEV_SIGNAL, SIGALRM and no value, as Linux has it */
+        ev.signo = SIGALRM;
+    } else if (copy_from_user(p, &ev, ev_va, 16) < 0) {
+        return -EFAULT;
+    }
+    if (ev.notify == 4 && copy_from_user(p, &ev.tid, ev_va + 16, 4) < 0) {
+        return -EFAULT;
+    }
+    int id;
+    int rc = proc_timer_create(p, clock, ev.signo, ev.notify, ev.value, ev.tid, &id);
+    if (rc) {
+        return rc;
+    }
+    int32_t told = (int32_t)id;
+    return copy_to_user(p, id_va, &told, sizeof(told)) < 0 ? -EFAULT : 0;
+}
+
+static int64_t do_timer_settime(struct proc *p, int id, uint64_t flags, uint64_t new_va,
+                                uint64_t old_va) {
+    struct linux_itimerspec nu;
+    if (new_va == 0) {
+        return -EINVAL;
+    }
+    if (copy_from_user(p, &nu, new_va, sizeof(nu)) < 0) {
+        return -EFAULT;
+    }
+    if (nu.it_interval.tv_sec < 0 || nu.it_value.tv_sec < 0 ||
+        nu.it_interval.tv_nsec < 0 || nu.it_interval.tv_nsec >= 1000000000L ||
+        nu.it_value.tv_nsec < 0 || nu.it_value.tv_nsec >= 1000000000L) {
+        return -EINVAL;
+    }
+    if (flags & ~1ULL) {   /* TIF_ABSTIME alone is a flag of Linux's */
+        return -EINVAL;
+    }
+    uint64_t old_value_ns, old_iv_ns;
+    int rc = proc_timer_settime(p, id, ts_ns(&nu.it_value), ts_ns(&nu.it_interval),
+                                (flags & 1ULL) != 0ULL, &old_value_ns, &old_iv_ns);
+    if (rc) {
+        return rc;
+    }
+    if (old_va) {
+        struct linux_itimerspec old;
+        ts_of_ns(&old.it_interval, old_iv_ns);
+        ts_of_ns(&old.it_value, old_value_ns);
+        if (copy_to_user(p, old_va, &old, sizeof(old)) < 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
+}
+
+static int64_t do_timer_gettime(struct proc *p, int id, uint64_t cur_va) {
+    if (cur_va == 0) {
+        return -EINVAL;
+    }
+    uint64_t value_ns, iv_ns;
+    int rc = proc_timer_gettime(p, id, &value_ns, &iv_ns);
+    if (rc) {
+        return rc;
+    }
+    struct linux_itimerspec cur;
+    ts_of_ns(&cur.it_interval, iv_ns);
+    ts_of_ns(&cur.it_value, value_ns);
+    return copy_to_user(p, cur_va, &cur, sizeof(cur)) < 0 ? -EFAULT : 0;
+}
+
+/* What a note of a signal says, as siginfo tells it */
+static void siginfo_of_note(struct linux_siginfo_k *si, int sig, const struct sig_note *note) {
+    memset(si, 0, sizeof(*si));
+    si->si_signo = sig;
+    si->si_errno = 0;
+    si->si_code = SI_KERNEL;
+    if (note && note->code == SI_QUEUE) {
+        si->si_code = SI_QUEUE;
+        si->_sifields.rt.pid = note->pid;
+        si->_sifields.rt.uid = (int32_t)note->uid;
+        si->_sifields.rt.value = note->value;
+    } else if (note && note->code == SI_TIMER) {
+        si->si_code = SI_TIMER;
+        si->_sifields.timer.id = (int32_t)note->timer_id;
+        si->_sifields.timer.overrun = note->overrun;
+        si->_sifields.timer.value = note->value;
+    }
+}
+
+static int64_t do_rt_sigtimedwait(struct proc *p, uint64_t set_va, uint64_t info_va,
+                                  uint64_t timeout_va, uint64_t size) {
+    uint64_t linux_set;
+    if (size != sizeof(linux_set)) {
+        return -EINVAL;
+    }
+    if (copy_from_user(p, &linux_set, set_va, sizeof(linux_set)) < 0) {
+        return -EFAULT;
+    }
+    uint64_t ticks = 0;
+    bool timed = false;
+    if (timeout_va) {
+        struct linux_timespec ts;
+        if (copy_from_user(p, &ts, timeout_va, sizeof(ts)) < 0) {
+            return -EFAULT;
+        }
+        if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L || ts.tv_sec < 0) {
+            return -EINVAL;
+        }
+        ticks = ns_to_ticks(ts_ns(&ts));
+        timed = true;
+    }
+    int sig;
+    struct sig_note note;
+    int rc = proc_sigtimedwait(p, sig_mask_from_linux(linux_set), ticks, timed, &sig, &note);
+    if (rc) {
+        return rc;
+    }
+    if (info_va) {
+        struct linux_siginfo_k si;
+        siginfo_of_note(&si, sig, note.code == SI_KERNEL ? NULL : &note);
+        if (copy_to_user(p, info_va, &si, sizeof(si)) < 0) {
+            return -EFAULT;
+        }
+    }
+    return sig;
+}
+
+/* rt_sigqueueinfo(tgid, sig, info) and rt_tgsigqueueinfo(tgid, tid, sig, info):
+ * a signal with what the sender says of it.  The signo of the info must be
+ * the signal, and its code none of the kernel's own */
+static int64_t do_sigqueueinfo(struct proc *p, pid_t tgid, pid_t tid, int sig, uint64_t info_va) {
+    struct linux_siginfo_k si;
+    if (info_va == 0) {
+        return -EINVAL;
+    }
+    if (copy_from_user(p, &si, info_va, sizeof(si)) < 0) {
+        return -EFAULT;
+    }
+    if (sig <= 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP) {
+        return -EINVAL;
+    }
+    if (si.si_signo != sig) {
+        return -EINVAL;
+    }
+    if (si.si_code < 0 && si.si_code != SI_QUEUE) {
+        return -EPERM;
+    }
+    struct sig_note note;
+    memset(&note, 0, sizeof(note));
+    note.sig = (uint8_t)sig;
+    note.code = si.si_code;
+    note.pid = p->tgid;
+    note.uid = p->uid;
+    note.value = si._sifields.rt.value;
+    return proc_sigqueueinfo(tgid, tid, sig, &note);
 }
 
 static int64_t do_nanosleep(struct proc *p, uint64_t req_va, uint64_t rem_va) {
@@ -2772,6 +2969,50 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_NANOSLEEP:
         ret = do_nanosleep(p, a0, a1);
+        break;
+
+    case LNR_TIMER_CREATE:
+        /* timer_create(clockid, sigevent *, timer_t *) */
+        ret = do_timer_create(p, (int)a0, a1, a2);
+        break;
+
+    case LNR_TIMER_SETTIME:
+        /* timer_settime(timerid, flags, new, old): after the new value and
+         * again every new interval, in nanoseconds, and what was there told
+         * back; the value of the clock itself where TIF_ABSTIME is a flag */
+        ret = do_timer_settime(p, (int)a0, a1, a2, a3);
+        break;
+
+    case LNR_TIMER_GETTIME:
+        ret = do_timer_gettime(p, (int)a0, a1);
+        break;
+
+    case LNR_TIMER_GETOVERRUN: {
+        /* timer_getoverrun(timerid): the expiries that went without a signal */
+        int overrun;
+        ret = proc_timer_getoverrun(p, (int)a0, &overrun);
+        if (ret == 0) {
+            ret = overrun;
+        }
+        break;
+    }
+
+    case LNR_TIMER_DELETE:
+        ret = proc_timer_delete(p, (int)a0);
+        break;
+
+    case LNR_RT_SIGTIMEDWAIT:
+        /* rt_sigtimedwait(set, info, timeout, sigsetsize): takes a signal of
+         * the set, blocked or not, and says which and what it carries */
+        ret = do_rt_sigtimedwait(p, a0, a1, a2, a3);
+        break;
+
+    case LNR_RT_SIGQUEUEINFO:
+        ret = do_sigqueueinfo(p, (pid_t)a0, -1, (int)a1, a2);
+        break;
+
+    case LNR_RT_TGSIGQUEUEINFO:
+        ret = do_sigqueueinfo(p, (pid_t)a0, (pid_t)a1, (int)a2, a3);
         break;
 
     case LNR_GETITIMER:
