@@ -2,9 +2,12 @@
 # Stage the tree an image carries in /src: the files selfhost/Makefile
 # builds, laid out as that makefile names them.
 #
-#   stage-src.sh DEST
+#   stage-src.sh DEST [BOARD]
 #
 #   DEST/Makefile          the build
+#   DEST/board.<board>     an empty file naming the board, where one is
+#                          given: the kernel a build on that machine makes
+#                          is the board's
 #   DEST/bin/*.c           the programs
 #   DEST/lib/*             the C library and the start of a program
 #   DEST/include/*.h       the headers of the system's interface, and of lib
@@ -20,6 +23,7 @@
 # Runs inside the build container, from the root of the repository.
 
 dest=$1
+board=$2
 here=$(dirname "$0")
 sh "$here/stage-tree.sh" "$dest/kernel" kernel
 sh "$here/stage-tree.sh" "$dest/bin" user/bin/*.c
@@ -30,3 +34,7 @@ sh "$here/stage-tree.sh" "$dest/include" sysroot/include/*.h \
 sh "$here/stage-tree.sh" "$dest/include/malix" include/malix/*.h
 sh "$here/stage-tree.sh" "$dest/etc" rootfs/etc/motd rootfs/etc/hostname
 sh "$here/stage-tree.sh" "$dest" selfhost/Makefile
+rm -f "$dest"/board.*
+if [ -n "$board" ]; then
+    : > "$dest/board.$board"
+fi

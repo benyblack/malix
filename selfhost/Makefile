@@ -20,7 +20,9 @@
 # and runs with make and /bin/mcc.  So it keeps to what both makes have.
 #
 # With the image made, make install puts it on the disk, where the window of
-# an Apple Silicon Mac reads it whenever it starts the machine.
+# an Apple Silicon Mac reads it whenever it starts the machine; and on the
+# card of a Raspberry Pi, where its firmware reads kernel8.img from the
+# first partition at every start.
 
 # GNU make comes with a CC of its own, so this one is not left to a default
 CC          := /bin/mcc
@@ -33,10 +35,19 @@ OUT         ?= out
 INSTALL_DIR ?= $(if $(wildcard /boot),/boot,/disk)
 
 # The board: what the kernel is compiled with, where the loader puts it,
-# and the files of the kernel that only it has
-BOARD_FLAGS ?= -DBOARD_VIRT
-KERNEL_BASE ?= 0x40200000
-BOARD_SRCS  ?=
+# and the files of the kernel that only it has.  The build on the host is
+# told the first three on its command line, which stands over what is here.
+# The tree an image of a board carries says its board in a file named
+# board.<board> beside this makefile, as the top-level Makefile stages it,
+# so that a build on that machine makes the kernel of it; a tree that says
+# nothing is for the machine of QEMU.  (This make has no directives, so the
+# choice is made with the function if.)
+BOARD ?= $(if $(wildcard board.raspi4b),raspi4b,$(if $(wildcard board.applevz),applevz,virt))
+ON_RASPI   := $(if $(filter raspi4b,$(BOARD)),1)
+ON_APPLEVZ := $(if $(filter applevz,$(BOARD)),1)
+BOARD_FLAGS ?= $(if $(ON_RASPI),-DBOARD_RASPI4B,$(if $(ON_APPLEVZ),-DBOARD_APPLEVZ=1,-DBOARD_VIRT))
+KERNEL_BASE ?= $(if $(ON_RASPI),0x00080000,$(if $(ON_APPLEVZ),0x70000000,0x40200000))
+BOARD_SRCS  ?= $(if $(ON_RASPI),kernel/drivers/sdhci.c,)
 
 # The tree as the initrd carries it: the name of this directory seen from
 # the one above it.  The payload is taken from the tree itself, so that an
@@ -47,6 +58,15 @@ TREE ?= src
 # directory above the tree: there the host puts it beside the tree, and on
 # Malix it is /lib
 LOADER := $(if $(wildcard ../lib/ld-linux-aarch64.so.1),lib/ld-linux-aarch64.so.1)
+
+# Where make install puts the image and under what names.  The loader reads
+# it as INSTALL_IMAGE: malix.img on a system disk, whose boot script and
+# window look for that name, and kernel8.img on the card of a Raspberry Pi,
+# the name its firmware reads.  The one before is kept as INSTALL_OLD, and
+# the new one is written as INSTALL_NEW until it is whole.
+INSTALL_IMAGE := $(if $(ON_RASPI),kernel8.img,malix.img)
+INSTALL_OLD   := $(if $(ON_RASPI),kernel8.old,malix.old.img)
+INSTALL_NEW   := $(if $(ON_RASPI),kernel8.new,malix.new.img)
 
 CFLAGS := -Iinclude -Ikernel/include -DBUILD_EPOCH=0 $(BOARD_FLAGS)
 
@@ -169,12 +189,13 @@ $(OUT)/rootfs/lib/mcc/%.o: lib/%.S $(COMMON) | dirs
 # layout of the kernel's link.  An archive that kept the tree as it was
 # would put in the image a /src its kernel was not built from, and a build
 # on Malix would come to other bytes than the host's.
-PAYLOAD := $(KERNEL_SRCS) $(LIB_SRCS) $(RUNTIME_SRCS) $(wildcard bin/*.c etc/* kernel/*.ld) \
+PAYLOAD := $(KERNEL_SRCS) $(LIB_SRCS) $(RUNTIME_SRCS) $(wildcard bin/*.c etc/* kernel/*.ld board.*) \
            $(COMMON) $(wildcard ../lib/ld-linux-aarch64.so.1)
 
 $(OUT)/initrd.tar: $(BINS) $(RUNTIME_OBJS) $(PAYLOAD) | dirs
 	$(TAR) -cf $@ -C $(OUT)/rootfs . -C ../../.. $(LOADER) \
-		$(TREE)/Makefile $(TREE)/bin $(TREE)/lib $(TREE)/kernel $(TREE)/include $(TREE)/etc \
+		$(TREE)/Makefile $(addprefix $(TREE)/,$(wildcard board.*)) $(TREE)/bin $(TREE)/lib $(TREE)/kernel \
+		$(TREE)/include $(TREE)/etc \
 		-C $(TREE) etc
 
 $(OUT)/obj/kernel/initrd.o: $(OUT)/initrd.tar
@@ -185,21 +206,24 @@ $(OUT)/malix.img: $(KERNEL_OBJS)
 	$(CC) -kernel $(KERNEL_BASE) -o $(OUT)/malix.elf $(KERNEL_OBJS)
 
 # The image installed, where the loader reads it: the image with its sha256
-# beside it, and the window of an Apple Silicon Mac boots an image only when
-# the two agree.  The image of before is kept as malix.old.img, with its sum:
-# it is the one to go back to where the new one does not start.  The new one
-# is written under another name and takes its own only when its sum is
-# written, so that an install cut short leaves either the image of before or
-# the new one, each whole and under its own sum, and never an image under the
-# sum of another.  sha256sum writes its line to the file itself: a recipe has
-# no shell here to redirect with.
+# beside it.  The one before is kept as malix.old.img (kernel8.old on a
+# Raspberry Pi), with its sum: it is the one to go back to where the new one
+# does not start.  The new one is written under another name, read back and
+# compared with what was built, and takes its own name only when its sum is
+# written: an install cut short leaves either the image of before or the new
+# one, each whole and under its own sum, and never an image under the sum of
+# another.  The image of before is kept by a copy and not by a rename, so
+# that the loader's name is never empty: on a Raspberry Pi the firmware
+# reads that name and nothing else.  sha256sum writes its line to the file
+# itself: a recipe has no shell here to redirect with.
 install: $(OUT)/malix.img
-	$(if $(wildcard $(INSTALL_DIR)/malix.img),mv $(INSTALL_DIR)/malix.img $(INSTALL_DIR)/malix.old.img)
-	$(if $(wildcard $(INSTALL_DIR)/malix.img.sha256),mv $(INSTALL_DIR)/malix.img.sha256 $(INSTALL_DIR)/malix.old.img.sha256)
-	cp $(OUT)/malix.img $(INSTALL_DIR)/malix.new.img
-	sha256sum -o $(INSTALL_DIR)/malix.new.img.sha256 $(INSTALL_DIR)/malix.new.img
-	mv $(INSTALL_DIR)/malix.new.img $(INSTALL_DIR)/malix.img
-	mv $(INSTALL_DIR)/malix.new.img.sha256 $(INSTALL_DIR)/malix.img.sha256
+	$(if $(wildcard $(INSTALL_DIR)/$(INSTALL_IMAGE)),cp $(INSTALL_DIR)/$(INSTALL_IMAGE) $(INSTALL_DIR)/$(INSTALL_OLD))
+	$(if $(wildcard $(INSTALL_DIR)/$(INSTALL_IMAGE).sha256),cp $(INSTALL_DIR)/$(INSTALL_IMAGE).sha256 $(INSTALL_DIR)/$(INSTALL_OLD).sha256)
+	cp $(OUT)/malix.img $(INSTALL_DIR)/$(INSTALL_NEW)
+	cmp $(OUT)/malix.img $(INSTALL_DIR)/$(INSTALL_NEW)
+	sha256sum -o $(INSTALL_DIR)/$(INSTALL_NEW).sha256 $(INSTALL_DIR)/$(INSTALL_NEW)
+	mv $(INSTALL_DIR)/$(INSTALL_NEW) $(INSTALL_DIR)/$(INSTALL_IMAGE)
+	mv $(INSTALL_DIR)/$(INSTALL_NEW).sha256 $(INSTALL_DIR)/$(INSTALL_IMAGE).sha256
 
 dirs:
 	mkdir -p $(DIRS)

@@ -17,8 +17,24 @@ is the machine's own.
   1.  Started that way, the machine comes up with the second partition as
       the root and the first as /boot, told so by cmdline.txt, and a file
       made in /root is there after a poweroff and a second start.
-  2.  Started again from the same card, the file is there: what is made on
-      the machine is kept on it.
+  2.  make -C /src install on it builds the kernel of the Raspberry Pi on
+      the machine (the tree in /src says its board) and puts it on the card:
+      /boot/kernel8.img is the image built, with its sha256 beside it, and
+      the one before is kernel8.old.  A build of one tree is one file, the
+      one the card was made with, so a file is added to the tree of /src
+      first: it is in the image built, and the machine says at its next
+      start how many files it unpacked from it, 203 where the card's kernel
+      said 201.  fsck.fat and e2fsck say
+      both partitions are clean after the stop, and the image taken off
+      the card is the one the machine built.
+  3.  Started again with what the card carries now, the machine unpacks
+      more files from the image than the card's kernel did: it is the
+      kernel made on it.  The root is on the card and the file of /root
+      still there.  A second install keeps the first as kernel8.old
+      with the sum it was made with; and a copy that stops before it takes
+      its name, kernel8.new, is left alone.
+  4.  Started a last time from that card, the machine is in kernel8.img
+      still: the firmware reads that name, and nothing under another.
 
 usage: test_pi_card.py <kernel.img (raspi4b)> <kernel.elf>
 """
@@ -377,6 +393,90 @@ def main() -> int:
         check(got == "kept over a poweroff", "and the file of /root is there after the poweroff", got)
         got = said(sess.run("cat /boot/written-on-the-card.txt"))
         check(got == "written to the boot partition", "and the one in /boot too", got)
+        # A build of one tree is one file: the kernel the card was made with
+        # is the one /src builds, to the byte.  A file added to the tree of
+        # /src is in the image built, and the machine says at its next start
+        # how many files it unpacked from it: more than the card's kernel did.
+        sess.run("echo Made on the card, by the machine itself. > /src/etc/made-on-the-card.txt")
+        got = said(sess.run("cat /src/etc/made-on-the-card.txt"))
+        check(got == "Made on the card, by the machine itself.", "a file is added to the tree of /src on the card", got[-200:])
+        unpacked = re.search(r"unpacked (\d+) files from initrd \((\d+) bytes\)", "".join(sess.transcript))
+        files_before = int(unpacked.group(1))
+        print("[test-pi-card] make -C /src install ...", flush=True)
+        started = time.monotonic()
+        out = sess.run("make -C /src install", timeout=1800.0)
+        took = time.monotonic() - started
+        faults = [l for l in out.splitlines()
+                  if "***" in l or "Stop." in l or ("make:" in l and "directory" not in l)
+                  or "No such file" in l or "cannot" in l or "differ" in l or "No space" in l]
+        check(not faults, f"make -C /src install ended well, in {took:.0f} s in the guest", faults[-10:] or out[-1500:])
+        print(f"[time] make -C /src install took {took:.0f} s in the guest", flush=True)
+        built_sum = hash_word(sess.run("sha256sum /boot/kernel8.img"))
+        check(built_sum != "" and built_sum == hash_word(sess.run("cat /boot/kernel8.img.sha256")),
+              "the image built is /boot/kernel8.img, with the sha256 of it beside it", built_sum)
+        check(built_sum != host_sum, "and it is not the image the card was made with: the file added to the tree is in it", built_sum)
+        kept = hash_word(sess.run("sha256sum /boot/kernel8.old"))
+        check(kept == host_sum, "and the one before is kernel8.old, the image the card was made with", kept)
+        names = said(sess.run("ls /boot")).split()
+        check("kernel8.new" not in names and "kernel8.old" in names and "kernel8.img.sha256" in names,
+              "nothing is left under the name the image is written at first", names)
+        sess.poweroff()
+        sess.close()
+        sess = None
+        host_checks(card, work, check)
+        taken = firmware_takes(card, "kernel8.img", os.path.join(work, "after.img"))
+        check(sha256_of(taken) == built_sum,
+              "kernel8.img taken off the card by the host is the image built on the machine, to the byte")
+        check(b"Made on the card, by the machine itself." in taken and
+              b"Made on the card, by the machine itself." not in open(kernel_img, "rb").read(),
+              "and has in it the file added to the tree, which the image the card was made with has not")
+        old = the_fat(card).read("kernel8.old")
+        check(old is not None and sha256_of(old) == host_sum, "and kernel8.old off the card is the one before, whole")
+        check(the_fat(card).read("kernel8.new") is None, "and nothing is left on the card under the name written first")
+
+        # --- 3. started with what the card carries now
+        sess, out = start(check, card, work, "Boot 3, the card after the install")
+        check("[vfs]  the root is on the disk" in out,
+              "the machine comes up in the kernel made on it, with the root on the card", out[-1500:])
+        unpacked = re.search(r"unpacked (\d+) files from initrd", out)
+        check(unpacked is not None and int(unpacked.group(1)) > files_before,
+              f"and it unpacked more files from the image than the card's kernel did, "
+              f"{unpacked.group(1) if unpacked else '?'} against {files_before}: it is the kernel made there",
+              (files_before, unpacked.group(1) if unpacked else None))
+        got = said(sess.run("cat /root/kept.txt"))
+        check(got == "kept over a poweroff", "and what was made in /root is still there", got)
+        cmdline = said(sess.run("cat /proc/cmdline"))
+        check(cmdline == "root=sd0p2", "told so by cmdline.txt again", cmdline)
+        # A second install: the one before is the first image built, with its sum
+        out = sess.run("make -C /src install", timeout=600.0)
+        faults = [l for l in out.splitlines() if "***" in l or "Stop." in l or "cannot" in l or "differ" in l]
+        check(not faults, "a second install ends well", faults[-10:] or out[-1500:])
+        first_sum = built_sum
+        built_sum = hash_word(sess.run("sha256sum /boot/kernel8.img"))
+        check(built_sum == first_sum and hash_word(sess.run("cat /boot/kernel8.old.sha256")) == first_sum,
+              "and keeps the image of the first as kernel8.old, under the sum it was made with",
+              (built_sum, said(sess.run("cat /boot/kernel8.old.sha256"))))
+        # An install that stops after its copy: the image lies under the name
+        # it is written at, and takes nothing
+        sess.run("cp /src/out/malix.img /boot/kernel8.new")
+        names = said(sess.run("ls /boot")).split()
+        check("kernel8.new" in names, "a copy that stops before it takes its name lies as kernel8.new", names)
+        sess.poweroff()
+        sess.close()
+        sess = None
+        host_checks(card, work, check)
+        left = the_fat(card).read("kernel8.new")
+        check(left is not None and sha256_of(left) == first_sum, "and is whole on the card, as the host reads it")
+        check(sha256_of(firmware_takes(card, "kernel8.img", os.path.join(work, "third.img"))) == first_sum,
+              "while kernel8.img, which the firmware reads, is the image of the second install")
+
+        # --- 4. the card with that copy lying on it
+        sess, out = start(check, card, work, "Boot 4, the card with a copy that stopped")
+        unpacked = re.search(r"unpacked (\d+) files from initrd", out)
+        check(unpacked is not None and int(unpacked.group(1)) > files_before and "[vfs]  the root is on the disk" in out,
+              "the machine comes up in kernel8.img, the image installed: the firmware reads that name, and nothing under another",
+              (files_before, unpacked.group(1) if unpacked else None))
+        sess.run("rm /boot/kernel8.new")
         sess.poweroff()
         sess.close()
         sess = None

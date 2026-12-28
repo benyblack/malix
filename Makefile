@@ -955,7 +955,7 @@ PAYLOAD_SRCS := $(shell find kernel -type f) $(wildcard user/bin/*.c user/lib/*.
 
 $(GCC_DIR)/payload.staged: $(PAYLOAD_SRCS)
 	rm -rf $(PAYLOAD)
-	sh scripts/stage-src.sh $(PAYLOAD)
+	sh scripts/stage-src.sh $(PAYLOAD) $(BOARD)
 	@touch $@
 
 # The reference image carries the runtime objects too, a copy of each among
@@ -1008,7 +1008,7 @@ SELFHOST_TAR := tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -
                 --hard-dereference
 
 selfhost-stage:
-	sh scripts/stage-src.sh $(SELFHOST_SRC)
+	sh scripts/stage-src.sh $(SELFHOST_SRC) $(BOARD)
 	@if [ -f "$(LD_LINUX_SRC)" ]; then \
 		mkdir -p $(SELFHOST_DIR)/lib && \
 		cp $(LD_LINUX_SRC) $(SELFHOST_DIR)/lib/ld-linux-aarch64.so.1; \
