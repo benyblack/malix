@@ -24,7 +24,9 @@ booted Malix (once on 1 CPU, once on 4 CPUs), the program checks:
  10. the group of the caller: kill(0, sig) reaches every process of it, the
      caller among them, and a process that stops itself as vim does (the
      signal taken in a handler that unblocks it and raises it again) is
-     stopped and continued
+     stopped and continued; a stop is the whole group's, so a thread of it
+     asleep with every signal blocked is stopped with it and its wait goes
+     on when the group is continued
 
 Runs inside the build container:  make test-signals
   or directly:  python3 scripts/test_signals.py <build/malix.elf>
@@ -50,6 +52,7 @@ SIGTEST_C = r"""
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -99,6 +102,25 @@ static void on_cont(int sig) {
     (void)sig;
     if (in_suspend)
         cont_calls++;
+}
+
+/* A thread as glibc's for the timers of vim: every signal blocked, waiting
+ * in sigtimedwait, for as long as it takes, for a signal nothing sends but
+ * this test.  Says through a pipe what the wait gave: s for that signal */
+static int h[2];
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    sigset_t all, wait;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    sigemptyset(&wait);
+    sigaddset(&wait, SIGUSR2);
+    int r = sigtimedwait(&wait, NULL, NULL);
+    char c = (r == SIGUSR2) ? 's' : '?';
+    if (write(h[1], &c, 1) != 1)
+        _exit(2);
+    return NULL;
 }
 
 static void on_tstp_vim(int sig) {
@@ -645,10 +667,73 @@ int main(void) {
     check("kill(0, SIGUSR1) comes to every process of the group, the sender among them",
           got == 2 && ((heard[0] == 'u' && heard[1] == 'a') || (heard[0] == 'a' && heard[1] == 'u')) &&
           wp == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    close(z[0]);
-    close(z[1]);
     close(g[0]);
     close(g[1]);
+
+    /* A stop is the group's, and not the thread's: with the first stopped, the
+     * thread asleep with every signal blocked is stopped too, whatever its
+     * mask, and the parent is told once the whole group is; and the wait of
+     * the sleeper is still there when the group is continued, to be taken
+     * from by a signal of its set.  Until the others were stopped with it,
+     * a vim stopped with Ctrl-Z had its helper thread running on, and the
+     * shell's waitpid never said the job stopped.  The wait of the sleeper
+     * has no end of its own: what would tell of the group stopped is the
+     * stop of the sleeper, and not its going */
+    if (pipe(h) != 0)
+        return 1;
+    t0 = now();
+    pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        struct sigaction st;
+        sigset_t usr2;
+        pthread_t th;
+        char c;
+        in_suspend = 1;
+        sigemptyset(&usr2);
+        sigaddset(&usr2, SIGUSR2);
+        pthread_sigmask(SIG_BLOCK, &usr2, NULL);    /* the sleeper's, not this thread's */
+        memset(&st, 0, sizeof st);
+        st.sa_handler = on_cont;
+        sigaction(SIGCONT, &st, NULL);
+        memset(&st, 0, sizeof st);
+        st.sa_handler = on_tstp_vim;
+        st.sa_flags = SA_RESTART;
+        sigaction(SIGTSTP, &st, NULL);
+        if (pthread_create(&th, NULL, sleeper, NULL) != 0)
+            _exit(3);
+        usleep(150000);
+        kill(0, SIGTSTP);        /* stops here, in the handler, the sleeper with it */
+        c = cont_calls == 1 ? 'c' : 'n';
+        if (write(z[1], &c, 1) != 1)
+            _exit(2);
+        pthread_join(th, NULL);
+        _exit(0);
+    }
+    setpgid(pid, pid);
+    int tries = 0;
+    do {
+        wp = waitpid(pid, &status, WUNTRACED | WNOHANG);
+        usleep(10000);
+    } while (wp == 0 && (tries += 10) < 3000);
+    stop_sig = (wp == pid && WIFSTOPPED(status)) ? WSTOPSIG(status) : 0;
+    usleep(300000);
+    kill(pid, SIGCONT);
+    memset(zrep, 0, sizeof zrep);
+    rz = (int)read(z[0], zrep, 1);        /* the first thread back from the stop */
+    kill(pid, SIGUSR2);                   /* the sleeper's wait ends, by a signal of its set */
+    int rh = (int)read(h[0], &zrep[1], 1);
+    wp2 = waitpid(pid, &status, 0);
+    printf("[note] waitpid(WUNTRACED) told of the stop after about %d ms\n", tries);
+    check("a stop is the group's: beside the thread stopped by kill(0, SIGTSTP) the thread asleep in sigtimedwait with every signal blocked is stopped too, and the parent's waitpid(WUNTRACED) says so",
+          wp == pid && stop_sig == SIGTSTP && tries < 3000);
+    check("and when the group is continued the sleeper's wait is there as it was: a signal of its set is what ends it",
+          rz == 1 && zrep[0] == 'c' && rh == 1 && zrep[1] == 's' &&
+          wp2 == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(z[0]);
+    close(z[1]);
+    close(h[0]);
+    close(h[1]);
     printf("== %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }

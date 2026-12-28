@@ -129,6 +129,7 @@ static bool slot_alive_reading(const volatile struct proc *p) {
 }
 
 static bool proc_wakeup_locked(void *chan);
+static void join_group_stop_locked(struct proc *p, bool *woke_out);
 
 void proc_init(void) {
     spin_init(&proc_lock);
@@ -1404,9 +1405,10 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
         if (t->sighand->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
             t->sig_pending |= (1ULL << (uint32_t)sig);
         }
-        if (sig == SIGCONT && t->state == PSTATE_STOPPED) {
-            make_runnable_locked(t);
-            woke = true;
+        if (sig == SIGCONT) {
+            /* A SIGCONT is the group's, however it is sent: every thread
+             * stopped is continued, as Linux does for pthread_kill */
+            group_continue_locked(t->leader, &woke);
         } else {
             woke |= proc_wake_for_signal_locked(t, sig);
         }
@@ -1759,11 +1761,16 @@ void proc_sleep_unlock(void *chan, struct spinlock *lk) {
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     p->sleep_chan = NULL;
 
+    bool woke = false;
+    join_group_stop_locked(p, &woke);
     if (lk != &proc_lock) {
         spin_unlock(&proc_lock);
         if (lk) {
             spin_lock_raw(lk);
         }
+    }
+    if (woke) {
+        smp_wakeup_others();
     }
 }
 
@@ -1798,11 +1805,16 @@ void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
     p->sleep_chan = NULL;
     p->wake_tick = 0;
 
+    bool woke = false;
+    join_group_stop_locked(p, &woke);
     if (lk != &proc_lock) {
         spin_unlock(&proc_lock);
         if (lk) {
             spin_lock_raw(lk);
         }
+    }
+    if (woke) {
+        smp_wakeup_others();
     }
 }
 
@@ -1826,6 +1838,11 @@ void proc_sleep_registered(void *chan, uint64_t deadline_tick) {
     /* Resumed: proc_lock handed to us per the scheduler convention */
     p->sleep_chan = NULL;
     p->wake_tick = 0;
+    bool woke = false;
+    join_group_stop_locked(p, &woke);
+    if (woke) {
+        smp_wakeup_others();
+    }
 }
 
 void proc_sleep_ticks(uint64_t ticks) {
@@ -2478,17 +2495,14 @@ static bool call_taken_again(const struct proc *p, const struct trap_frame *tf,
     return stopped && malix_call_taken_again(p->syscall_nr);
 }
 
-/* Stop the calling thread for a group stop (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP
- * default disposition).  Called from the trap-return signal check: the trap
- * frame is preserved so a later SIGCONT resumes exactly where the thread
- * left off.  waitpid(WUNTRACED) reports once every live thread is stopped. */
-static void proc_stop_self(int sig) {
-    struct proc *p = proc_current();
-    if (!p) {
-        return;
-    }
-    bool woke = false;
-    spin_lock(&proc_lock);
+/* Stop the thread P for a group stop (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP, the
+ * default disposition): where it was, in its trap frame or in its wait, is
+ * kept, so that a later SIGCONT resumes it exactly there.  The stop is the
+ * group's and not the thread's: every other thread of it asleep is brought
+ * back from its wait, and stops where it is.  The parent is told, so that
+ * waitpid(WUNTRACED) can return once every live thread is stopped.
+ * proc_lock held, and held across the swtch; the resumed thread has it. */
+static void stop_thread_locked(struct proc *p, int sig, bool *woke_out) {
     p->state = PSTATE_STOPPED;
     p->stop_sig = (uint8_t)sig;
     struct proc *leader = p->leader;
@@ -2512,15 +2526,52 @@ static void proc_stop_self(int sig) {
             /* Wake any waiting thread of the parent group, and each thread of
              * it that would take SIGCHLD from another wait */
             for (struct proc *t = q; t; t = t->gnext) {
-                woke |= proc_wakeup_locked(t);
-                woke |= proc_wake_for_signal_locked(t, SIGCHLD);
+                *woke_out |= proc_wakeup_locked(t);
+                *woke_out |= proc_wake_for_signal_locked(t, SIGCHLD);
             }
             break;
+        }
+    }
+    /* The others, asleep, come back from their waits to stop where they are:
+     * what they waited for is waited for again once the group is continued */
+    for (struct proc *t = leader; t; t = t->gnext) {
+        if (t != p && t->state == PSTATE_SLEEPING) {
+            t->sleep_chan = NULL;
+            t->wake_tick = 0;
+            make_runnable_locked(t);
+            *woke_out = true;
         }
     }
     /* Keep proc_lock held across swtch(); resumed process releases it */
     lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
+}
+
+/* A stop of the group in effect is every thread's, whatever the mask of a
+ * thread says of the signal: on Linux a thread stopped is the group stopped,
+ * however the signal to the others is blocked.  vim is two threads, its own
+ * and glibc's for its timer, asleep in rt_sigtimedwait with every signal
+ * blocked; until they stopped together, the helper ran on, waitpid(WUNTRACED)
+ * of the shell was never answered, and the prompt never came back.  Called
+ * with proc_lock held by a thread just back from its wait and by one on its
+ * way to user mode: the thread stops here, and goes back to where it was
+ * when SIGCONT comes. */
+static void join_group_stop_locked(struct proc *p, bool *woke_out) {
+    while (!p->dying && p->leader->group_stop_sig != 0) {
+        stop_thread_locked(p, p->leader->group_stop_sig, woke_out);
+    }
+}
+
+/* Stop the calling thread for a group stop, from the trap-return signal
+ * check or from a sleep of the Malix ABI */
+static void proc_stop_self(int sig) {
+    struct proc *p = proc_current();
+    if (!p) {
+        return;
+    }
+    bool woke = false;
+    spin_lock(&proc_lock);
+    stop_thread_locked(p, sig, &woke);
     spin_unlock(&proc_lock);
     if (woke) {
         smp_wakeup_others();
@@ -2754,6 +2805,14 @@ void proc_check_signals(struct trap_frame *tf) {
         if (p->dying) {
             spin_unlock_irqrestore(&proc_lock, daif);
             proc_exit(DEATH_STATUS(SIGKILL));
+        }
+        /* A stop of the group, decided by another thread while this one ran
+         * or was made, is joined here: the thread stops on its way to user
+         * mode, whatever its mask says of the signal */
+        if (p->leader->group_stop_sig != 0) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            proc_stop_self(p->leader->group_stop_sig);
+            continue;
         }
         /* A signal nothing will do, with no handler and nothing blocking it,
          * is dropped here: nothing would take it later, and sigpending would
