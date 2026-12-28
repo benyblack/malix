@@ -129,6 +129,7 @@ typedef void (*sighandler_t)(int);
 #define EMFILE     24
 #define ENOSPC     28
 #define EROFS      30
+#define EMLINK     31
 #define EPIPE      32
 #define ENOTEMPTY  39
 #define ENOSYS     38

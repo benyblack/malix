@@ -630,6 +630,17 @@ void syscall_dispatch(struct trap_frame *tf) {
         ret = fs_symlink(proc_get_cwd(p), target, linkpath);
         break;
     }
+    case SYS_LINK: {
+        char oldpath[PATH_MAX];
+        char newpath[PATH_MAX];
+        if (copy_str_from_user(p, oldpath, a0, sizeof(oldpath)) < 0 ||
+            copy_str_from_user(p, newpath, a1, sizeof(newpath)) < 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = fs_link(proc_get_cwd(p), oldpath, proc_get_cwd(p), newpath, false);
+        break;
+    }
     case SYS_READLINK: {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) {

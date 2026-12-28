@@ -45,6 +45,7 @@
 #define LNR_MKDIRAT         34
 #define LNR_UNLINKAT        35
 #define LNR_SYMLINKAT       36
+#define LNR_LINKAT          37
 #define LNR_FACCESSAT       48
 #define LNR_CHDIR           49
 #define LNR_FCHDIR          50
@@ -223,6 +224,7 @@
 #define LINUX_AT_FDCWD      (-100)
 #define LINUX_AT_EMPTY_PATH 0x1000U
 #define LINUX_AT_SYMLINK_NOFOLLOW 0x100U
+#define LINUX_AT_SYMLINK_FOLLOW   0x400U
 #define LINUX_AT_REMOVEDIR  0x200U
 #define LINUX_UTIME_NOW     0x3FFFFFFFUL
 #define LINUX_UTIME_OMIT    0x3FFFFFFEUL
@@ -492,14 +494,16 @@ static uint32_t linux_file_kind(uint32_t type) {
 
 /* A file's mode and its time of last change, as Linux tells them of it: the
  * kind of the file, the bits it was given, and the one time Malix keeps put
- * to the three (and the fourth, statx's) */
+ * to the three (and the fourth, statx's).  NLINK is how many names the file
+ * has, where its filesystem tells of them; where it does not, a file has one
+ * and a directory two, as the tree in RAM has them. */
 static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
-                                uint32_t size, uint32_t mode, uint64_t mtime_ns,
+                                uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
                                 uint16_t dev_major, uint16_t dev_minor) {
     memset(lst, 0, sizeof(*lst));
     lst->st_dev     = 1;
     lst->st_ino     = ino ? ino : 1;
-    lst->st_nlink   = 1;
+    lst->st_nlink   = nlink ? nlink : ((type == FT_DIR) ? 2U : 1U);
     lst->st_size    = (int64_t)size;
     lst->st_blksize = PAGE_SIZE;
     lst->st_blocks  = (int64_t)((size + 511U) / 512U);
@@ -514,9 +518,6 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
     lst->st_ctime_nsec = nsec;
     lst->st_mode = linux_file_kind(type) | (mode & 07777U);
     switch (type) {
-    case FT_DIR:
-        lst->st_nlink = 2;
-        break;
     case FT_DEV:
     case FT_TTY:
         if (dev_major != 0 || dev_minor != 0) {
@@ -531,14 +532,14 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
 }
 
 static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
-                                 uint32_t size, uint32_t mode, uint64_t mtime_ns,
+                                 uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
                                  uint16_t dev_major, uint16_t dev_minor) {
     memset(sx, 0, sizeof(*sx));
     uint32_t kind = linux_file_kind(type);
     sx->stx_mask            = STATX_BASIC_STATS | STATX_BTIME;
     sx->stx_blksize         = PAGE_SIZE;
     sx->stx_attributes_mask = 0;
-    sx->stx_nlink           = (type == FT_DIR) ? 2 : 1;
+    sx->stx_nlink           = nlink ? nlink : ((type == FT_DIR) ? 2U : 1U);
     sx->stx_mode            = (uint16_t)(kind | (mode & 07777U));
     sx->stx_ino             = ino ? ino : 1;
     sx->stx_size            = size;
@@ -579,6 +580,7 @@ static void ts_realtime(struct linux_timespec *ts) {
 static void stat_of_file(struct linux_stat *lst, const struct file *f) {
     const struct inode *in = f->inode;
     fill_linux_stat_dev(lst, f->type, in ? in->ino : 1, in ? in->size : 0,
+                        in ? in->nlink : 0,
                         in ? in->mode : linux_anon_bits(f->type),
                         in ? in->mtime_ns : timer_walltime_ns(),
                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
@@ -587,6 +589,7 @@ static void stat_of_file(struct linux_stat *lst, const struct file *f) {
 static void statx_of_file(struct linux_statx *sx, const struct file *f) {
     const struct inode *in = f->inode;
     fill_linux_statx_dev(sx, f->type, in ? in->ino : 1, in ? in->size : 0,
+                         in ? in->nlink : 0,
                          in ? in->mode : linux_anon_bits(f->type),
                          in ? in->mtime_ns : timer_walltime_ns(),
                          in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
@@ -1822,6 +1825,29 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
+    case LNR_LINKAT: {
+        /* linkat(olddirfd, oldpath, newdirfd, newpath, flags): a second name
+         * for a file of a disk of ext2, one inode under two names.  git makes
+         * one for every object it writes: the file written first under a name
+         * of its own and then under a name of its content, so that two
+         * writing the same object at once come to one.  The tree in RAM keeps
+         * no hard link and answers EPERM.  The flag says whether a symlink
+         * the old path names is gone through to what it names; without it
+         * the link itself has a second name */
+        if (a4 & ~LINUX_AT_SYMLINK_FOLLOW) { ret = -EINVAL; break; }
+        char oldpath[PATH_MAX];
+        char newpath[PATH_MAX];
+        struct inode *old_base = dirfd_base(p, (int)a0);
+        if (!old_base) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, oldpath, a1, sizeof(oldpath)) < 0) { ret = -EFAULT; break; }
+        struct inode *new_base = dirfd_base(p, (int)a2);
+        if (!new_base) { ret = -EBADF; break; }
+        if (copy_str_from_user(p, newpath, a3, sizeof(newpath)) < 0) { ret = -EFAULT; break; }
+        ret = fs_link(old_base, oldpath, new_base, newpath,
+                      (a4 & LINUX_AT_SYMLINK_FOLLOW) != 0U);
+        break;
+    }
+
     case LNR_FACCESSAT:
     case LNR_FACCESSAT2: {
         struct inode *base = dirfd_base(p, (int)a0);
@@ -2075,7 +2101,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->mode, in->mtime_ns,
+            fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
                                 in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }
@@ -2110,7 +2136,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
                 in = fs_resolve(base, path);
             }
             if (!in) { ret = -ENOENT; break; }
-            fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->mode, in->mtime_ns,
+            fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
                                  in->rdev_major, in->rdev_minor);
             fs_inode_put(in);
         }

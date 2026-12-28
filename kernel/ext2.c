@@ -1378,6 +1378,7 @@ static struct inode *ext2_make_vfs_inode(struct vfs_mount *mnt, struct ext2_fs *
     in->ino       = ino;
     in->type      = ext2_mode_to_vfs_type(di->i_mode);
     in->size      = di->i_size;
+    in->nlink     = di->i_links_count;
     in->refcnt    = 1;
     in->ephemeral = true;
     in->mount     = mnt;
@@ -1691,15 +1692,88 @@ static int ext2_inode_free_u(struct vfs_mount *mnt, uint32_t ino,
     return 0;
 }
 
-/* An unlink lets the file go, and a rename does of what was under the new
- * name: the inode INO, a directory when IS_DIR, which DI is as the disk has
- * it.  An open descriptor, a mapping or a working directory may hold the
- * inode, and then its blocks and its number wait for the last of them: till
- * then it is a file deleted on the disk, with no name, and it reads and
- * writes on.  (ext2_io_lock held.) */
+/* link(2): the file whose kernel inode is SRC is named NEWREL from now on as
+ * well: a directory entry more, and one more in the count of the inode's
+ * names.  A directory is not linked, as in Linux: its names are the entries
+ * that make it a directory, and nothing else keeps the count.  The entry goes
+ * in first, and the count after it: cut in between, the disk tells one name
+ * too few, which fsck knows to count again.  (ext2_io_lock held.) */
+static int ext2_link_l(struct vfs_mount *mnt, struct inode *src, const char *newrel) {
+    struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (!fs || !fs->mounted) {
+        return -EIO;
+    }
+
+    uint32_t src_ino = src->ino;
+    if (src_ino == EXT2_ROOT_INO) {
+        return -EPERM;
+    }
+    struct ext2_inode src_di;
+    int rc = ext2_read_inode_u(fs, src_ino, &src_di);
+    if (rc < 0) {
+        return rc;
+    }
+    if ((src_di.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
+        return -EPERM;
+    }
+    if (src_di.i_links_count == 0U) {
+        return -ENOENT; /* let go of every name, and still held by something */
+    }
+    if (src_di.i_links_count == 0xFFFFU) {
+        return -EMLINK; /* the disk has no more room in its count */
+    }
+
+    uint32_t new_parent = 0;
+    char new_leaf[NAME_MAX];
+    rc = ext2_resolve_parent(fs, newrel, &new_parent, new_leaf);
+    if (rc < 0) {
+        return rc;
+    }
+    struct ext2_inode new_pdi;
+    rc = ext2_read_inode_u(fs, new_parent, &new_pdi);
+    if (rc < 0) {
+        return rc;
+    }
+
+    uint32_t existing = 0;
+    if (ext2_dir_find_u(fs, &new_pdi, new_leaf, strlen(new_leaf), &existing) == 0) {
+        return -EEXIST;
+    }
+
+    uint32_t now = (uint32_t)timer_walltime_s();
+    rc = ext2_dir_add_u(fs, new_parent, &new_pdi, new_leaf, src_ino, ext2_dir_type_of(&src_di));
+    if (rc < 0) {
+        return rc;
+    }
+
+    src_di.i_links_count++;
+    src_di.i_ctime = now;
+    rc = ext2_write_inode_u(fs, src_ino, &src_di, false);
+    if (rc < 0) {
+        return rc;
+    }
+    new_pdi.i_mtime = now;
+    new_pdi.i_ctime = now;
+    return ext2_write_inode_u(fs, new_parent, &new_pdi, false);
+}
+
+/* A name of the inode INO, a directory when IS_DIR, which DI is as the disk
+ * has it, is gone: an unlink, or a rename over the name.  A file that another
+ * name names still keeps its inode, its blocks and its number, with one name
+ * fewer.  With the last of its names it goes as it always did: an open
+ * descriptor, a mapping or a working directory may hold the inode, and then
+ * its blocks and its number wait for the last of them: till then it is a file
+ * deleted on the disk, with no name, and it reads and writes on.  A directory
+ * has no name beside the ones that make it one, and goes.  (ext2_io_lock
+ * held.) */
 static int ext2_inode_let_go_u(struct vfs_mount *mnt, uint32_t ino,
                                struct ext2_inode *di, bool is_dir) {
     struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_data;
+    if (!is_dir && di->i_links_count > 1U) {
+        di->i_links_count--;
+        di->i_ctime = (uint32_t)timer_walltime_s();
+        return ext2_write_inode_u(fs, ino, di, false);
+    }
     if (fs_mount_inodes_detached(mnt, ino) > 0) {
         di->i_links_count = 0;
         di->i_dtime = (uint32_t)timer_walltime_s();
@@ -2323,7 +2397,8 @@ static int ext2_stat_l(struct inode *in, struct malix_stat *st) {
     if (rc < 0) {
         return rc;
     }
-    in->size = di.i_size;
+    in->size  = di.i_size;
+    in->nlink = di.i_links_count;
 
     st->ino  = in->ino;
     st->type = ext2_mode_to_vfs_type(di.i_mode);
@@ -2398,6 +2473,13 @@ static int ext2_symlink(struct vfs_mount *mnt, const char *relpath, const char *
     return rc;
 }
 
+static int ext2_link(struct vfs_mount *mnt, struct inode *src, const char *newrel) {
+    acquire_sleep(&ext2_io_lock);
+    int rc = ext2_link_l(mnt, src, newrel);
+    release_sleep(&ext2_io_lock);
+    return rc;
+}
+
 /* What the link IN, of this filesystem, names, in BUF with its end as far as
  * BUFSZ holds it: how many characters that is.  The inode is read from the
  * disk, as every one of a mount is made for its lookup. */
@@ -2459,6 +2541,7 @@ static const struct vfs_ops ext2_ops = {
     .readlink = ext2_readlink,
     .unlink   = ext2_unlink,
     .rename   = ext2_rename,
+    .link     = ext2_link,
     .read     = ext2_read,
     .write    = ext2_write,
     .truncate = ext2_truncate,

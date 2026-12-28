@@ -964,15 +964,13 @@ struct inode *fs_resolve(struct inode *cwd, const char *path) {
     return in;
 }
 
-struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
-    /* The path to the last name is taken as any path is, links followed;
-     * the last name is taken for what it is, a link included, and is what
-     * lstat, readlink and stat with AT_SYMLINK_NOFOLLOW ask for */
-    acquire_sleep(&fs_lock);
+/* The path to the last name is taken as any path is, links followed; the
+ * last name is taken for what it is, a link included, and is what lstat,
+ * readlink and stat with AT_SYMLINK_NOFOLLOW ask for.  (fs_lock held.) */
+static struct inode *resolve_nofollow_locked(struct inode *cwd, const char *path) {
     struct inode *in = NULL;
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
-        release_sleep(&fs_lock);
         return NULL;
     }
     const char *rel = "";
@@ -995,6 +993,12 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
             }
         }
     }
+    return in;
+}
+
+struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
+    acquire_sleep(&fs_lock);
+    struct inode *in = resolve_nofollow_locked(cwd, path);
     release_sleep(&fs_lock);
     return in;
 }
@@ -2797,6 +2801,53 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
 
 uint64_t inode_mtime_ns(struct inode *in) {
     return in ? in->mtime_ns : 0;
+}
+
+/* link(2): a second name, NEWPATH, for the file OLDPATH names, in one mounted
+ * filesystem that keeps hard links; the work is the filesystem's own.  The
+ * old name is taken as any path is, and the last of it gone through where it
+ * is a symlink when FOLLOW says so: without it the link itself gets a second
+ * name, as linkat(2) does by default.  The tree of files in RAM keeps no hard
+ * link, and answers -EPERM, which is what Linux answers for a filesystem
+ * without one; a name in each of two filesystems is -EXDEV, as for a rename. */
+int fs_link(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
+            const char *newpath, bool follow) {
+    acquire_sleep(&fs_lock);
+    struct inode *src = follow ? resolve_locked(cwd_old, oldpath, SYMLINK_MAX_DEPTH)
+                               : resolve_nofollow_locked(cwd_old, oldpath);
+    if (!src) {
+        release_sleep(&fs_lock);
+        return -ENOENT;
+    }
+
+    char canon_new[PATH_MAX];
+    if (vfs_normalize_path_locked(cwd_new, newpath, canon_new, sizeof(canon_new)) < 0) {
+        inode_put_locked(src);
+        release_sleep(&fs_lock);
+        return -EINVAL;
+    }
+    const char *rel_new = "";
+    struct vfs_mount *mnt_new = fs_mount_of(canon_new, &rel_new);
+    if (src->mount != mnt_new) {
+        inode_put_locked(src);
+        release_sleep(&fs_lock);
+        return -EXDEV; /* a name in each of two filesystems: the tree in RAM is one */
+    }
+    if (rel_new[0] == '\0') {
+        inode_put_locked(src);
+        release_sleep(&fs_lock);
+        return -EPERM; /* the root of a mount is not linked */
+    }
+    if (!mnt_new || !mnt_new->ops || !mnt_new->ops->link) {
+        int rc = mnt_new ? vfs_readonly_err(mnt_new) : -EPERM;
+        inode_put_locked(src);
+        release_sleep(&fs_lock);
+        return rc;
+    }
+    int rc = mnt_new->ops->link(mnt_new, src, rel_new);
+    inode_put_locked(src);
+    release_sleep(&fs_lock);
+    return rc;
 }
 
 /* rename(2)/rename(3): an inode under a new name, in place of the one there,
