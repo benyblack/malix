@@ -51,20 +51,28 @@ SIZE_MIB = 256
 S = "/usr/bin/sqlite3"
 T = "/root/w/t.db"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
-JOB_NOTICE = re.compile(r"^\[\d+\]\+ ")
+JOB_NOTICE = re.compile(r"^\[\d+\]\+ Done ")
 CTE100K = "with recursive c(x) as (select 1 union all select x+1 from c where x<100000) select sum(x), count(*) from c;"
 CTE12M = ("with recursive c(x) as (select 1 union all select x+1 from c where x<1200000) "
           "select count(*) from (select x from c order by -x limit 5);")
 
 
-def said(out: str) -> str:
-    """what the shell printed of a command: without its echo, the prompt after
-    and the colours a terminal is given"""
-    if "\r\n" in out:
-        out = out.split("\r\n", 1)[1]
+def said(out: str, cmd: str, ended: list) -> str:
+    """what the shell printed of CMD: from after its echo, which the terminal
+    gives back as it is typed, to the prompt after, without the colours a
+    terminal is given and the telling of a background job that ended, which
+    the shell prints before the prompt: each of those goes to ENDED"""
+    at = out.find(cmd)
+    if at >= 0:
+        out = out[at + len(cmd):]
     text = ANSI.sub("", out).replace("\r", "").rsplit("malix:/# ", 1)[0].strip("\n")
-    # the shell tells of a background job that ended, before the prompt
-    return "\n".join(l for l in text.splitlines() if not JOB_NOTICE.match(l))
+    kept = []
+    for line in text.splitlines():
+        if JOB_NOTICE.match(line):
+            ended.append(line)
+        else:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def put_sqlite(stage: str) -> None:
@@ -110,12 +118,25 @@ def main() -> int:
     work = tempfile.mkdtemp(prefix="malix-sqlite-")
     sess = None
 
+    ended = []   # the background jobs the shell has told of, in their order
+
     def timed(cmd, what, timeout=300.0):
         t0 = time.monotonic()
         out = sess.run(cmd, timeout=timeout)
         took = time.monotonic() - t0
         print(f"[time] {what}: {took:.2f} s", flush=True)
-        return said(out), took
+        return said(out, cmd, ended), took
+
+    def wait_jobs(before, n, what, limit=240.0):
+        """wait for N background jobs, started when ENDED had BEFORE tellings,
+        to end: the shell tells of each at a prompt after it, and a sleep
+        brings a prompt.  How long the jobs take is the machine's to say."""
+        t0 = time.monotonic()
+        while len(ended) < before + n and time.monotonic() - t0 < limit:
+            said(sess.run("sleep 1", timeout=30.0), "sleep 1", ended)
+        took = time.monotonic() - t0
+        print(f"[time] {what}: {n} job(s) to end, {took:.1f} s of waiting after the last command", flush=True)
+        return len(ended) >= before + n
 
     def run_sql(database, statement, what, timeout=300.0):
         """a statement given to sqlite3 on the shell's line: in single quotes,
@@ -194,13 +215,14 @@ def main() -> int:
         big = script("big.sql", "begin exclusive; insert into p select 1000000+value, \"a\" from (with recursive v(value) as "
                                 "(select 1 union all select value+1 from v where value<300000) select value from v); commit;")
         timed(S + " " + T + f" '.read {big}' &", "the holder started in the background", timeout=5.0)
+        jobs = len(ended)
         answer, took = timed(S + " " + T + " 'insert into p values(9999999,\"too late\");'", "a writer beside a holder")
         check("database is locked" in answer and took < 2.0,
               f"while one process holds a transaction open, another is told the database is locked, at once ({took:.2f} s)", answer)
         beside, _ = sql("select count(*) from p;", "a reader beside the holder")
         check(beside in ("3002", "303002") or "database is locked" in beside,
               "and a reader beside the holder sees one whole state, or is told to wait", beside)
-        timed("sleep 6", "waiting for the holder")
+        check(wait_jobs(jobs, 1, "waiting for the holder"), "the holder ends")
         answer, _ = sql("select count(*) from p where s='a'; pragma integrity_check;", "after the holder committed")
         check(answer == "300000\nok", "the holder committed its 300000 rows, integrity ok", answer)
         answer, _ = sql("insert into p values(9999999,\"now\"); select count(*) from p;", "the writer again")
@@ -213,7 +235,8 @@ def main() -> int:
         counts0 = dt.disk_counts(sess.run("free"))
         timed(S + " " + T + f" '.read {c}' &", "two writers at once, the first", timeout=5.0)
         timed(S + " " + T + f" '.read {d}' &", "two writers at once, the second", timeout=5.0)
-        timed("sleep 9", "waiting for both")
+        jobs = len(ended)
+        check(wait_jobs(jobs, 2, "waiting for the two"), "the two writers end")
         counts1 = dt.disk_counts(sess.run("free"))
         answer, _ = sql("select count(*) from p where s='c'; select count(*) from p where s='d'; "
                         "select count(*) from p; pragma integrity_check;", "what the two left")
@@ -233,12 +256,13 @@ def main() -> int:
         e = script("e.sql", "insert into p select 4000000+value, \"e\" from (with recursive v(value) as "
                             "(select 1 union all select value+1 from v where value<200000) select value from v);")
         timed(S + " " + T + f" '.read {e}' &", "a writer in WAL, in the background", timeout=5.0)
+        jobs = len(ended)
         timed("sleep 1", "while the writer works")
         listing, _ = timed("ls -l /root/w", "the directory while the writer holds the database open")
         check("t.db-shm" in listing and "t.db-wal" in listing,
               "while a connection is open in WAL, its file of shared memory and its log are beside the database", listing)
         reads = [sql("select count(*) from p;", f"a reader beside the writer, {n}")[0] for n in (1, 2, 3)]
-        timed("sleep 5", "waiting for the writer")
+        check(wait_jobs(jobs, 1, "waiting for the writer"), "the writer in WAL ends")
         after, _ = sql("select count(*) from p; pragma integrity_check;", "after the writer")
         after_rows = after.splitlines()
         n_after = after_rows[0] if after_rows else "?"
