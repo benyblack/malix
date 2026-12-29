@@ -2831,13 +2831,40 @@ static int inode_chown_locked(struct inode *in, uint32_t uid, uint32_t gid) {
         }
         return in->mount->ops->chown(in, uid, gid);
     }
+    /* The tree in RAM keeps the owner in the kernel's inode, and does with
+     * the bits what the disk does: a change of the owner takes the
+     * set-user-id bit away and one of the group the set-group-id bit */
     if (uid != (uint32_t)-1) {
+        if (in->uid != uid) {
+            in->mode &= ~S_ISUID;
+        }
         in->uid = uid;
     }
     if (gid != (uint32_t)-1) {
+        if (in->gid != gid) {
+            in->mode &= ~S_ISGID;
+        }
         in->gid = gid;
     }
     return 0;
+}
+
+/* lchown, and fchownat with AT_SYMLINK_NOFOLLOW: the path to the last name
+ * is taken as any path is, and the last name for what it is, a link
+ * included.  GNU tar asks so of every file it unpacks as root, a directory
+ * and a plain file among them, and a build that unpacks a tarball stopped
+ * at the first of them while this answered EOPNOTSUPP. */
+int fs_lchown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid) {
+    acquire_sleep(&fs_lock);
+    struct inode *in = resolve_nofollow_locked(cwd, path);
+    if (!in) {
+        release_sleep(&fs_lock);
+        return -ENOENT;
+    }
+    int rc = inode_chown_locked(in, uid, gid);
+    inode_put_locked(in);
+    release_sleep(&fs_lock);
+    return rc;
 }
 
 int fs_chown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid) {

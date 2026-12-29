@@ -127,7 +127,7 @@ struct inode {
     struct vfs_dev   *dev;        /* Non-NULL for FT_DEV nodes */
     uint32_t          mode;       /* permission bits, 07777: who may read, write and run it */
     uint32_t          uid;        /* who owns it, and which group, as the files are made and
-                                   * chowned; the RAM tree makes everything root's */
+                                   * chowned; the tree in RAM keeps them here */
     uint32_t          gid;
     uint64_t          mtime_ns;   /* last modification, nanoseconds since the epoch */
     uint16_t          rdev_major; /* char devices: st_rdev */
@@ -251,6 +251,7 @@ int           fs_utime(struct inode *cwd, const char *path, uint64_t mtime_ns);
 /* The same two through an open descriptor */
 int           fs_fchmod(struct file *f, uint32_t mode);
 int           fs_chown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid);
+int           fs_lchown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid);   /* the last name not followed */
 int           fs_fchown(struct file *f, uint32_t uid, uint32_t gid);
 int           fs_futime(struct file *f, uint64_t mtime_ns);
 int           fs_unlink(struct inode *cwd, const char *path);

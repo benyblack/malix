@@ -342,6 +342,39 @@ int main(int argc, char **argv) {
     exec_as("root: a file of 0000, run", "/disk/w/zero", "zero", 0);
     exec_as("root: a file of 0600 with no x bit, run", "/disk/w/secret", "secret", 0);
 
+    /* fchownat with AT_SYMLINK_NOFOLLOW, as GNU tar asks of every file it
+     * unpacks as root: a directory, a plain file and a link, in the tree in
+     * RAM and on the disk.  Until it was answered, the unpacking of a
+     * tarball stopped at its first file, and nothing built on Malix */
+    mkdir("/tmp/own", 0755);
+    file_of("/tmp/own/f", 0644, "f\n");
+    chmod("/tmp/own/f", 04755);
+    symlink("/tmp/own/f", "/tmp/own/l");
+    mkdir("/disk/w/dir", 0755);
+    file_of("/disk/w/dir/f", 0644, "f\n");
+    TRY("root: fchownat NOFOLLOW, a directory in RAM",
+        syscall(SYS_fchownat, AT_FDCWD, "/tmp/own", 1000, 20, AT_SYMLINK_NOFOLLOW));
+    TRY("root: fchownat NOFOLLOW, a file in RAM, with the set-user-id bit",
+        syscall(SYS_fchownat, AT_FDCWD, "/tmp/own/f", 1001, (gid_t)-1, AT_SYMLINK_NOFOLLOW));
+    TRY("root: fchownat NOFOLLOW, a link in RAM",
+        syscall(SYS_fchownat, AT_FDCWD, "/tmp/own/l", 1002, 22, AT_SYMLINK_NOFOLLOW));
+    TRY("root: fchownat NOFOLLOW, a directory on the disk",
+        syscall(SYS_fchownat, AT_FDCWD, "/disk/w/dir", 1003, 23, AT_SYMLINK_NOFOLLOW));
+    TRY("root: fchownat NOFOLLOW, a file on the disk",
+        syscall(SYS_fchownat, AT_FDCWD, "/disk/w/dir/f", 1004, 24, AT_SYMLINK_NOFOLLOW));
+    {
+        struct stat a, b, c, d, e, t;
+        stat("/tmp/own", &a);
+        stat("/tmp/own/f", &b);
+        lstat("/tmp/own/l", &c);
+        stat("/tmp/own/l", &t);     /* the link's target */
+        stat("/disk/w/dir", &d);
+        stat("/disk/w/dir/f", &e);
+        printf("owners through NOFOLLOW: %u %u | %u %u %o | %u %u | %u %u | %u %u | %u %u\n",
+               a.st_uid, a.st_gid, b.st_uid, b.st_gid, b.st_mode & 07777, c.st_uid, c.st_gid,
+               t.st_uid, t.st_gid, d.st_uid, d.st_gid, e.st_uid, e.st_gid);
+    }
+
     /* --- 2. a user, and the bits */
     as_user(user_part);
     chmod("/disk/w/private", 0755);
@@ -436,6 +469,13 @@ def main() -> int:
               "and no bit lets root run a file that none may run", lines)
         check(all(is_(f"copy /disk/w/{n}", "ok") for n in ("plain", "suid", "noexec", "nox")),
               "root makes four copies of the program on the disk", lines)
+        check(all(is_("root: fchownat NOFOLLOW, " + what, "ok") for what in
+                  ("a directory in RAM", "a file in RAM, with the set-user-id bit", "a link in RAM",
+                   "a directory on the disk", "a file on the disk")) and
+              is_("owners through NOFOLLOW", "1000 20 | 1001 0 755 | 1002 22 | 1001 0 | 1003 23 | 1004 24"),
+              "fchownat with AT_SYMLINK_NOFOLLOW, as GNU tar asks of every file it unpacks: the owner and the group "
+              "of a directory, a file and a link in the tree in RAM and of two on the disk; the set-user-id bit gone "
+              "with the owner of the file; the target of the link left as it was", lines)
 
         # --- 2. a user, and the bits
         u = USER = 1000

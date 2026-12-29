@@ -2663,7 +2663,7 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         struct inode *base = dirfd_base(p, (int)a0);
         if (!base) { ret = -EBADF; break; }
         if (a4 & LINUX_AT_SYMLINK_NOFOLLOW) {
-            ret = -EOPNOTSUPP;   /* no file system here changes the owner of a link itself */
+            ret = fs_lchown(base, path, owner, group);   /* the last name for what it is, a link included */
             break;
         }
         ret = fs_chown(base, path, owner, group);
