@@ -4,7 +4,7 @@ Written on the 27th of December 2026, from what `main` had that day and from the
 
 ## Where Malix stands
 
-A hundred and eight thousand lines: thirty-five in the kernel, thirty in the programs (sixteen and a half of them the compiler), twenty-five in the suites.  The kernel answers 152 Linux system calls, and Debian's busybox, bash, dash, python3, git, sqlite3 and the whole of its GCC toolchain run on it unmodified.  Malix builds itself with its own compiler, and builds zlib, lua, tcc and dash with Debian's.  No release is tagged yet.
+A hundred and eight thousand lines: thirty-five in the kernel, thirty in the programs (sixteen and a half of them the compiler), twenty-five in the suites.  The kernel answers 172 Linux system calls, and Debian's busybox, bash, dash, python3, git, sqlite3, vim and the whole of its GCC toolchain run on it unmodified.  Malix builds itself with its own compiler, and builds zlib, lua, tcc and dash with Debian's.  No release is tagged yet.
 
 ## What it is not yet
 
@@ -14,7 +14,7 @@ A hundred and eight thousand lines: thirty-five in the kernel, thirty in the pro
 | **It does not know the time.** | There is no RTC driver: the clock is the build's epoch plus the uptime, or the seconds the loader names on the command line, and nothing inside can set it.  *Since the first station: the clock of the machine is read at the boot where there is one, `date` and `ntpdate` set it, and files keep real times.* |
 | **Its I/O is polled.** | One disk request at a time; the USB devices, the network and the console are polled on the tick of CPU 0, and every device's interrupt comes to CPU 0. |
 | **Its memory stops at 512 MiB.** | There is no swap and no reclaim under pressure; a program over the limit dies with `[fault]`.  This is why sqlite cannot build. |
-| **It has one user.** | The permission bits are recorded and not enforced; there is no `setuid`, no `ptrace` and no `mount`; and `/proc` is too small for busybox `ps`. |
+| **It has one user.** | *Since the third station: the permission bits are enforced at every open, exec and rename, a thread is a user with the identities Linux keeps for one, and an exec takes the set-user-id bit (`make test-identity`); there are no supplementary groups and no capabilities.* There is no `ptrace` and no `mount`, and `/proc` is too small for busybox `ps`. |
 | **Its own tools are small.** | The compiler has no floating point, no bit-fields and no anonymous members; `/bin/sh` is not a POSIX shell; TCP has no SACK, no fast retransmit and no checksums; and the desktop has no pixel blit, one font and no clock. |
 
 ## Eight stations, in order
@@ -47,7 +47,7 @@ Each track takes one program of Debian's and lets its first system call that Mal
 
 *The second track reached* the same day: `sqlite3`, `make test-sqlite`.  It asked for no call the kernel lacked, and named one by what it did with a yes: the record locks of `fcntl` were kept nowhere, and two of its processes writing one database were each told they had committed while the database was left corrupt.  They are kept now, with `flock` beside them (`make test-filelock`), and the suite runs the program on a system disk, two of its processes kept apart on one database.
 
-The third track, `vim` with ncurses, is not begun.
+*The third track reached* the same day: `vim` with ncurses, `make test-vim`.  It asked for no call the kernel did not answer, and named three pieces the kernel did not have.  Who a thread is: through ncurses it sets its user for the files to the real one and back, and no thread had a user (`make test-identity`).  The timers of POSIX and a signal that carries something: it makes a timer when it draws its first screen, and glibc answers with a thread waiting for its signal (`make test-posixtimer`).  And two faults of the signals, found when it was stopped with Ctrl-Z: `kill(0, sig)` went to nobody, and a stop stopped one thread of it and left the other running, so that the shell never had its prompt back.  On a system disk now, Debian's vim edits in ex mode and on the screen, with its help, its colours, the recovery of a file and its job under the shell.  The station is reached: its three tracks are in CI.
 
 ### 4. Memory to the edge
 
@@ -63,7 +63,7 @@ A queue of requests to the disk with many of them in flight, answered by interru
 
 ### 6. Users, and a way in
 
-UIDs enforced at every open, create and exec; `setuid`; `ptrace`, so that gdb and strace run; `/proc` and `/sys` grown until the `ps`, `top` and `pidof` of busybox work; and TCP with checksums, SACK, fast retransmit and window scaling.  *Large.*
+UIDs enforced at every open, create and exec; `setuid` (*both since the third station, which vim asked for: `make test-identity`; no supplementary groups and no capabilities yet*); `ptrace`, so that gdb and strace run; `/proc` and `/sys` grown until the `ps`, `top` and `pidof` of busybox work; and TCP with checksums, SACK, fast retransmit and window scaling.  *Large.*
 
 *Done when* one can ssh into Malix.
 

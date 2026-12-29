@@ -129,6 +129,7 @@ static bool slot_alive_reading(const volatile struct proc *p) {
 }
 
 static bool proc_wakeup_locked(void *chan);
+static void join_group_stop_locked(struct proc *p, bool *woke_out);
 
 void proc_init(void) {
     spin_init(&proc_lock);
@@ -743,8 +744,10 @@ static void make_runnable_locked(struct proc *p) {
  * it would come back from its wait to find nothing to take.  Says whether it
  * was woken.  proc_lock held */
 static bool proc_wake_for_signal_locked(struct proc *t, int sig) {
+    uint64_t bit = 1ULL << (uint32_t)sig;
+    /* a thread in sigtimedwait wakes for a signal of its set, blocked or not */
     if (t->state != PSTATE_SLEEPING ||
-        (sig_actionable_mask(t) & (1ULL << (uint32_t)sig)) == 0) {
+        ((sig_actionable_mask(t) | t->sig_wait_set) & bit) == 0) {
         return false;
     }
     t->sleep_chan = NULL;
@@ -764,6 +767,430 @@ static void group_signal_locked(struct proc *leader, int sig, bool *woke_out) {
     for (struct proc *t = leader; t; t = t->gnext) {
         *woke_out |= proc_wake_for_signal_locked(t, sig);
     }
+}
+
+/* --- Signals with a note, and the timers of POSIX --- */
+
+#define NTIMERS 64
+
+struct ktimer {
+    struct proc *leader;      /* the process that made it; NULL: free */
+    struct proc *thread;      /* SIGEV_THREAD_ID: the one thread it comes to */
+    uint64_t     value;       /* what the signal carries */
+    uint64_t     at;          /* the tick of the next expiry; 0: set to none */
+    uint64_t     iv;          /* again every so many ticks; 0: once */
+    uint32_t     id;
+    uint32_t     overrun;     /* expiries whose signal was not sent, since the last settime */
+    uint8_t      signo;       /* 0: SIGEV_NONE, which sends nothing */
+    uint8_t      to_thread;
+    uint8_t      clock;       /* 0: the time of day; the others the one clock of ticks */
+    bool         out;         /* the signal of the last expiry has not been taken */
+};
+
+#define TICK_NS (1000000000UL / TIMER_HZ)
+
+static uint64_t ns_to_ticks(uint64_t ns) {
+    return ns == 0U ? 0U : (ns + TICK_NS - 1UL) / TICK_NS;
+}
+
+static uint64_t ticks_to_ns(uint64_t ticks) {
+    return ticks * TICK_NS;
+}
+
+static struct ktimer ktimers[NTIMERS];
+static uint32_t next_timer_id = 1;
+
+#define SIGEV_SIGNAL    0
+#define SIGEV_NONE      1
+#define SIGEV_THREAD_ID 4
+
+/* proc_lock held.  A note of a signal for the thread T, its own or its
+ * process's where GROUP says so: the oldest place that is free, and false
+ * where none is. */
+static bool note_add(struct proc *t, bool group, const struct sig_note *n) {
+    struct proc *led = t->leader ? t->leader : t;
+    struct sig_note *ring = group ? led->notes_grp : t->notes;
+    for (int i = 0; i < NSIG_NOTES; i++) {
+        if (ring[i].sig == 0) {
+            ring[i] = *n;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* proc_lock held.  The oldest note of SIG waiting for T, its own first and
+ * then its process's, taken away.  Says where it was, 1 the thread's, 2 the
+ * process's, 0 none.  A timer whose signal is taken is told that its signal
+ * is no longer out there. */
+static int note_take(struct proc *t, int sig, struct sig_note *out) {
+    struct proc *led = t->leader ? t->leader : t;
+    for (int pass = 0; pass < 2; pass++) {
+        struct sig_note *ring = (pass == 0) ? t->notes : led->notes_grp;
+        for (int i = 0; i < NSIG_NOTES; i++) {
+            if (ring[i].sig != (uint8_t)sig) {
+                continue;
+            }
+            *out = ring[i];
+            for (int j = i; j < NSIG_NOTES - 1; j++) {
+                ring[j] = ring[j + 1];
+            }
+            ring[NSIG_NOTES - 1].sig = 0;
+            if (out->code == SI_TIMER) {
+                for (int k = 0; k < NTIMERS; k++) {
+                    if (ktimers[k].leader == led && ktimers[k].id == out->timer_id) {
+                        /* the expiries that went while this signal was out
+                         * there are said by it, as Linux fills them in at
+                         * the taking */
+                        out->overrun = (int32_t)ktimers[k].overrun;
+                        ktimers[k].out = false;
+                    }
+                }
+            }
+            return pass == 0 ? 1 : 2;
+        }
+    }
+    return 0;
+}
+
+/* proc_lock held.  Where a note of SIG still waits for T: 1 its own, 2 its
+ * process's, 0 nowhere.  A signal sent twice is two signals on Linux, and
+ * each note left keeps the signal pending. */
+static int notes_remain(struct proc *t, int sig) {
+    struct proc *led = t->leader ? t->leader : t;
+    for (int i = 0; i < NSIG_NOTES; i++) {
+        if (t->notes[i].sig == (uint8_t)sig) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < NSIG_NOTES; i++) {
+        if (led->notes_grp[i].sig == (uint8_t)sig) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+/* proc_lock held.  SIG taken by T: where a note of it is left, it is pending
+ * still, for the next taking */
+static void note_keeps_pending(struct proc *t, int sig) {
+    int where = notes_remain(t, sig);
+    if (where == 1) {
+        t->sig_pending |= (1ULL << (uint32_t)sig);
+    } else if (where == 2) {
+        struct proc *led = t->leader ? t->leader : t;
+        led->sig_pending_grp |= (1ULL << (uint32_t)sig);
+    }
+}
+
+/* proc_lock held.  Every note of SIG waiting for T, its own and its
+ * process's, dropped: the signal is not going to be taken. */
+static void notes_forget(struct proc *t, int sig) {
+    struct sig_note n;
+    while (note_take(t, sig, &n) != 0) {
+    }
+}
+
+/* proc_lock held.  SIG to the thread T with a note of it: pending as
+ * tgkill leaves it, the note kept where there is room, and the thread comes
+ * back from its wait to take it.  Says whether the note was kept. */
+static bool thread_signal_note_locked(struct proc *t, int sig, const struct sig_note *n, bool *woke) {
+    if (t->sighand && t->sighand->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+        t->sig_pending |= (1ULL << (uint32_t)sig);
+    }
+    bool kept = note_add(t, false, n);
+    *woke |= proc_wake_for_signal_locked(t, sig);
+    return kept;
+}
+
+/* proc_lock held.  SIG to the process of the leader LED with a note of it,
+ * for any thread of it that does not block it to take */
+static bool group_signal_note_locked(struct proc *led, int sig, const struct sig_note *n, bool *woke) {
+    struct sighand *sh = group_sighand_locked(led);
+    if (!sh || sh->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
+        led->sig_pending_grp |= (1ULL << (uint32_t)sig);
+    }
+    bool kept = note_add(led, true, n);
+    for (struct proc *t = led; t; t = t->gnext) {
+        *woke |= proc_wake_for_signal_locked(t, sig);
+    }
+    return kept;
+}
+
+int proc_sigqueueinfo(pid_t tgid, pid_t tid, int sig, const struct sig_note *note) {
+    if (sig <= 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP || note->sig != (uint8_t)sig) {
+        return -EINVAL;
+    }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    int rc = -ESRCH;
+    for (int i = 0; i < NPROC && rc != 0; i++) {
+        struct proc *t = &procs[i];
+        if (!slot_live(t) || t->state == PSTATE_ZOMBIE || t->tgid != tgid) {
+            continue;
+        }
+        if (tid != -1) {
+            if (t->pid != tid || t->state == PSTATE_LIMBO) {
+                continue;
+            }
+            if (!thread_signal_note_locked(t, sig, note, &woke)) {
+                rc = -EAGAIN;
+            } else {
+                rc = 0;
+            }
+        } else if (t->leader == t) {
+            if (!group_signal_note_locked(t, sig, note, &woke)) {
+                rc = -EAGAIN;
+            } else {
+                rc = 0;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+    return rc;
+}
+
+int proc_sigtimedwait(struct proc *p, uint64_t set, uint64_t ticks, bool timed,
+                       int *sig_out, struct sig_note *note_out) {
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t deadline = timed ? timer_ticks() + ticks : 0;
+    /* proc_lock as the other sleepers hold it across a sleep: by spin_lock,
+     * which counts the interrupts it holds, and lets the count go at the
+     * unlock.  The scheduler hands a thread it resumes its own take of the
+     * lock, made so; given back by a thread that took it with
+     * spin_lock_irqsave, that count was never let go, and was one more for
+     * the CPU for ever: the witness of the lock order stopped at the first
+     * sleep made this way, in this wait of the timers. */
+    spin_lock(&proc_lock);
+    for (;;) {
+        uint64_t pending = (p->sig_pending | led->sig_pending_grp) & set;
+        if (pending != 0) {
+            int sig = 1;
+            while ((pending & (1ULL << (uint32_t)sig)) == 0) {
+                sig++;
+            }
+            uint64_t bit = 1ULL << (uint32_t)sig;
+            if (p->sig_pending & bit) {
+                p->sig_pending &= ~bit;
+            } else {
+                led->sig_pending_grp &= ~bit;
+            }
+            struct sig_note note;
+            memset(&note, 0, sizeof(note));
+            if (note_take(p, sig, &note) == 0) {
+                /* a signal nothing was said of: the kernel's own, from no one */
+                note.sig = (uint8_t)sig;
+                note.code = SI_KERNEL;
+            }
+            note_keeps_pending(p, sig);
+            p->sig_wait_set = 0;
+            spin_unlock(&proc_lock);
+            *sig_out = sig;
+            *note_out = note;
+            return 0;
+        }
+        if (sig_actionable_mask(p) != 0) {
+            /* another signal is to be taken at the return to user: it cuts
+             * the wait short, and the call says so */
+            p->sig_wait_set = 0;
+            spin_unlock(&proc_lock);
+            return -EINTR;
+        }
+        int64_t left = timed ? (int64_t)(deadline - timer_ticks()) : 1;
+        if (left <= 0) {
+            p->sig_wait_set = 0;
+            spin_unlock(&proc_lock);
+            return -EAGAIN;
+        }
+        p->sig_wait_set = set;
+        proc_sleep_timeout(&p->sig_wait_set, &proc_lock, timed ? (uint64_t)left : 0);
+        /* woken: the lock is ours again, and the question is asked anew */
+        p->sig_wait_set = 0;
+    }
+}
+
+/* The timers of POSIX: one table, an entry for each, found by its id.  The
+ * ticks of the timer are the clock of them all, whatever clock was named. */
+
+/* proc_lock held.  The timer ID of the process LED, or NULL where there is none */
+static struct ktimer *timer_of(struct proc *led, int id) {
+    for (int i = 0; i < NTIMERS; i++) {
+        if (ktimers[i].leader == led && ktimers[i].id == (uint32_t)id) {
+            return &ktimers[i];
+        }
+    }
+    return NULL;
+}
+
+/* proc_lock held.  The tick: every timer set and due goes off, and starts
+ * again where it has an interval.  Its signal is queued with a note of it,
+ * unless the one before is still out there: then this expiry is counted. */
+static void timers_tick_locked(uint64_t now, bool *woke) {
+    for (int i = 0; i < NTIMERS; i++) {
+        if (ktimers[i].leader == NULL || ktimers[i].at == 0U || now < ktimers[i].at) {
+            continue;
+        }
+        ktimers[i].at = (ktimers[i].iv != 0U) ? now + ktimers[i].iv : 0U;
+        if (ktimers[i].signo == 0 || !slot_live(ktimers[i].leader)) {
+            continue;
+        }
+        if (ktimers[i].out) {
+            ktimers[i].overrun++;
+            continue;
+        }
+        struct sig_note note;
+        memset(&note, 0, sizeof(note));
+        note.sig = ktimers[i].signo;
+        note.code = SI_TIMER;
+        note.timer_id = ktimers[i].id;
+        note.overrun = (int32_t)ktimers[i].overrun;
+        note.value = ktimers[i].value;
+        if (ktimers[i].to_thread && slot_live(ktimers[i].thread) &&
+            ktimers[i].thread->state != PSTATE_ZOMBIE && ktimers[i].thread->state != PSTATE_LIMBO) {
+            thread_signal_note_locked(ktimers[i].thread, ktimers[i].signo, &note, woke);
+        } else if (!ktimers[i].to_thread) {
+            group_signal_note_locked(ktimers[i].leader, ktimers[i].signo, &note, woke);
+        }
+        ktimers[i].out = true;
+    }
+}
+
+static int timer_clock_ok(int clock) {
+    return clock == 0 || clock == 1 || clock == 4 || clock == 7;   /* realtime, monotonic, raw, boot */
+}
+
+int proc_timer_create(struct proc *p, int clock, int signo, int notify, uint64_t value,
+                       pid_t tid, int *id_out) {
+    struct proc *led = p->leader ? p->leader : p;
+    if (!timer_clock_ok(clock) || notify == 2 || notify == 3 || notify < 0 || notify > 4) {
+        return -EINVAL;
+    }
+    if ((notify == SIGEV_SIGNAL || notify == SIGEV_THREAD_ID) &&
+        (signo <= 0 || signo >= NSIG || signo == SIGKILL || signo == SIGSTOP)) {
+        return -EINVAL;
+    }
+    bool woke = false;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct proc *thread = NULL;
+    if (notify == SIGEV_THREAD_ID) {
+        for (struct proc *t = led; t; t = t->gnext) {
+            if (slot_live(t) && t->pid == tid && t->state != PSTATE_ZOMBIE && t->state != PSTATE_LIMBO) {
+                thread = t;
+            }
+        }
+        if (!thread) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            return -EINVAL;
+        }
+    }
+    struct ktimer *t = NULL;
+    for (int i = 0; i < NTIMERS && !t; i++) {
+        if (ktimers[i].leader == NULL) {
+            t = &ktimers[i];
+        }
+    }
+    if (!t) {
+        spin_unlock_irqrestore(&proc_lock, daif);
+        return -ENOMEM;
+    }
+    memset(t, 0, sizeof(*t));
+    t->leader = led;
+    t->thread = thread;
+    t->value = value;
+    t->id = next_timer_id++;
+    t->signo = (notify == SIGEV_NONE) ? 0U : (uint8_t)signo;
+    t->to_thread = (notify == SIGEV_THREAD_ID) ? 1U : 0U;
+    t->clock = (uint8_t)clock;
+    *id_out = (int)t->id;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    if (woke) {
+        smp_wakeup_others();
+    }
+    return 0;
+}
+
+int proc_timer_delete(struct proc *p, int id) {
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct ktimer *t = timer_of(led, id);
+    if (!t) {
+        spin_unlock_irqrestore(&proc_lock, daif);
+        return -EINVAL;
+    }
+    t->leader = NULL;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return 0;
+}
+
+/* The times in nanoseconds, as the calls take them; VALUE_NS is of the clock
+ * the timer was made with where ABSOLUTE says so, and of now where it does
+ * not.  A time of the past is now.  The ticks of the timer are ten million
+ * nanoseconds, and a time rounded up to the next of them. */
+int proc_timer_settime(struct proc *p, int id, uint64_t value_ns, uint64_t iv_ns, bool absolute,
+                       uint64_t *old_value_ns, uint64_t *old_iv_ns) {
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t now = timer_ticks();
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct ktimer *t = timer_of(led, id);
+    if (!t) {
+        spin_unlock_irqrestore(&proc_lock, daif);
+        return -EINVAL;
+    }
+    uint64_t now_ns = (t->clock == 0U) ? timer_walltime_ns() : timer_mono_ns();
+    bool gone_by = absolute && value_ns <= now_ns;
+    uint64_t value = absolute ? (gone_by ? 0U : value_ns - now_ns) : value_ns;
+    *old_value_ns = (t->at > now) ? ticks_to_ns(t->at - now) : 0U;
+    *old_iv_ns = ticks_to_ns(t->iv);
+    /* an absolute time that has gone by is now: at the next tick's scan */
+    t->at = (gone_by || value != 0U) ? now + ns_to_ticks(value) : 0U;
+    t->iv = ns_to_ticks(iv_ns);
+    t->overrun = 0U;
+    t->out = false;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return 0;
+}
+
+int proc_timer_gettime(struct proc *p, int id, uint64_t *value_ns, uint64_t *iv_ns) {
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t now = timer_ticks();
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct ktimer *t = timer_of(led, id);
+    if (!t) {
+        spin_unlock_irqrestore(&proc_lock, daif);
+        return -EINVAL;
+    }
+    *value_ns = (t->at > now) ? ticks_to_ns(t->at - now) : 0U;
+    *iv_ns = ticks_to_ns(t->iv);
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return 0;
+}
+
+int proc_timer_getoverrun(struct proc *p, int id, int *overrun) {
+    struct proc *led = p->leader ? p->leader : p;
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    struct ktimer *t = timer_of(led, id);
+    if (!t) {
+        spin_unlock_irqrestore(&proc_lock, daif);
+        return -EINVAL;
+    }
+    *overrun = (int)t->overrun;
+    spin_unlock_irqrestore(&proc_lock, daif);
+    return 0;
+}
+
+/* Every timer of the process LED is gone: it has no thread left.  A signal
+ * of one that is out there stays, as Linux keeps it. */
+void proc_timers_release(struct proc *leader) {
+    uint64_t daif = spin_lock_irqsave(&proc_lock);
+    for (int i = 0; i < NTIMERS; i++) {
+        if (ktimers[i].leader == leader) {
+            ktimers[i].leader = NULL;
+        }
+    }
+    spin_unlock_irqrestore(&proc_lock, daif);
 }
 
 /* Resume every thread of a group that SIGCONT reaches */
@@ -897,6 +1324,12 @@ int proc_kill(pid_t pid, int sig) {
     if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
+    if (pid == 0) {
+        /* The group of the caller, the caller among them: vim stops itself
+         * with kill(0, SIGTSTP) and takes the signal in its own handler */
+        struct proc *me = proc_current();
+        return proc_kill_pgrp(me ? me->pgrp : 0, sig);
+    }
     if (pid == -1) {
         /* Broadcast to every group except init and ourselves */
         bool any = false;
@@ -979,9 +1412,10 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
         if (t->sighand->sig_handlers[sig] != (uint64_t)(uintptr_t)SIG_IGN) {
             t->sig_pending |= (1ULL << (uint32_t)sig);
         }
-        if (sig == SIGCONT && t->state == PSTATE_STOPPED) {
-            make_runnable_locked(t);
-            woke = true;
+        if (sig == SIGCONT) {
+            /* A SIGCONT is the group's, however it is sent: every thread
+             * stopped is continued, as Linux does for pthread_kill */
+            group_continue_locked(t->leader, &woke);
         } else {
             woke |= proc_wake_for_signal_locked(t, sig);
         }
@@ -993,6 +1427,143 @@ int proc_tgkill(pid_t tgid, pid_t tid, int sig) {
     }
     spin_unlock_irqrestore(&proc_lock, daif);
     return -ESRCH;
+}
+
+/* --- Who a thread is --- */
+
+bool proc_is_root(struct proc *p) {
+    return p->euid == 0;
+}
+
+void proc_get_ids(struct proc *p, bool user, struct proc_ids *out) {
+    if (user) {
+        out->real = p->uid;
+        out->effective = p->euid;
+        out->saved = p->suid;
+    } else {
+        out->real = p->gid;
+        out->effective = p->egid;
+        out->saved = p->sgid;
+    }
+}
+
+/* setresuid and setresgid: each of -1 keeps what was there; root may name
+ * anyone, and the effective one, where it moves, takes the one for files
+ * with it.  proc_lock is not taken: a thread's identity is its own, and the
+ * words are written one after another in the order a reader would want */
+static int set_ids(struct proc *p, bool user, uint32_t r, uint32_t e, uint32_t s) {
+    /* a disk of ext2 keeps sixteen bits of an id, and no file is to have on
+     * it an owner other than the one it was told to have */
+    if ((r != (uint32_t)-1 && r > 65535U) || (e != (uint32_t)-1 && e > 65535U) ||
+        (s != (uint32_t)-1 && s > 65535U)) {
+        return -EINVAL;
+    }
+    struct proc_ids old;
+    proc_get_ids(p, user, &old);
+    bool root = proc_is_root(p);
+    if (!root) {
+        bool ok = (r == (uint32_t)-1 || r == old.real || r == old.effective || r == old.saved) &&
+                  (e == (uint32_t)-1 || e == old.effective || e == old.real || e == old.saved) &&
+                  (s == (uint32_t)-1 || s == old.saved || s == old.real || s == old.effective);
+        if (!ok) {
+            return -EPERM;
+        }
+    }
+    struct proc_ids now = old;
+    if (r != (uint32_t)-1) {
+        now.real = r;
+    }
+    if (e != (uint32_t)-1) {
+        now.effective = e;
+    }
+    if (s != (uint32_t)-1) {
+        now.saved = s;
+    }
+    if (user) {
+        p->uid = now.real;
+        p->euid = now.effective;
+        p->suid = now.saved;
+        p->fsuid = now.effective;
+    } else {
+        p->gid = now.real;
+        p->egid = now.effective;
+        p->sgid = now.saved;
+        p->fsgid = now.effective;
+    }
+    return 0;
+}
+
+int proc_setresuid(struct proc *p, uint32_t r, uint32_t e, uint32_t s) {
+    return set_ids(p, true, r, e, s);
+}
+
+int proc_setresgid(struct proc *p, uint32_t r, uint32_t e, uint32_t s) {
+    return set_ids(p, false, r, e, s);
+}
+
+/* setreuid: the saved one becomes the new effective one where the real one
+ * moves or where the effective one is set to what the real one is not */
+int proc_setreuid(struct proc *p, uint32_t r, uint32_t e) {
+    uint32_t s = (uint32_t)-1;
+    if (r != (uint32_t)-1 || (e != (uint32_t)-1 && e != p->uid)) {
+        s = (e != (uint32_t)-1) ? e : p->euid;
+    }
+    return set_ids(p, true, r, e, s);
+}
+
+int proc_setregid(struct proc *p, uint32_t r, uint32_t e) {
+    uint32_t s = (uint32_t)-1;
+    if (r != (uint32_t)-1 || (e != (uint32_t)-1 && e != p->gid)) {
+        s = (e != (uint32_t)-1) ? e : p->egid;
+    }
+    return set_ids(p, false, r, e, s);
+}
+
+/* setuid: root becomes UID whole, the three of it; another moves its
+ * effective one to its real or its saved one, which stay as they were */
+int proc_setuid(struct proc *p, uint32_t id) {
+    if (proc_is_root(p)) {
+        return set_ids(p, true, id, id, id);
+    }
+    return set_ids(p, true, (uint32_t)-1, id, (uint32_t)-1);
+}
+
+int proc_setgid(struct proc *p, uint32_t id) {
+    if (proc_is_root(p)) {
+        return set_ids(p, false, id, id, id);
+    }
+    return set_ids(p, false, (uint32_t)-1, id, (uint32_t)-1);
+}
+
+uint32_t proc_setfsuid(struct proc *p, uint32_t id) {
+    uint32_t old = p->fsuid;
+    if (id <= 65535U && (proc_is_root(p) || id == p->uid || id == p->euid || id == p->suid ||
+                         id == p->fsuid)) {
+        p->fsuid = id;
+    }
+    return old;
+}
+
+uint32_t proc_setfsgid(struct proc *p, uint32_t id) {
+    uint32_t old = p->fsgid;
+    if (id <= 65535U && (proc_is_root(p) || id == p->gid || id == p->egid || id == p->sgid ||
+                         id == p->fsgid)) {
+        p->fsgid = id;
+    }
+    return old;
+}
+
+void proc_exec_identity(struct proc *p, uint32_t mode, uint32_t uid, uint32_t gid) {
+    if (mode & S_ISUID) {
+        p->euid = uid;
+        p->suid = uid;
+        p->fsuid = uid;
+    }
+    if (mode & S_ISGID) {
+        p->egid = gid;
+        p->sgid = gid;
+        p->fsgid = gid;
+    }
 }
 
 /* Deliver a signal to the console's foreground group */
@@ -1197,11 +1768,16 @@ void proc_sleep_unlock(void *chan, struct spinlock *lk) {
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
     p->sleep_chan = NULL;
 
+    bool woke = false;
+    join_group_stop_locked(p, &woke);
     if (lk != &proc_lock) {
         spin_unlock(&proc_lock);
         if (lk) {
             spin_lock_raw(lk);
         }
+    }
+    if (woke) {
+        smp_wakeup_others();
     }
 }
 
@@ -1236,11 +1812,16 @@ void proc_sleep_timeout(void *chan, struct spinlock *lk, uint64_t ticks) {
     p->sleep_chan = NULL;
     p->wake_tick = 0;
 
+    bool woke = false;
+    join_group_stop_locked(p, &woke);
     if (lk != &proc_lock) {
         spin_unlock(&proc_lock);
         if (lk) {
             spin_lock_raw(lk);
         }
+    }
+    if (woke) {
+        smp_wakeup_others();
     }
 }
 
@@ -1264,6 +1845,11 @@ void proc_sleep_registered(void *chan, uint64_t deadline_tick) {
     /* Resumed: proc_lock handed to us per the scheduler convention */
     p->sleep_chan = NULL;
     p->wake_tick = 0;
+    bool woke = false;
+    join_group_stop_locked(p, &woke);
+    if (woke) {
+        smp_wakeup_others();
+    }
 }
 
 void proc_sleep_ticks(uint64_t ticks) {
@@ -1486,6 +2072,7 @@ void proc_tick(void) {
     if (now != scan_tick) {
         scan_tick = now;
         woke |= scan_timeouts_locked(now);
+        timers_tick_locked(now, &woke);
     }
     spin_unlock_irqrestore(&proc_lock, daif);
     if (woke) {
@@ -1644,6 +2231,14 @@ pid_t proc_clone(struct trap_frame *tf, uint64_t flags, uint64_t newsp,
     child->ppid = parent->tgid;
     child->pgrp = parent->pgrp; /* fork/clone inherits process group + session */
     child->sid  = parent->sid;
+    child->uid = parent->uid;    /* who the child is is who its parent is */
+    child->euid = parent->euid;
+    child->suid = parent->suid;
+    child->fsuid = parent->fsuid;
+    child->gid = parent->gid;
+    child->egid = parent->egid;
+    child->sgid = parent->sgid;
+    child->fsgid = parent->fsgid;
     child->abi  = parent->abi;
     strncpy(child->name, parent->name, PROC_NAME_MAX - 1);
     strncpy(child->exec_path, parent->exec_path, PATH_MAX - 1);
@@ -1907,17 +2502,14 @@ static bool call_taken_again(const struct proc *p, const struct trap_frame *tf,
     return stopped && malix_call_taken_again(p->syscall_nr);
 }
 
-/* Stop the calling thread for a group stop (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP
- * default disposition).  Called from the trap-return signal check: the trap
- * frame is preserved so a later SIGCONT resumes exactly where the thread
- * left off.  waitpid(WUNTRACED) reports once every live thread is stopped. */
-static void proc_stop_self(int sig) {
-    struct proc *p = proc_current();
-    if (!p) {
-        return;
-    }
-    bool woke = false;
-    spin_lock(&proc_lock);
+/* Stop the thread P for a group stop (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP, the
+ * default disposition): where it was, in its trap frame or in its wait, is
+ * kept, so that a later SIGCONT resumes it exactly there.  The stop is the
+ * group's and not the thread's: every other thread of it asleep is brought
+ * back from its wait, and stops where it is.  The parent is told, so that
+ * waitpid(WUNTRACED) can return once every live thread is stopped.
+ * proc_lock held, and held across the swtch; the resumed thread has it. */
+static void stop_thread_locked(struct proc *p, int sig, bool *woke_out) {
     p->state = PSTATE_STOPPED;
     p->stop_sig = (uint8_t)sig;
     struct proc *leader = p->leader;
@@ -1941,15 +2533,52 @@ static void proc_stop_self(int sig) {
             /* Wake any waiting thread of the parent group, and each thread of
              * it that would take SIGCHLD from another wait */
             for (struct proc *t = q; t; t = t->gnext) {
-                woke |= proc_wakeup_locked(t);
-                woke |= proc_wake_for_signal_locked(t, SIGCHLD);
+                *woke_out |= proc_wakeup_locked(t);
+                *woke_out |= proc_wake_for_signal_locked(t, SIGCHLD);
             }
             break;
+        }
+    }
+    /* The others, asleep, come back from their waits to stop where they are:
+     * what they waited for is waited for again once the group is continued */
+    for (struct proc *t = leader; t; t = t->gnext) {
+        if (t != p && t->state == PSTATE_SLEEPING) {
+            t->sleep_chan = NULL;
+            t->wake_tick = 0;
+            make_runnable_locked(t);
+            *woke_out = true;
         }
     }
     /* Keep proc_lock held across swtch(); resumed process releases it */
     lo_check_swtch(&proc_lock, __FILE__, __LINE__);
     swtch(&p->ctx, &smp_cpu()->sched_ctx);
+}
+
+/* A stop of the group in effect is every thread's, whatever the mask of a
+ * thread says of the signal: on Linux a thread stopped is the group stopped,
+ * however the signal to the others is blocked.  vim is two threads, its own
+ * and glibc's for its timer, asleep in rt_sigtimedwait with every signal
+ * blocked; until they stopped together, the helper ran on, waitpid(WUNTRACED)
+ * of the shell was never answered, and the prompt never came back.  Called
+ * with proc_lock held by a thread just back from its wait and by one on its
+ * way to user mode: the thread stops here, and goes back to where it was
+ * when SIGCONT comes. */
+static void join_group_stop_locked(struct proc *p, bool *woke_out) {
+    while (!p->dying && p->leader->group_stop_sig != 0) {
+        stop_thread_locked(p, p->leader->group_stop_sig, woke_out);
+    }
+}
+
+/* Stop the calling thread for a group stop, from the trap-return signal
+ * check or from a sleep of the Malix ABI */
+static void proc_stop_self(int sig) {
+    struct proc *p = proc_current();
+    if (!p) {
+        return;
+    }
+    bool woke = false;
+    spin_lock(&proc_lock);
+    stop_thread_locked(p, sig, &woke);
     spin_unlock(&proc_lock);
     if (woke) {
         smp_wakeup_others();
@@ -1983,30 +2612,6 @@ static bool group_all_stopped_locked(struct proc *leader) {
  * proc_sigreturn; offsets match the kernel's rt_sigframe so glibc handlers
  * reading ucontext_t/siginfo_t see real data) --- */
 
-struct linux_siginfo_k {
-    int32_t si_signo;
-    int32_t si_errno;
-    int32_t si_code;
-    /* The union starts at offset 16 (8-byte alignment of _fault.addr), the
-     * same offsets glibc reads si_pid (16) / si_status (24) / si_addr (16) */
-    union {
-        uint8_t _pad[112];
-        struct {           /* SI_USER/SI_TKILL */
-            int32_t pid;
-            int32_t uid;
-        } kill;
-        struct {           /* SIGCHLD */
-            int32_t pid;
-            int32_t uid;
-            int32_t status;
-            int32_t utime;
-            int32_t stime;
-        } sigchld;
-        struct {
-            uint64_t addr;
-        } fault;
-    } _sifields;
-};
 
 struct linux_mcontext_k {
     uint64_t fault_addr;
@@ -2038,7 +2643,6 @@ _Static_assert(sizeof(struct linux_rt_sigframe_k) == 2520, "rt_sigframe must be 
 
 #define SI_USER        0
 #define SI_TKILL       (-6)
-#define SI_KERNEL      0x80
 #define CLD_EXITED     1
 #define CLD_KILLED     2
 #define CLD_STOPPED    5
@@ -2048,7 +2652,7 @@ _Static_assert(sizeof(struct linux_rt_sigframe_k) == 2520, "rt_sigframe must be 
 static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
                                 uint64_t handler, uint64_t flags, int si_code,
                                 int si_status, uint64_t si_addr,
-                                bool want_siginfo) {
+                                bool want_siginfo, const struct sig_note *note) {
     /* SA_RESTART has the handler return to the svc of a call the signal cut
      * short, so that the call is taken again.  The saved frame is the only
      * place to say so: the thread resumes at the handler */
@@ -2063,7 +2667,19 @@ static void deliver_linux_frame(struct proc *p, struct trap_frame *tf, int sig,
     frame->si.si_signo = sig;
     frame->si.si_errno = 0;
     frame->si.si_code  = si_code;
-    if (sig == SIGCHLD) {
+    if (note && note->code == SI_QUEUE) {
+        /* sent with a value: by whom, and what it carries */
+        frame->si.si_code = SI_QUEUE;
+        frame->si._sifields.rt.pid = note->pid;
+        frame->si._sifields.rt.uid = (int32_t)note->uid;
+        frame->si._sifields.rt.value = note->value;
+    } else if (note && note->code == SI_TIMER) {
+        /* the signal of a timer: of which, how many went without a signal, and what it carries */
+        frame->si.si_code = SI_TIMER;
+        frame->si._sifields.timer.id = (int32_t)note->timer_id;
+        frame->si._sifields.timer.overrun = note->overrun;
+        frame->si._sifields.timer.value = note->value;
+    } else if (sig == SIGCHLD) {
         frame->si._sifields.sigchld.pid    = si_status >> 16; /* sender, when known */
         frame->si._sifields.sigchld.uid    = 0;
         frame->si._sifields.sigchld.status = si_status & 0xFFFF;
@@ -2197,6 +2813,14 @@ void proc_check_signals(struct trap_frame *tf) {
             spin_unlock_irqrestore(&proc_lock, daif);
             proc_exit(DEATH_STATUS(SIGKILL));
         }
+        /* A stop of the group, decided by another thread while this one ran
+         * or was made, is joined here: the thread stops on its way to user
+         * mode, whatever its mask says of the signal */
+        if (p->leader->group_stop_sig != 0) {
+            spin_unlock_irqrestore(&proc_lock, daif);
+            proc_stop_self(p->leader->group_stop_sig);
+            continue;
+        }
         /* A signal nothing will do, with no handler and nothing blocking it,
          * is dropped here: nothing would take it later, and sigpending would
          * tell of it for ever */
@@ -2209,6 +2833,7 @@ void proc_check_signals(struct trap_frame *tf) {
                     sig_default_ignored(s)) {
                     p->sig_pending &= ~bit;
                     p->leader->sig_pending_grp &= ~bit;
+                    notes_forget(p, s);
                 }
             }
         }
@@ -2229,6 +2854,8 @@ void proc_check_signals(struct trap_frame *tf) {
 
         int sig = 0;
         bool from_group = false;
+        struct sig_note note;
+        bool noted = false;
         /* Whether the signal stops the whole group: a stop signal is one
          * only while nothing in the process takes it with a handler */
         bool stops = false;
@@ -2249,6 +2876,11 @@ void proc_check_signals(struct trap_frame *tf) {
                     }
                 }
                 sig = s;
+                /* what was said of it is taken with it; a signal then not
+                 * delivered lets go of it, as it lets go of the signal.  A
+                 * note left keeps the signal pending, for the next taking */
+                noted = note_take(p, sig, &note) != 0;
+                note_keeps_pending(p, sig);
                 break;
             }
         }
@@ -2306,7 +2938,7 @@ void proc_check_signals(struct trap_frame *tf) {
                 si_code = CLD_EXITED;
             }
             deliver_linux_frame(p, tf, sig, handler, flags, si_code, si_status,
-                                si_addr, want_si);
+                                si_addr, want_si, noted ? &note : NULL);
         } else {
             deliver_simple_frame(p, tf, sig);
         }
@@ -2461,6 +3093,7 @@ static void thread_exit_impl(int code) {
         spin_unlock_irqrestore(&p->fdtab->lock, d);
         if (last) {
             filelock_owner_gone(p->leader);
+            proc_timers_release(p->leader);
         }
     }
     fdtab_release(p->fdtab);

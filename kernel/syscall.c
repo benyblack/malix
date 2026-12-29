@@ -687,6 +687,11 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = -ENOTDIR;
             break;
         }
+        ret = fs_may_access(in, MAY_EXEC);
+        if (ret) {
+            fs_inode_put(in);
+            break;
+        }
         proc_set_cwd(p, in);
         ret = 0;
         break;

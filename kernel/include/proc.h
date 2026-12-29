@@ -129,6 +129,64 @@ struct fdtable {
     struct spinlock    lock;
 };
 
+/* A few notes of signals wait in every thread and in every process: a
+ * real-time signal sent with a value, the signal of a timer.  One more than
+ * these is refused, as Linux refuses a queue that is full, EAGAIN */
+#define NSIG_NOTES 8
+
+/* What a signal carries, as Linux's siginfo tells it: SI_QUEUE for a signal
+ * sent with a value by sigqueue, SI_TIMER for the signal of a timer, which
+ * says also which timer and how many of its expiries went without a signal */
+struct sig_note {
+    uint8_t            sig;
+    int32_t            code;
+    uint32_t           timer_id;
+    int32_t            overrun;
+    pid_t              pid;
+    uint32_t           uid;
+    uint64_t           value;
+};
+
+/* siginfo as Linux's AArch64 lays it out: the three words, then, from the
+ * offset 16 the union needs for the address of a fault, what each kind of
+ * signal says of itself */
+struct linux_siginfo_k {
+    int32_t si_signo;
+    int32_t si_errno;
+    int32_t si_code;
+    union {
+        uint8_t _pad[112];
+        struct {           /* SI_USER/SI_TKILL */
+            int32_t pid;
+            int32_t uid;
+        } kill;
+        struct {           /* SIGCHLD */
+            int32_t pid;
+            int32_t uid;
+            int32_t status;
+            int32_t utime;
+            int32_t stime;
+        } sigchld;
+        struct {
+            uint64_t addr;
+        } fault;
+        struct {           /* SI_QUEUE: a signal sent with a value (pid 16, uid 20, value 24) */
+            int32_t pid;
+            int32_t uid;
+            uint64_t value;
+        } rt;
+        struct {           /* SI_TIMER: the signal of a timer (id 16, overrun 20, value 24) */
+            int32_t id;
+            int32_t overrun;
+            uint64_t value;
+        } timer;
+    } _sifields;
+};
+
+#define SI_QUEUE        (-1)
+#define SI_TIMER        (-2)
+#define SI_KERNEL       0x80
+
 /* Shared signal dispositions (CLONE_SIGHAND) */
 struct sighand {
     uint64_t           sig_handlers[NSIG];
@@ -157,6 +215,22 @@ struct proc {
     pid_t              ppid;      /* real parent's tgid */
     pid_t              pgrp;      /* process group id */
     pid_t              sid;       /* session id */
+    /* Who the thread is: its user and its group, real, effective and saved,
+     * and the two its files are opened as, which go with the effective ones
+     * and are moved alone by setfsuid and setfsgid.  A child has its parent's,
+     * a thread its maker's; the kernel's own threads are root's.  An
+     * effective user of 0 is root: the bits of a file refuse it nothing. */
+    uint32_t           uid;
+    uint32_t           euid;
+    uint32_t           suid;
+    uint32_t           fsuid;
+    uint32_t           gid;
+    uint32_t           egid;
+    uint32_t           sgid;
+    uint32_t           fsgid;
+    /* Why the last path the thread resolved came to nothing: -EACCES where a
+     * directory of the way refused to be searched, and 0 where it did not */
+    int                resolve_err;
     uint32_t           state;
     uint32_t           abi;
     uint32_t           cpu_id;
@@ -211,6 +285,15 @@ struct proc {
     uint64_t           sig_saved_blocked; /* mask saved across rt_sigsuspend */
     bool               sig_in_sigsuspend;
     uint64_t           sig_suspend_saved;   /* the mask of before the sigsuspend */
+    /* Signals that carry something with them, waiting to be taken: those sent
+     * to the thread, and on the leader those sent to the process.  The bit
+     * of a signal says that it is pending; a note says what: the code, the
+     * value the sender gave, the timer it comes of and its overruns */
+    struct sig_note    notes[NSIG_NOTES];
+    struct sig_note    notes_grp[NSIG_NOTES];
+    /* The signals a call of sigtimedwait waits for, blocked or not: one of
+     * them wakes the thread from its sleep */
+    uint64_t           sig_wait_set;
     uint64_t           sig_alt_sp;        /* sigaltstack registration */
     uint32_t           sig_alt_size;
     int32_t            sig_alt_flags;
@@ -293,6 +376,56 @@ bool         proc_session_leader_alive(pid_t sid);
 /* Controlling terminal hung up: SIGHUP+SIGCONT to the session leader */
 void         proc_hangup_session(pid_t sid);
 int          proc_tgkill(pid_t tgid, pid_t tid, int sig);
+/* Who the thread P is, and the calls that change it, by Linux's rules: an
+ * effective user of 0 may become anyone; another may take for its effective
+ * or its saved user or group only one of the three it already has, and for
+ * its real one the effective or the saved one.  -EPERM where it may not.
+ * setfsuid and setfsgid tell the one before, changed or not.  The three of
+ * a kind are got and put at once, for getresuid, setresuid and their like. */
+struct proc_ids {
+    uint32_t           real;
+    uint32_t           effective;
+    uint32_t           saved;
+};
+bool         proc_is_root(struct proc *p);
+void         proc_get_ids(struct proc *p, bool user, struct proc_ids *out);
+int          proc_setresuid(struct proc *p, uint32_t r, uint32_t e, uint32_t s);
+int          proc_setresgid(struct proc *p, uint32_t r, uint32_t e, uint32_t s);
+int          proc_setreuid(struct proc *p, uint32_t r, uint32_t e);
+int          proc_setregid(struct proc *p, uint32_t r, uint32_t e);
+int          proc_setuid(struct proc *p, uint32_t id);
+int          proc_setgid(struct proc *p, uint32_t id);
+uint32_t     proc_setfsuid(struct proc *p, uint32_t id);
+uint32_t     proc_setfsgid(struct proc *p, uint32_t id);
+/* The exec of a file of MODE, owned by UID and GID, makes the thread P what
+ * its bits say: the effective user and group become the owner's where the
+ * set-user-id and the set-group-id bits are set, and the saved ones follow */
+void         proc_exec_identity(struct proc *p, uint32_t mode, uint32_t uid, uint32_t gid);
+/* A signal with something said of it.  rt_sigqueueinfo and rt_tgsigqueueinfo
+ * send SIG to the process TGID, or to the thread TID of it where TID is not
+ * -1, with the note NOTE; its signo must be SIG, and its code none of the
+ * kernel's own.  rt_sigtimedwait takes a signal of SET, blocked or not, and
+ * tells it, with its note where it has one, or -EAGAIN after TICKS of the
+ * timer, where TIMED says there is a limit, or -EINTR where another signal
+ * will be taken at the return to user. */
+int          proc_sigqueueinfo(pid_t tgid, pid_t tid, int sig, const struct sig_note *note);
+int          proc_sigtimedwait(struct proc *p, uint64_t set, uint64_t ticks, bool timed,
+                               int *sig_out, struct sig_note *note_out);
+/* The timers of POSIX, of the process of P: made with a clock, a signal, the
+ * value the signal carries and the thread it comes to where SIGEV_THREAD_ID
+ * says so, and told by an id.  Set to go off after VALUE ticks and again
+ * every IV, with what was there told back; the time still and the again told;
+ * how many expiries went while the signal before was out there; and gone
+ * with timer_delete and with the process.  -EINVAL for a clock, a signal, a
+ * way of telling or an id that is none; -ENOMEM where no timer is free. */
+int          proc_timer_create(struct proc *p, int clock, int signo, int notify, uint64_t value,
+                               pid_t tid, int *id_out);
+int          proc_timer_delete(struct proc *p, int id);
+int          proc_timer_settime(struct proc *p, int id, uint64_t value_ns, uint64_t iv_ns,
+                               bool absolute, uint64_t *old_value_ns, uint64_t *old_iv_ns);
+int          proc_timer_gettime(struct proc *p, int id, uint64_t *value_ns, uint64_t *iv_ns);
+int          proc_timer_getoverrun(struct proc *p, int id, int *overrun);
+void         proc_timers_release(struct proc *leader);
 /* The interval timers of the process P, WHICH of ITIMER_REAL, ITIMER_VIRTUAL
  * and ITIMER_PROF, in ticks of the timer: set to go off after VALUE and again
  * every INTERVAL where that is not 0, with what was there told back.  The

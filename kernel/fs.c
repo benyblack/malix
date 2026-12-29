@@ -76,6 +76,12 @@ static struct inode *alloc_inode(uint32_t type, const char *name, struct inode *
     in->refcnt = 1;
     in->mode = default_mode(type);
     in->mtime_ns = timer_walltime_ns();
+    /* the one who makes it owns it, as the files of a disk are made */
+    struct proc *maker = proc_current();
+    if (maker) {
+        in->uid = maker->fsuid;
+        in->gid = maker->fsgid;
+    }
     strncpy(in->name, name, NAME_MAX - 1);
     in->name[NAME_MAX - 1] = '\0';
     in->parent = parent ? parent : in;
@@ -812,6 +818,7 @@ static struct inode *ramfs_resolve_parent_canon(const char *canon, char *leaf_ou
 
 #define SYMLINK_MAX_DEPTH 8
 
+static int search_ok_locked(struct inode *in);
 static struct inode *resolve_locked(struct inode *cwd, const char *path, int depth);
 
 /* The path of what the link REL, of the mount MNT, names through TARGET: from
@@ -891,6 +898,19 @@ static ssize_t symlink_target_locked(struct inode *in, char *buf, size_t bufsz) 
     return (ssize_t)len;
 }
 
+/* What the thread that asks was refused in its last walk of a path: the
+ * search of a directory of the way, or nothing */
+static void note_resolve_err_locked(int err) {
+    struct proc *p = proc_current();
+    if (p) {
+        p->resolve_err = err;
+    }
+}
+
+int fs_resolve_err(struct proc *p) {
+    return p->resolve_err;
+}
+
 static struct inode *resolve_locked(struct inode *cwd, const char *path, int depth) {
     char canon[PATH_MAX];
     if (vfs_normalize_path_locked(cwd, path, canon, sizeof(canon)) < 0) {
@@ -904,7 +924,9 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path, int dep
             return NULL;
         }
         struct inode *in = NULL;
-        if (mnt->ops->lookup(mnt, rel, &in) < 0 || !in) {
+        int lrc = mnt->ops->lookup(mnt, rel, &in);
+        if (lrc < 0 || !in) {
+            note_resolve_err_locked(lrc == -EACCES ? -EACCES : 0);
             return NULL;
         }
         in = attach_mount_inode_locked(mnt, rel, in);
@@ -930,6 +952,14 @@ static struct inode *resolve_locked(struct inode *cwd, const char *path, int dep
 
     struct inode *in = ramfs_resolve_canon(canon);
     in = inode_get_locked(in);
+    if (in) {
+        int src_ = search_ok_locked(in);
+        if (src_) {
+            note_resolve_err_locked(src_);
+            inode_put_locked(in);
+            return NULL;
+        }
+    }
     if (in && in->type == FT_LNK) {
         if (depth <= 0) {
             inode_put_locked(in);
@@ -979,8 +1009,11 @@ static struct inode *resolve_nofollow_locked(struct inode *cwd, const char *path
     if (mnt) {
         /* a mounted file system's lookup follows the links met before the
          * last name in its own walk, and gives that name for what it is */
-        if (mnt->ops && mnt->ops->lookup && mnt->ops->lookup(mnt, rel, &in) == 0) {
+        int lrc = (mnt->ops && mnt->ops->lookup) ? mnt->ops->lookup(mnt, rel, &in) : -ENOENT;
+        if (lrc == 0) {
             in = attach_mount_inode_locked(mnt, rel, in);
+        } else {
+            note_resolve_err_locked(lrc == -EACCES ? -EACCES : 0);
         }
     } else if (strcmp(canon, "/") == 0) {
         in = inode_get_locked(root_inode);
@@ -991,6 +1024,12 @@ static struct inode *resolve_nofollow_locked(struct inode *cwd, const char *path
             struct inode *child = find_child(parent, leaf);
             if (child) {
                 in = inode_get_locked(child);
+                int src_ = search_ok_locked(in);
+                if (src_) {
+                    note_resolve_err_locked(src_);
+                    inode_put_locked(in);
+                    in = NULL;
+                }
             }
         }
     }
@@ -1002,6 +1041,176 @@ struct inode *fs_resolve_nofollow(struct inode *cwd, const char *path) {
     struct inode *in = resolve_nofollow_locked(cwd, path);
     release_sleep(&fs_lock);
     return in;
+}
+
+/* --- Who may --- */
+
+/* May the one whose files are FSUID's and whose group is FSGID do MASK of a
+ * file of MODE, owned by UID and in group GID: ROOT, an effective user of 0,
+ * reads and writes anything and runs what some bit lets run; another is
+ * answered by the bits of its class alone, the owner's where its user is the
+ * owner, else the group's where its group is the file's, else the others'. */
+int fs_may_access_bits(uint32_t mode, uint32_t uid, uint32_t gid, uint32_t mask, uint32_t fsuid,
+                       uint32_t fsgid, bool root) {
+    if (mask == 0U) {
+        return 0;
+    }
+    uint32_t bits;
+    if (root) {
+        if ((mask & MAY_EXEC) && (mode & 0111U) == 0U) {
+            return -EACCES;
+        }
+        return 0;
+    }
+    if (uid == fsuid) {
+        bits = (mode >> 6) & 7U;
+    } else if (gid == fsgid) {
+        bits = (mode >> 3) & 7U;
+    } else {
+        bits = mode & 7U;
+    }
+    uint32_t want = ((mask & MAY_READ) ? 4U : 0U) | ((mask & MAY_WRITE) ? 2U : 0U) |
+                    ((mask & MAY_EXEC) ? 1U : 0U);
+    return (bits & want) == want ? 0 : -EACCES;
+}
+
+/* The identity the thread that asks has for files, and whether it is root;
+ * where there is no thread, the kernel's own, which is root's */
+void fs_caller_identity(uint32_t *fsuid, uint32_t *fsgid, bool *root) {
+    struct proc *p = proc_current();
+    if (p) {
+        *fsuid = p->fsuid;
+        *fsgid = p->fsgid;
+        *root = proc_is_root(p);
+    } else {
+        *fsuid = 0;
+        *fsgid = 0;
+        *root = true;
+    }
+}
+
+int fs_may_access(struct inode *in, uint32_t mask) {
+    uint32_t fsuid, fsgid;
+    bool root;
+    fs_caller_identity(&fsuid, &fsgid, &root);
+    return fs_may_access_bits(in->mode, in->uid, in->gid, mask, fsuid, fsgid, root);
+}
+
+/* May the thread that asks search a directory of MODE, owned by UID and in
+ * group GID, that the walk of a filesystem goes through */
+int fs_may_search(uint32_t mode, uint32_t uid, uint32_t gid) {
+    uint32_t fsuid, fsgid;
+    bool root;
+    fs_caller_identity(&fsuid, &fsgid, &root);
+    return fs_may_access_bits(mode, uid, gid, MAY_EXEC, fsuid, fsgid, root);
+}
+
+/* May the thread that asks have walked the tree in RAM to IN: every directory
+ * above it lets itself be searched.  A mounted filesystem asks the same of
+ * every directory its own walk goes through.  (fs_lock held.) */
+static int search_ok_locked(struct inode *in) {
+    if (in->mount) {
+        return 0;
+    }
+    for (struct inode *d = in->parent; d && d != in; d = d->parent) {
+        int rc = fs_may_access(d, MAY_EXEC);
+        if (rc) {
+            return rc;
+        }
+        if (d == d->parent) {
+            break;
+        }
+    }
+    return 0;
+}
+
+/* The directory CANON's last name is in, with that name copied to LEAF: the
+ * path up to its last slash, resolved; the root for a name of the root.  A
+ * reference, which the caller puts back; NULL where there is no such
+ * directory or the leaf does not fit.  (fs_lock held.) */
+static struct inode *parent_of_canon_locked(const char *canon, char *leaf, size_t leafsz) {
+    const char *last = NULL;
+    for (const char *q = canon; *q; q++) {
+        if (*q == '/') {
+            last = q;
+        }
+    }
+    if (!last) {
+        return NULL;
+    }
+    size_t len = strlen(last + 1);
+    if (len == 0 || len >= leafsz) {
+        return NULL;
+    }
+    memcpy(leaf, last + 1, len + 1U);
+    char up[PATH_MAX];
+    size_t plen = (size_t)(last - canon);
+    if (plen == 0) {
+        plen = 1;   /* a name of the root: its directory is the root */
+    }
+    if (plen >= sizeof(up)) {
+        return NULL;
+    }
+    memcpy(up, canon, plen);
+    up[plen] = '\0';
+    struct inode *parent = resolve_locked(root_inode, up, SYMLINK_MAX_DEPTH);
+    if (parent && parent->type != FT_DIR) {
+        inode_put_locked(parent);
+        return NULL;
+    }
+    return parent;
+}
+
+/* May the thread that ask write in the directory CANON's last name is in,
+ * which it has searched: what making a name there asks.  (fs_lock held.) */
+static int may_make_in_locked(const char *canon) {
+    char leaf[NAME_MAX];
+    struct inode *parent = parent_of_canon_locked(canon, leaf, sizeof(leaf));
+    if (!parent) {
+        return -ENOENT;
+    }
+    int rc = fs_may_access(parent, MAY_WRITE);
+    inode_put_locked(parent);
+    return rc;
+}
+
+/* May the thread that asks take the name of FILE away from DIR: where DIR
+ * has the sticky bit, only the owner of the file, the owner of the directory
+ * and root may, as in /tmp.  (fs_lock held.) */
+static int may_take_name_locked(struct inode *dir, struct inode *file) {
+    if (!(dir->mode & S_ISVTX)) {
+        return 0;
+    }
+    struct proc *p = proc_current();
+    if (!p) {
+        return 0;
+    }
+    if (proc_is_root(p) || p->fsuid == file->uid || p->fsuid == dir->uid) {
+        return 0;
+    }
+    return -EPERM;
+}
+
+/* May the thread that asks have IN open as FLAGS say: a read for O_RDONLY, a
+ * write for O_WRONLY, both for O_RDWR; a directory is read, and a link is
+ * gone through, not opened.  (fs_lock held.) */
+static int open_may_locked(struct inode *in, uint32_t flags) {
+    if (in->type == FT_LNK) {
+        return 0;
+    }
+    uint32_t acc = flags & O_ACCMODE;
+    uint32_t mask = (acc == O_WRONLY) ? MAY_WRITE : (acc == O_RDWR) ? (MAY_READ | MAY_WRITE) : MAY_READ;
+    return fs_may_access(in, mask);
+}
+
+/* May the thread that asks change the bits, the owner or the time of IN: its
+ * owner, or root.  (fs_lock held.) */
+static int may_own_locked(struct inode *in) {
+    struct proc *p = proc_current();
+    if (!p) {
+        return 0;
+    }
+    return (proc_is_root(p) || p->fsuid == in->uid) ? 0 : -EPERM;
 }
 
 /* What a symlink holds, its target: what readlink tells of it.  Returns the
@@ -1596,6 +1805,12 @@ void fs_init(const void *initrd_start, size_t initrd_size) {
 
     if (initrd_start && initrd_size >= 512) {
         unpack_initrd((const uint8_t *)initrd_start, initrd_size);
+    /* /tmp is everyone's to write in, and keeps each name for its owner: the
+     * archive gives the directory its own bits, as it does every directory */
+    struct inode *tmp_dir = find_child(root_inode, "tmp");
+    if (tmp_dir) {
+        tmp_dir->mode = 01777;
+    }
     }
 }
 
@@ -1838,6 +2053,12 @@ static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t 
         if (mnt->ops && mnt->ops->lookup) {
             rc = mnt->ops->lookup(mnt, rel, &in);
         }
+        if (rc == -EACCES) {
+            /* a directory of the way does not let itself be searched */
+            release_sleep(&fs_lock);
+            if (err_out) *err_out = rc;
+            return NULL;
+        }
         if (rc < 0 || !in) {
             if (!(flags & O_CREAT)) {
                 release_sleep(&fs_lock);
@@ -1847,6 +2068,12 @@ static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t 
             if (!mnt->ops || !mnt->ops->create) {
                 release_sleep(&fs_lock);
                 if (err_out) *err_out = vfs_readonly_err(mnt);
+                return NULL;
+            }
+            rc = may_make_in_locked(canon);
+            if (rc) {
+                release_sleep(&fs_lock);
+                if (err_out) *err_out = rc;
                 return NULL;
             }
             rc = mnt->ops->create(mnt, rel, FT_FILE, mode, &in);
@@ -1878,6 +2105,13 @@ static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t 
              * disk, on another, or in the tree in RAM; and it is not made */
             return fs_open_depth(root_inode, through, flags & ~(O_CREAT | O_EXCL), mode, err_out,
                                  depth - 1);
+        }
+        int amay = open_may_locked(in, flags);
+        if (amay) {
+            inode_put_locked(in);
+            release_sleep(&fs_lock);
+            if (err_out) *err_out = amay;
+            return NULL;
         }
         if (in->type == FT_DIR && acc != O_RDONLY) {
             inode_put_locked(in);
@@ -1915,6 +2149,15 @@ static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t 
                 if (err_out) *err_out = -ENOENT;
                 return NULL;
             }
+            int pmay = search_ok_locked(parent);
+            if (pmay == 0) {
+                pmay = fs_may_access(parent, MAY_WRITE);
+            }
+            if (pmay) {
+                release_sleep(&fs_lock);
+                if (err_out) *err_out = pmay;
+                return NULL;
+            }
             if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
                 release_sleep(&fs_lock);
                 if (err_out) *err_out = -EINVAL;
@@ -1930,6 +2173,16 @@ static struct file *fs_open_depth(struct inode *cwd, const char *path, uint32_t 
             in = made;
         }
         inode_get_locked(in);
+        int smay = search_ok_locked(in);
+        if (smay == 0) {
+            smay = open_may_locked(in, flags);
+        }
+        if (smay) {
+            inode_put_locked(in);
+            release_sleep(&fs_lock);
+            if (err_out) *err_out = smay;
+            return NULL;
+        }
 
         if (in->type == FT_LNK) {
             in = open_follow_locked(in, canon, flags, err_out);
@@ -2447,6 +2700,11 @@ static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_
             release_sleep(&fs_lock);
             return -EEXIST;
         }
+        int amay = may_make_in_locked(canon);
+        if (amay) {
+            release_sleep(&fs_lock);
+            return amay;
+        }
         if (!mnt->ops || !mnt->ops->create) {
             release_sleep(&fs_lock);
             return vfs_readonly_err(mnt);
@@ -2467,6 +2725,14 @@ static int make_node(struct inode *cwd, const char *path, uint32_t type, uint32_
     if (!parent || parent->type != FT_DIR) {
         release_sleep(&fs_lock);
         return -ENOENT;
+    }
+    int ramay = search_ok_locked(parent);
+    if (ramay == 0) {
+        ramay = fs_may_access(parent, MAY_WRITE);
+    }
+    if (ramay) {
+        release_sleep(&fs_lock);
+        return ramay;
     }
     if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
         release_sleep(&fs_lock);
@@ -2507,10 +2773,13 @@ int fs_mknod(struct inode *cwd, const char *path, uint32_t mode, uint64_t dev) {
 }
 
 /* chmod(2) and utime(2): the file's permission bits, and the time of its
- * last modification, set.  The bits are recorded and told and not enforced:
- * every process runs as the one user the system has.  A symlink is followed
- * to the file it names, as chmod does */
+ * last modification, set by the owner of the file or by root.  A symlink is
+ * followed to the file it names, as chmod does */
 static int inode_chmod_locked(struct inode *in, uint32_t mode) {
+    int rc = may_own_locked(in);
+    if (rc) {
+        return rc;
+    }
     in->mode = mode & 07777;
     if (in->mount && in->mount->ops && in->mount->ops->chmod) {
         return in->mount->ops->chmod(in, in->mode);
@@ -2519,6 +2788,10 @@ static int inode_chmod_locked(struct inode *in, uint32_t mode) {
 }
 
 static int inode_utime_locked(struct inode *in, uint64_t mtime_ns) {
+    int rc = may_own_locked(in);
+    if (rc) {
+        return rc;
+    }
     in->mtime_ns = mtime_ns;
     if (in->mount && in->mount->ops && in->mount->ops->utime) {
         return in->mount->ops->utime(in, mtime_ns);
@@ -2535,6 +2808,84 @@ int fs_chmod(struct inode *cwd, const char *path, uint32_t mode) {
     }
     int rc = inode_chmod_locked(in, mode);
     inode_put_locked(in);
+    release_sleep(&fs_lock);
+    return rc;
+}
+
+/* chown: the owner and the group, either of -1 kept as it was.  Root may
+ * name anyone; the owner may keep the owner and name for the group its own;
+ * a filesystem that keeps no owner says so, -EPERM, as chmod does nowhere */
+static int inode_chown_locked(struct inode *in, uint32_t uid, uint32_t gid) {
+    struct proc *p = proc_current();
+    if (p && !proc_is_root(p)) {
+        bool owner = (p->fsuid == in->uid);
+        bool ok = owner && (uid == (uint32_t)-1 || uid == in->uid) &&
+                  (gid == (uint32_t)-1 || gid == p->fsgid || gid == p->egid);
+        if (!ok) {
+            return -EPERM;
+        }
+    }
+    if (in->mount) {
+        if (!in->mount->ops || !in->mount->ops->chown) {
+            return -EPERM;
+        }
+        return in->mount->ops->chown(in, uid, gid);
+    }
+    /* The tree in RAM keeps the owner in the kernel's inode, and does with
+     * the bits what the disk does: a change of the owner takes the
+     * set-user-id bit away and one of the group the set-group-id bit */
+    if (uid != (uint32_t)-1) {
+        if (in->uid != uid) {
+            in->mode &= ~S_ISUID;
+        }
+        in->uid = uid;
+    }
+    if (gid != (uint32_t)-1) {
+        if (in->gid != gid) {
+            in->mode &= ~S_ISGID;
+        }
+        in->gid = gid;
+    }
+    return 0;
+}
+
+/* lchown, and fchownat with AT_SYMLINK_NOFOLLOW: the path to the last name
+ * is taken as any path is, and the last name for what it is, a link
+ * included.  GNU tar asks so of every file it unpacks as root, a directory
+ * and a plain file among them, and a build that unpacks a tarball stopped
+ * at the first of them while this answered EOPNOTSUPP. */
+int fs_lchown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid) {
+    acquire_sleep(&fs_lock);
+    struct inode *in = resolve_nofollow_locked(cwd, path);
+    if (!in) {
+        release_sleep(&fs_lock);
+        return -ENOENT;
+    }
+    int rc = inode_chown_locked(in, uid, gid);
+    inode_put_locked(in);
+    release_sleep(&fs_lock);
+    return rc;
+}
+
+int fs_chown(struct inode *cwd, const char *path, uint32_t uid, uint32_t gid) {
+    acquire_sleep(&fs_lock);
+    struct inode *in = resolve_locked(cwd, path, SYMLINK_MAX_DEPTH);
+    if (!in) {
+        release_sleep(&fs_lock);
+        return -ENOENT;
+    }
+    int rc = inode_chown_locked(in, uid, gid);
+    inode_put_locked(in);
+    release_sleep(&fs_lock);
+    return rc;
+}
+
+int fs_fchown(struct file *f, uint32_t uid, uint32_t gid) {
+    if (!f || !f->inode) {
+        return -EINVAL;
+    }
+    acquire_sleep(&fs_lock);
+    int rc = inode_chown_locked(f->inode, uid, gid);
     release_sleep(&fs_lock);
     return rc;
 }
@@ -2582,6 +2933,23 @@ int fs_unlink(struct inode *cwd, const char *path) {
         return -EINVAL;
     }
 
+    char uleaf[NAME_MAX];
+    struct inode *uparent = parent_of_canon_locked(canon, uleaf, sizeof(uleaf));
+    if (uparent) {
+        struct inode *file = resolve_nofollow_locked(cwd, path);
+        int amay = fs_may_access(uparent, MAY_WRITE);
+        if (amay == 0 && file) {
+            amay = may_take_name_locked(uparent, file);
+        }
+        if (file) {
+            inode_put_locked(file);
+        }
+        inode_put_locked(uparent);
+        if (amay) {
+            release_sleep(&fs_lock);
+            return amay;
+        }
+    }
     const char *rel = "";
     struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
@@ -2719,6 +3087,11 @@ int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
         release_sleep(&fs_lock);
         return -EINVAL;
     }
+    int amay = may_make_in_locked(canon);
+    if (amay) {
+        release_sleep(&fs_lock);
+        return amay;
+    }
     const char *rel = "";
     struct vfs_mount *mnt = fs_mount_of(canon, &rel);
     if (mnt) {
@@ -2743,6 +3116,11 @@ int fs_symlink(struct inode *cwd, const char *target, const char *linkpath) {
         return rc;
     }
 
+    int ramay = may_make_in_locked(canon);
+    if (ramay) {
+        release_sleep(&fs_lock);
+        return ramay;
+    }
     char leaf[NAME_MAX];
     struct inode *parent = ramfs_resolve_parent_canon(canon, leaf);
     if (!parent || parent->type != FT_DIR) {
@@ -2785,6 +3163,11 @@ int fs_truncate_inode(struct inode *in, uint32_t size) {
         return -EINVAL;
     }
     acquire_sleep(&fs_lock);
+    int amay = fs_may_access(in, MAY_WRITE);
+    if (amay) {
+        release_sleep(&fs_lock);
+        return amay;
+    }
     if (in->mount) {
         if (!in->mount->ops || !in->mount->ops->truncate) {
             int rc = vfs_readonly_err(in->mount);
@@ -2846,6 +3229,12 @@ int fs_link(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
         release_sleep(&fs_lock);
         return -EPERM; /* the root of a mount is not linked */
     }
+    int amay = may_make_in_locked(canon_new);
+    if (amay) {
+        inode_put_locked(src);
+        release_sleep(&fs_lock);
+        return amay;
+    }
     if (!mnt_new || !mnt_new->ops || !mnt_new->ops->link) {
         int rc = mnt_new ? vfs_readonly_err(mnt_new) : -EPERM;
         inode_put_locked(src);
@@ -2870,6 +3259,42 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
         vfs_normalize_path_locked(cwd_new, newpath, canon_new, sizeof(canon_new)) < 0) {
         release_sleep(&fs_lock);
         return -EINVAL;
+    }
+
+    char leaf_old[NAME_MAX];
+    char leaf_new[NAME_MAX];
+    struct inode *dir_old = parent_of_canon_locked(canon_old, leaf_old, sizeof(leaf_old));
+    struct inode *dir_new = parent_of_canon_locked(canon_new, leaf_new, sizeof(leaf_new));
+    int amay = 0;
+    if (dir_old && dir_new) {
+        struct inode *moved = resolve_nofollow_locked(cwd_old, oldpath);
+        struct inode *there = resolve_nofollow_locked(cwd_new, newpath);
+        amay = fs_may_access(dir_old, MAY_WRITE);
+        if (amay == 0) {
+            amay = fs_may_access(dir_new, MAY_WRITE);
+        }
+        if (!amay && moved) {
+            amay = may_take_name_locked(dir_old, moved);
+        }
+        if (!amay && there) {
+            amay = may_take_name_locked(dir_new, there);
+        }
+        if (moved) {
+            inode_put_locked(moved);
+        }
+        if (there) {
+            inode_put_locked(there);
+        }
+    }
+    if (dir_old) {
+        inode_put_locked(dir_old);
+    }
+    if (dir_new) {
+        inode_put_locked(dir_new);
+    }
+    if (amay) {
+        release_sleep(&fs_lock);
+        return amay;
     }
 
     const char *rel_old = "";
@@ -2897,8 +3322,6 @@ int fs_rename(struct inode *cwd_old, const char *oldpath, struct inode *cwd_new,
         return rc;
     }
 
-    char leaf_old[NAME_MAX];
-    char leaf_new[NAME_MAX];
     struct inode *parent_old = ramfs_resolve_parent_canon(canon_old, leaf_old);
     struct inode *parent_new = ramfs_resolve_parent_canon(canon_new, leaf_new);
     if (!parent_old || !parent_new || parent_old->type != FT_DIR ||

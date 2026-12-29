@@ -1263,6 +1263,12 @@ static int ext2_walk_from_u(const struct ext2_fs *fs, uint32_t start, const char
         if ((cur_di.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) {
             return -ENOTDIR;
         }
+        /* a directory of the way lets itself be searched, by its bits and
+         * its owner, by the thread that asked for the path */
+        rc = fs_may_search((uint32_t)cur_di.i_mode, (uint32_t)cur_di.i_uid, (uint32_t)cur_di.i_gid);
+        if (rc < 0) {
+            return rc;
+        }
 
         uint32_t next_ino = 0;
         rc = ext2_dir_find_u(fs, &cur_di, name, len, &next_ino);
@@ -1387,6 +1393,8 @@ static struct inode *ext2_make_vfs_inode(struct vfs_mount *mnt, struct ext2_fs *
      * second of its last change (the filesystem has no finer time) */
     in->mode      = (uint32_t)di->i_mode & 07777U;
     in->mtime_ns  = (uint64_t)di->i_mtime * 1000000000UL;
+    in->uid       = di->i_uid;
+    in->gid       = di->i_gid;
 
     const char *base = "disk";
     if (relpath && relpath[0] != '\0') {
@@ -1472,6 +1480,13 @@ static int ext2_create_l(struct vfs_mount *mnt, const char *relpath, uint32_t ty
      * now for the times the filesystem keeps, to the second */
     uint32_t bits = mode & 07777U;
     uint32_t now = (uint32_t)timer_walltime_s();
+    /* the one who makes it owns it: the disk keeps sixteen bits of an id,
+     * and the calls that change an identity give none above that */
+    uint32_t fsuid, fsgid;
+    bool root;
+    fs_caller_identity(&fsuid, &fsgid, &root);
+    new_di.i_uid = (uint16_t)fsuid;
+    new_di.i_gid = (uint16_t)fsgid;
     new_di.i_atime = now;
     new_di.i_ctime = now;
     new_di.i_mtime = now;
@@ -2309,6 +2324,42 @@ static int ext2_chmod_l(struct inode *in, uint32_t mode) {
     return ext2_write_inode_u(fs, in->ino, &di, false);
 }
 
+/* chown: the owner of the file on the disk, and its group; a change of the
+ * owner takes the set-user-id bit away and one of the group the set-group-id
+ * bit, as Linux does, so that a file made a way in is not made another's */
+static int ext2_chown_l(struct inode *in, uint32_t uid, uint32_t gid) {
+    struct ext2_fs *fs = (struct ext2_fs *)in->fs_priv;
+    struct ext2_inode di;
+    int rc = ext2_read_inode_u(fs, in->ino, &di);
+    if (rc < 0) {
+        return rc;
+    }
+    if (uid != (uint32_t)-1 && (uint32_t)di.i_uid != uid) {
+        di.i_mode = (uint16_t)(di.i_mode & (uint16_t)~06000U);
+    }
+    if (gid != (uint32_t)-1 && (uint32_t)di.i_gid != gid) {
+        di.i_mode = (uint16_t)(di.i_mode & (uint16_t)~02000U);
+    }
+    if (uid != (uint32_t)-1) {
+        di.i_uid = (uint16_t)uid;
+    }
+    if (gid != (uint32_t)-1) {
+        di.i_gid = (uint16_t)gid;
+    }
+    rc = ext2_write_inode_u(fs, in->ino, &di, false);
+    if (rc < 0) {
+        return rc;
+    }
+    if (uid != (uint32_t)-1) {
+        in->uid = uid;
+    }
+    if (gid != (uint32_t)-1) {
+        in->gid = gid;
+    }
+    in->mode = (uint32_t)di.i_mode & 07777U;
+    return 0;
+}
+
 static int ext2_utime_l(struct inode *in, uint64_t mtime_ns) {
     struct ext2_fs *fs = (struct ext2_fs *)in->fs_priv;
     struct ext2_inode di;
@@ -2465,6 +2516,13 @@ static int ext2_utime(struct inode *in, uint64_t mtime_ns) {
     return rc;
 }
 
+static int ext2_chown(struct inode *in, uint32_t uid, uint32_t gid) {
+    acquire_sleep(&ext2_io_lock);
+    int rc = ext2_chown_l(in, uid, gid);
+    release_sleep(&ext2_io_lock);
+    return rc;
+}
+
 static int ext2_symlink(struct vfs_mount *mnt, const char *relpath, const char *target,
                         struct inode **out) {
     acquire_sleep(&ext2_io_lock);
@@ -2549,6 +2607,7 @@ static const struct vfs_ops ext2_ops = {
     .stat     = ext2_stat,
     .chmod    = ext2_chmod,
     .utime    = ext2_utime,
+    .chown    = ext2_chown,
     .release  = ext2_release,
     .discard  = ext2_discard,
 };

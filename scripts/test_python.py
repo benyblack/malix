@@ -251,6 +251,7 @@ def build_python_disk(disk_path: str) -> None:
             src = f"/bin/{f}"
             assert os.path.exists(src), f"{src} not installed in container"
             shutil.copyfile(src, os.path.join(tmp, "bin", f))
+            shutil.copymode(src, os.path.join(tmp, "bin", f))   # a program keeps its x bit
         for lib in ("libc.so.6", "libm.so.6"):
             shutil.copyfile(f"/lib/aarch64-linux-gnu/{lib}",
                             os.path.join(tmp, "lib/aarch64-linux-gnu", lib))
@@ -262,6 +263,7 @@ def build_python_disk(disk_path: str) -> None:
             shutil.copyfile(real, os.path.join(tmp, "lib/aarch64-linux-gnu", lib))
 
         shutil.copyfile(pybin, os.path.join(tmp, "usr/bin/python3.13"))
+        shutil.copymode(pybin, os.path.join(tmp, "usr/bin/python3.13"))
         os.chmod(os.path.join(tmp, "usr/bin/python3.13"), 0o755)
         shutil.copytree(pylib, os.path.join(tmp, "usr/lib/python3.13"), dirs_exist_ok=True)
 

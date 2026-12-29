@@ -344,11 +344,15 @@ def main() -> int:
         for i in range(1, 4):
             sess.run_cmd(f"echo '#!/tmp/s{i + 1}' > /tmp/s{i}", [])
         sess.run_cmd("echo '#!/bin/echo' > /tmp/s4", [])
+        # The bits are enforced now: a file echo made is 0644, and is run once
+        # chmod lets it be
+        sess.run_cmd("chmod +x /tmp/s1 /tmp/s2 /tmp/s3 /tmp/s4", [])
         sess.run_cmd("/tmp/s1", ["/tmp/s4 /tmp/s3 /tmp/s2 /tmp/s1"])
         print("[pass] a script four interpreters deep runs, the scripts its arguments")
         for i in range(1, 5):
             sess.run_cmd(f"echo '#!/tmp/t{i + 1}' > /tmp/t{i}", [])
         sess.run_cmd("echo '#!/bin/echo' > /tmp/t5", [])
+        sess.run_cmd("chmod +x /tmp/t1 /tmp/t2 /tmp/t3 /tmp/t4 /tmp/t5", [])
         deep_out = sess.run_cmd("/tmp/t1", ["cannot execute"])
         assert "/tmp/t5" not in deep_out, f"a chain five scripts deep ran:\n{deep_out}"
         sess.run_cmd("echo alive", ["alive"])

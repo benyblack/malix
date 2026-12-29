@@ -54,6 +54,26 @@
 #define LNR_FCHOWN          55
 #define LNR_FCHMOD          52
 #define LNR_FCHMODAT        53
+#define LNR_SETREGID        143
+#define LNR_SETGID          144
+#define LNR_SETREUID        145
+#define LNR_SETUID          146
+#define LNR_SETRESUID       147
+#define LNR_GETRESUID       148
+#define LNR_SETRESGID       149
+#define LNR_GETRESGID       150
+#define LNR_SETFSUID        151
+#define LNR_SETFSGID        152
+#define LNR_GETGROUPS       158
+#define LNR_SETGROUPS       159
+#define LNR_TIMER_CREATE    107
+#define LNR_TIMER_SETTIME   110
+#define LNR_TIMER_GETTIME   108
+#define LNR_TIMER_GETOVERRUN 109
+#define LNR_TIMER_DELETE    111
+#define LNR_RT_SIGTIMEDWAIT 137
+#define LNR_RT_SIGQUEUEINFO 138
+#define LNR_RT_TGSIGQUEUEINFO 240
 #define LNR_TRUNCATE        45
 #define LNR_FTRUNCATE       46
 #define LNR_OPENAT          56
@@ -504,8 +524,10 @@ static uint32_t linux_file_kind(uint32_t type) {
  * and a directory two, as the tree in RAM has them. */
 static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t ino,
                                 uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
-                                uint16_t dev_major, uint16_t dev_minor) {
+                                uint16_t dev_major, uint16_t dev_minor, uint32_t uid, uint32_t gid) {
     memset(lst, 0, sizeof(*lst));
+    lst->st_uid     = uid;
+    lst->st_gid     = gid;
     lst->st_dev     = 1;
     lst->st_ino     = ino ? ino : 1;
     lst->st_nlink   = nlink ? nlink : ((type == FT_DIR) ? 2U : 1U);
@@ -538,8 +560,10 @@ static void fill_linux_stat_dev(struct linux_stat *lst, uint32_t type, uint32_t 
 
 static void fill_linux_statx_dev(struct linux_statx *sx, uint32_t type, uint32_t ino,
                                  uint32_t size, uint32_t nlink, uint32_t mode, uint64_t mtime_ns,
-                                 uint16_t dev_major, uint16_t dev_minor) {
+                                 uint16_t dev_major, uint16_t dev_minor, uint32_t uid, uint32_t gid) {
     memset(sx, 0, sizeof(*sx));
+    sx->stx_uid = uid;
+    sx->stx_gid = gid;
     uint32_t kind = linux_file_kind(type);
     sx->stx_mask            = STATX_BASIC_STATS | STATX_BTIME;
     sx->stx_blksize         = PAGE_SIZE;
@@ -588,7 +612,8 @@ static void stat_of_file(struct linux_stat *lst, const struct file *f) {
                         in ? in->nlink : 0,
                         in ? in->mode : linux_anon_bits(f->type),
                         in ? in->mtime_ns : timer_walltime_ns(),
-                        in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
+                        in ? in->rdev_major : 0, in ? in->rdev_minor : 0,
+                        in ? in->uid : 0, in ? in->gid : 0);
 }
 
 static void statx_of_file(struct linux_statx *sx, const struct file *f) {
@@ -597,7 +622,8 @@ static void statx_of_file(struct linux_statx *sx, const struct file *f) {
                          in ? in->nlink : 0,
                          in ? in->mode : linux_anon_bits(f->type),
                          in ? in->mtime_ns : timer_walltime_ns(),
-                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0);
+                         in ? in->rdev_major : 0, in ? in->rdev_minor : 0,
+                         in ? in->uid : 0, in ? in->gid : 0);
 }
 
 static void ts_monotonic(struct linux_timespec *ts) {
@@ -710,6 +736,195 @@ static int64_t do_setitimer(struct proc *p, int which, uint64_t new_va, uint64_t
         }
     }
     return 0;
+}
+
+/* A time in nanoseconds as Linux's timespec, or of a clock's now */
+static uint64_t ts_ns(const struct linux_timespec *ts) {
+    return (uint64_t)(ts->tv_sec > 0 ? ts->tv_sec : 0) * 1000000000UL +
+           (uint64_t)(ts->tv_nsec > 0 ? ts->tv_nsec : 0);
+}
+
+static void ts_of_ns(struct linux_timespec *ts, uint64_t ns) {
+    ts->tv_sec = (int64_t)(ns / 1000000000UL);
+    ts->tv_nsec = (int64_t)(ns % 1000000000UL);
+}
+
+/* --- The timers of POSIX, and signals with something said of them ---
+ *
+ * struct sigevent, as glibc lays it out: the value the signal carries, the
+ * signal, the way of telling, and for SIGEV_THREAD_ID the thread.  The id
+ * of a timer is an int to the kernel, as it is to Linux. */
+struct linux_sigevent {
+    uint64_t value;
+    int32_t  signo;
+    int32_t  notify;
+    int32_t  tid;
+};
+
+/* struct itimerspec: the again, then the time to the first */
+struct linux_itimerspec {
+    struct linux_timespec it_interval;
+    struct linux_timespec it_value;
+};
+
+static int64_t do_timer_create(struct proc *p, int clock, uint64_t ev_va, uint64_t id_va) {
+    struct linux_sigevent ev;
+    memset(&ev, 0, sizeof(ev));
+    if (id_va == 0) {
+        return -EINVAL;
+    }
+    if (ev_va == 0) {
+        /* no event named: SIGEV_SIGNAL, SIGALRM and no value, as Linux has it */
+        ev.signo = SIGALRM;
+    } else if (copy_from_user(p, &ev, ev_va, 16) < 0) {
+        return -EFAULT;
+    }
+    if (ev.notify == 4 && copy_from_user(p, &ev.tid, ev_va + 16, 4) < 0) {
+        return -EFAULT;
+    }
+    int id;
+    int rc = proc_timer_create(p, clock, ev.signo, ev.notify, ev.value, ev.tid, &id);
+    if (rc) {
+        return rc;
+    }
+    int32_t told = (int32_t)id;
+    return copy_to_user(p, id_va, &told, sizeof(told)) < 0 ? -EFAULT : 0;
+}
+
+static int64_t do_timer_settime(struct proc *p, int id, uint64_t flags, uint64_t new_va,
+                                uint64_t old_va) {
+    struct linux_itimerspec nu;
+    if (new_va == 0) {
+        return -EINVAL;
+    }
+    if (copy_from_user(p, &nu, new_va, sizeof(nu)) < 0) {
+        return -EFAULT;
+    }
+    if (nu.it_interval.tv_sec < 0 || nu.it_value.tv_sec < 0 ||
+        nu.it_interval.tv_nsec < 0 || nu.it_interval.tv_nsec >= 1000000000L ||
+        nu.it_value.tv_nsec < 0 || nu.it_value.tv_nsec >= 1000000000L) {
+        return -EINVAL;
+    }
+    if (flags & ~1ULL) {   /* TIF_ABSTIME alone is a flag of Linux's */
+        return -EINVAL;
+    }
+    uint64_t old_value_ns, old_iv_ns;
+    int rc = proc_timer_settime(p, id, ts_ns(&nu.it_value), ts_ns(&nu.it_interval),
+                                (flags & 1ULL) != 0ULL, &old_value_ns, &old_iv_ns);
+    if (rc) {
+        return rc;
+    }
+    if (old_va) {
+        struct linux_itimerspec old;
+        ts_of_ns(&old.it_interval, old_iv_ns);
+        ts_of_ns(&old.it_value, old_value_ns);
+        if (copy_to_user(p, old_va, &old, sizeof(old)) < 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
+}
+
+static int64_t do_timer_gettime(struct proc *p, int id, uint64_t cur_va) {
+    if (cur_va == 0) {
+        return -EINVAL;
+    }
+    uint64_t value_ns, iv_ns;
+    int rc = proc_timer_gettime(p, id, &value_ns, &iv_ns);
+    if (rc) {
+        return rc;
+    }
+    struct linux_itimerspec cur;
+    ts_of_ns(&cur.it_interval, iv_ns);
+    ts_of_ns(&cur.it_value, value_ns);
+    return copy_to_user(p, cur_va, &cur, sizeof(cur)) < 0 ? -EFAULT : 0;
+}
+
+/* What a note of a signal says, as siginfo tells it */
+static void siginfo_of_note(struct linux_siginfo_k *si, int sig, const struct sig_note *note) {
+    memset(si, 0, sizeof(*si));
+    si->si_signo = sig;
+    si->si_errno = 0;
+    si->si_code = SI_KERNEL;
+    if (note && note->code == SI_QUEUE) {
+        si->si_code = SI_QUEUE;
+        si->_sifields.rt.pid = note->pid;
+        si->_sifields.rt.uid = (int32_t)note->uid;
+        si->_sifields.rt.value = note->value;
+    } else if (note && note->code == SI_TIMER) {
+        si->si_code = SI_TIMER;
+        si->_sifields.timer.id = (int32_t)note->timer_id;
+        si->_sifields.timer.overrun = note->overrun;
+        si->_sifields.timer.value = note->value;
+    }
+}
+
+static int64_t do_rt_sigtimedwait(struct proc *p, uint64_t set_va, uint64_t info_va,
+                                  uint64_t timeout_va, uint64_t size) {
+    uint64_t linux_set;
+    if (size != sizeof(linux_set)) {
+        return -EINVAL;
+    }
+    if (copy_from_user(p, &linux_set, set_va, sizeof(linux_set)) < 0) {
+        return -EFAULT;
+    }
+    uint64_t ticks = 0;
+    bool timed = false;
+    if (timeout_va) {
+        struct linux_timespec ts;
+        if (copy_from_user(p, &ts, timeout_va, sizeof(ts)) < 0) {
+            return -EFAULT;
+        }
+        if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L || ts.tv_sec < 0) {
+            return -EINVAL;
+        }
+        ticks = ns_to_ticks(ts_ns(&ts));
+        timed = true;
+    }
+    int sig;
+    struct sig_note note;
+    int rc = proc_sigtimedwait(p, sig_mask_from_linux(linux_set), ticks, timed, &sig, &note);
+    if (rc) {
+        return rc;
+    }
+    if (info_va) {
+        struct linux_siginfo_k si;
+        siginfo_of_note(&si, sig, note.code == SI_KERNEL ? NULL : &note);
+        if (copy_to_user(p, info_va, &si, sizeof(si)) < 0) {
+            return -EFAULT;
+        }
+    }
+    return sig;
+}
+
+/* rt_sigqueueinfo(tgid, sig, info) and rt_tgsigqueueinfo(tgid, tid, sig, info):
+ * a signal with what the sender says of it.  The signo of the info must be
+ * the signal, and its code none of the kernel's own */
+static int64_t do_sigqueueinfo(struct proc *p, pid_t tgid, pid_t tid, int sig, uint64_t info_va) {
+    struct linux_siginfo_k si;
+    if (info_va == 0) {
+        return -EINVAL;
+    }
+    if (copy_from_user(p, &si, info_va, sizeof(si)) < 0) {
+        return -EFAULT;
+    }
+    if (sig <= 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP) {
+        return -EINVAL;
+    }
+    if (si.si_signo != sig) {
+        return -EINVAL;
+    }
+    if (si.si_code < 0 && si.si_code != SI_QUEUE) {
+        return -EPERM;
+    }
+    struct sig_note note;
+    memset(&note, 0, sizeof(note));
+    note.sig = (uint8_t)sig;
+    note.code = si.si_code;
+    note.pid = p->tgid;
+    note.uid = p->uid;
+    note.value = si._sifields.rt.value;
+    return proc_sigqueueinfo(tgid, tid, sig, &note);
 }
 
 static int64_t do_nanosleep(struct proc *p, uint64_t req_va, uint64_t rem_va) {
@@ -1958,9 +2173,26 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         char path[PATH_MAX];
         if (!base) { ret = -EBADF; break; }
         if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
-        struct malix_stat st;
-        ret = fs_stat_path(base, path, &st);
-        /* Running as root: any existing file passes the mode check */
+        uint32_t how = (uint32_t)a2;
+        if ((how & ~7U) != 0U) { ret = -EINVAL; break; }
+        if (how == 0U) {
+            struct malix_stat st;
+            ret = fs_stat_path(base, path, &st);
+            break;
+        }
+        struct inode *in = fs_resolve(base, path);
+        if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
+        /* the bits are asked of the real identity, as access(2) does, or of
+         * the effective one where AT_EACCESS says so; and root is the one
+         * asked of: a set-user-id program is refused, by its real user, the
+         * files of root */
+        bool effective = (a3 & 0x200U) != 0U;
+        uint32_t ask_uid = effective ? p->euid : p->uid;
+        uint32_t mask = ((how & 4U) ? MAY_READ : 0U) | ((how & 2U) ? MAY_WRITE : 0U) |
+                        ((how & 1U) ? MAY_EXEC : 0U);
+        ret = fs_may_access_bits(in->mode, in->uid, in->gid, mask, ask_uid,
+                                 effective ? p->egid : p->gid, ask_uid == 0U);
+        fs_inode_put(in);
         break;
     }
 
@@ -1968,8 +2200,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         char path[PATH_MAX];
         if (copy_str_from_user(p, path, a0, sizeof(path)) < 0) { ret = -EFAULT; break; }
         struct inode *in = fs_resolve(proc_get_cwd(p), path);
-        if (!in) { ret = -ENOENT; break; }
+        if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
         if (in->type != FT_DIR) { fs_inode_put(in); ret = -ENOTDIR; break; }
+        ret = fs_may_access(in, MAY_EXEC);
+        if (ret) { fs_inode_put(in); break; }
         proc_set_cwd(p, in);
         ret = 0;
         break;
@@ -1984,6 +2218,10 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         struct inode *in = proc_get_file(p, fd)->inode;
         if (in->type != FT_DIR) {
             ret = -ENOTDIR;
+            break;
+        }
+        ret = fs_may_access(in, MAY_EXEC);
+        if (ret) {
             break;
         }
         struct inode *new_cwd = fs_inode_get(in);
@@ -2204,9 +2442,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             } else {
                 in = fs_resolve(base, path);
             }
-            if (!in) { ret = -ENOENT; break; }
+            if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
             fill_linux_stat_dev(&lst, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
-                                in->rdev_major, in->rdev_minor);
+                                in->rdev_major, in->rdev_minor, in->uid, in->gid);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a2, &lst, sizeof(lst)) < 0 ? -EFAULT : 0;
@@ -2239,9 +2477,9 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
             } else {
                 in = fs_resolve(base, path);
             }
-            if (!in) { ret = -ENOENT; break; }
+            if (!in) { ret = fs_resolve_err(p) ? fs_resolve_err(p) : -ENOENT; break; }
             fill_linux_statx_dev(&sx, in->type, in->ino, in->size, in->nlink, in->mode, in->mtime_ns,
-                                 in->rdev_major, in->rdev_minor);
+                                 in->rdev_major, in->rdev_minor, in->uid, in->gid);
             fs_inode_put(in);
         }
         ret = copy_to_user(p, a4, &sx, sizeof(sx)) < 0 ? -EFAULT : 0;
@@ -2413,12 +2651,30 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
     }
 
-    case LNR_FCHOWNAT:
-    case LNR_FCHOWN:
-        /* Single-user (root) system: an ownership change is accepted as a
-         * no-op */
-        ret = 0;
+    case LNR_FCHOWNAT: {
+        char path[PATH_MAX];
+        if (copy_str_from_user(p, path, a1, sizeof(path)) < 0) { ret = -EFAULT; break; }
+        uint32_t owner = (uint32_t)a2, group = (uint32_t)a3;
+        if (path[0] == '\0' && (a4 & LINUX_AT_EMPTY_PATH)) {
+            if ((int)a0 < 0 || (int)a0 >= NOFILE || !proc_get_file(p, (int)a0)) { ret = -EBADF; break; }
+            ret = fs_fchown(proc_get_file(p, (int)a0), owner, group);
+            break;
+        }
+        struct inode *base = dirfd_base(p, (int)a0);
+        if (!base) { ret = -EBADF; break; }
+        if (a4 & LINUX_AT_SYMLINK_NOFOLLOW) {
+            ret = fs_lchown(base, path, owner, group);   /* the last name for what it is, a link included */
+            break;
+        }
+        ret = fs_chown(base, path, owner, group);
         break;
+    }
+    case LNR_FCHOWN: {
+        int fd = (int)a0;
+        if (fd < 0 || fd >= NOFILE || !proc_get_file(p, fd)) { ret = -EBADF; break; }
+        ret = fs_fchown(proc_get_file(p, fd), (uint32_t)a1, (uint32_t)a2);
+        break;
+    }
 
     case LNR_FCHMOD: {
         /* fchmod(2): the permission bits of what the descriptor has open */
@@ -2713,6 +2969,50 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
 
     case LNR_NANOSLEEP:
         ret = do_nanosleep(p, a0, a1);
+        break;
+
+    case LNR_TIMER_CREATE:
+        /* timer_create(clockid, sigevent *, timer_t *) */
+        ret = do_timer_create(p, (int)a0, a1, a2);
+        break;
+
+    case LNR_TIMER_SETTIME:
+        /* timer_settime(timerid, flags, new, old): after the new value and
+         * again every new interval, in nanoseconds, and what was there told
+         * back; the value of the clock itself where TIF_ABSTIME is a flag */
+        ret = do_timer_settime(p, (int)a0, a1, a2, a3);
+        break;
+
+    case LNR_TIMER_GETTIME:
+        ret = do_timer_gettime(p, (int)a0, a1);
+        break;
+
+    case LNR_TIMER_GETOVERRUN: {
+        /* timer_getoverrun(timerid): the expiries that went without a signal */
+        int overrun;
+        ret = proc_timer_getoverrun(p, (int)a0, &overrun);
+        if (ret == 0) {
+            ret = overrun;
+        }
+        break;
+    }
+
+    case LNR_TIMER_DELETE:
+        ret = proc_timer_delete(p, (int)a0);
+        break;
+
+    case LNR_RT_SIGTIMEDWAIT:
+        /* rt_sigtimedwait(set, info, timeout, sigsetsize): takes a signal of
+         * the set, blocked or not, and says which and what it carries */
+        ret = do_rt_sigtimedwait(p, a0, a1, a2, a3);
+        break;
+
+    case LNR_RT_SIGQUEUEINFO:
+        ret = do_sigqueueinfo(p, (pid_t)a0, -1, (int)a1, a2);
+        break;
+
+    case LNR_RT_TGSIGQUEUEINFO:
+        ret = do_sigqueueinfo(p, (pid_t)a0, (pid_t)a1, (int)a2, a3);
         break;
 
     case LNR_GETITIMER:
@@ -3028,10 +3328,65 @@ void linux_syscall_dispatch(struct trap_frame *tf) {
         break;
 
     case LNR_GETUID:
+        ret = (int64_t)p->uid;
+        break;
     case LNR_GETEUID:
+        ret = (int64_t)p->euid;
+        break;
     case LNR_GETGID:
+        ret = (int64_t)p->gid;
+        break;
     case LNR_GETEGID:
+        ret = (int64_t)p->egid;
+        break;
+
+    case LNR_SETUID:
+        ret = proc_setuid(p, (uint32_t)a0);
+        break;
+    case LNR_SETGID:
+        ret = proc_setgid(p, (uint32_t)a0);
+        break;
+    case LNR_SETREUID:
+        ret = proc_setreuid(p, (uint32_t)a0, (uint32_t)a1);
+        break;
+    case LNR_SETREGID:
+        ret = proc_setregid(p, (uint32_t)a0, (uint32_t)a1);
+        break;
+    case LNR_SETRESUID:
+        ret = proc_setresuid(p, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+        break;
+    case LNR_SETRESGID:
+        ret = proc_setresgid(p, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+        break;
+    case LNR_GETRESUID:
+    case LNR_GETRESGID: {
+        struct proc_ids ids;
+        proc_get_ids(p, num == LNR_GETRESUID, &ids);
+        uint32_t vec[3] = { ids.real, ids.effective, ids.saved };
+        uint64_t where[3] = { a0, a1, a2 };
         ret = 0;
+        for (int i = 0; i < 3 && ret == 0; i++) {
+            ret = copy_to_user(p, where[i], &vec[i], sizeof(vec[i])) < 0 ? -EFAULT : 0;
+        }
+        break;
+    }
+    case LNR_SETFSUID:
+        ret = (int64_t)proc_setfsuid(p, (uint32_t)a0);
+        break;
+    case LNR_SETFSGID:
+        ret = (int64_t)proc_setfsgid(p, (uint32_t)a0);
+        break;
+    case LNR_GETGROUPS: {
+        /* no thread is in any group beside its own: there is none to tell */
+        if ((int)a0 < 0) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = 0;
+        break;
+    }
+    case LNR_SETGROUPS:
+        ret = proc_is_root(p) ? ((int)a0 == 0 ? 0 : -EINVAL) : -EPERM;
         break;
 
     case LNR_UMASK: {
